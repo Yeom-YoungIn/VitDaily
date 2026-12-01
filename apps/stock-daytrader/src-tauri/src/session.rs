@@ -167,7 +167,8 @@ impl DaySession {
         self.issue(a)
     }
 
-    pub fn on_fill(&mut self, fill: &Fill) {
+    /// 대기 주문·보유 어디에도 맞지 않아 무시한 체결이면 false
+    pub fn on_fill(&mut self, fill: &Fill) -> bool {
         let code = fill.code.as_str();
         let pending_match = matches!(&self.pending, Some((Action::Buy { code: c, .. }, _)) if fill.side == Side::Buy && c == code)
             || matches!(&self.pending, Some((Action::Sell { code: c, .. }, _)) if fill.side == Side::Sell && c == code);
@@ -210,7 +211,7 @@ impl DaySession {
         };
         if !applied {
             log::warn!("ignore fill matching neither pending order nor holding: {fill:?}");
-            return;
+            return false;
         }
         self.fills.push(fill.clone());
         if pending_match {
@@ -221,6 +222,7 @@ impl DaySession {
                 }
             }
         }
+        true
     }
 
     pub fn on_order_failed(&mut self, action: &Action) {
@@ -253,6 +255,11 @@ impl DaySession {
 
     pub fn plan(&self) -> &DayPlan {
         &self.plan
+    }
+
+    /// 아직 정리되지 않은 이월 보유분
+    pub fn carry(&self) -> Option<(&str, &Holding)> {
+        self.carry.as_ref().map(|(c, h)| (c.as_str(), h))
     }
 
     /// 당일 포지션(이월분 제외)
@@ -417,7 +424,7 @@ mod tests {
     fn fill_of_unknown_code_is_ignored() {
         let mut s = entered(StrategyKind::OpenEntry);
         step(&mut s, t(15, 15), 10_000.0);
-        s.on_fill(&Fill { code: "999999".into(), ..fill(Side::Sell, 100, 10_000.0, t(15, 15)) });
+        assert!(!s.on_fill(&Fill { code: "999999".into(), ..fill(Side::Sell, 100, 10_000.0, t(15, 15)) }), "무시한 체결은 호출자에게 알린다");
         assert_eq!(s.fills().len(), 1);
         assert_eq!(step(&mut s, t(15, 16), 10_000.0), vec![], "원 매도 주문은 아직 대기 중이다");
     }

@@ -75,7 +75,8 @@ pub(crate) mod fake {
         pub fail_next_sells: AtomicU32,
         /// 설정하면 이 시각까지의 분봉만 보인다(런타임 재생용).
         pub now: Mutex<Option<NaiveTime>>,
-        pub positions_error: bool,
+        /// 이 횟수만큼 잔고 조회를 실패시킨다.
+        pub fail_next_positions: AtomicU32,
         /// 이 횟수만큼 매수를 체결 없이 전송 오류(결과 불명)로 돌려준다.
         pub unknown_next_buys: AtomicU32,
     }
@@ -91,7 +92,7 @@ pub(crate) mod fake {
                 fills: Mutex::new(Vec::new()),
                 fail_next_sells: AtomicU32::new(0),
                 now: Mutex::new(None),
-                positions_error: false,
+                fail_next_positions: AtomicU32::new(0),
                 unknown_next_buys: AtomicU32::new(0),
             }
         }
@@ -160,7 +161,7 @@ pub(crate) mod fake {
             Ok(())
         }
         async fn positions(&self) -> anyhow::Result<Vec<Position>> {
-            if self.positions_error {
+            if self.fail_next_positions.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
                 anyhow::bail!("injected positions error");
             }
             Ok(self.positions.lock().unwrap().clone())

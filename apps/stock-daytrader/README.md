@@ -66,7 +66,7 @@ launchctl bootstrap gui/$UID ~/Library/LaunchAgents/kr.stock-daytrader.plist
   - [ ] 15:15 전량 정리
   - [ ] 15:30 `journal/<날짜>.json`과 `context/latest.json` 생성
   - [ ] 대시보드에 그날의 수익 행 표시
-- [ ] 3. 장중에 대시보드의 "오늘 중지"를 1회 눌러, 전량 매도와 당일 종료(`StoppedByUser`)를 확인한다.
+- [ ] 3. 장중에 대시보드의 "오늘 중지"를 1회 눌러, 전량 매도와 당일 종료(일지 `exit_reason: UserStop`, 대시보드 "사용자 중지")를 확인한다.
 - [ ] 4. `kis_token.json`이 생겼는지, 분봉·지수·잔고 조회 중 error/warn 로그 줄이 없는지 확인한다. 로그는 `tauri dev`의 터미널 출력과 `~/Library/Logs/kr.stock-daytrader/`에 남는다.
 - [ ] 5. 아래 "미검증 가정"을 로그로 확인해 결과를 기록한다.
 - [ ] 6. 5거래일 동안 일지가 쌓이고, 월·일 손실 한도와 알림이 의도대로 동작하는지 본다.
@@ -81,4 +81,5 @@ launchctl bootstrap gui/$UID ~/Library/LaunchAgents/kr.stock-daytrader.plist
 - 모의에는 휴장일 조회 API가 없어 주말만 걸러낸다. 평일 휴장일에는 분봉이 오지 않아 주문이 나가지 않는지 확인한다.
 - 첫 지수 분봉 시각이 진입 시작 시각보다 앞서는지 확인한다. 아니면 무효화 판정과 채점이 꺼진다.
 - 응답 헤더 `tr_cont` 이름이 맞는지(페이지 조회) 확인한다.
+- 시장가 매수 때 KIS가 상한가 기준으로 주문 가능 현금을 잡는지 확인한다. 그렇다면 하루 투입금이 주문 가능 현금보다 충분히 작아야 매수가 거부되지 않는다.
 - 레버리지·인버스 2X 상품은 실전 매수에 사전교육 이수와 기본예탁금 요건이 있다. 모의에서는 드러나지 않으므로, 실전 계좌가 요건을 충족하는지 먼저 확인한다.

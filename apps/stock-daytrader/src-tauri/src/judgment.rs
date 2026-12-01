@@ -56,7 +56,9 @@ pub fn load_judgments(dir: &Path, date: NaiveDate, deadline: DateTime<FixedOffse
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .collect();
     paths.sort();
-    paths
+    // 같은 모델의 파일이 여러 개면 가장 늦게 쓴 것만 남긴다.
+    let mut latest: std::collections::BTreeMap<String, Judgment> = std::collections::BTreeMap::new();
+    let valid = paths
         .into_iter()
         .filter_map(|p| match crate::storage::read_json::<Judgment>(&p) {
             Ok(Some(j)) => validate(&j, date, deadline).map(|()| j).map_err(|why| log::warn!("judgment {} skipped: {why}", p.display())).ok(),
@@ -65,8 +67,13 @@ pub fn load_judgments(dir: &Path, date: NaiveDate, deadline: DateTime<FixedOffse
                 log::warn!("judgment {} unreadable: {e}", p.display());
                 None
             }
-        })
-        .collect()
+        });
+    for j in valid {
+        if latest.get(&j.model_id).is_none_or(|old| j.written_at > old.written_at) {
+            latest.insert(j.model_id.clone(), j);
+        }
+    }
+    latest.into_values().collect()
 }
 
 fn validate(j: &Judgment, date: NaiveDate, deadline: DateTime<FixedOffset>) -> Result<(), &'static str> {
@@ -114,6 +121,15 @@ mod tests {
         let v = load_judgments(root.path(), date, dl);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].regime, Some(Regime::Up));
+    }
+
+    #[test]
+    fn same_model_keeps_latest_written() {
+        let (root, d, date, dl) = setup();
+        fs::write(d.join("m-late.json"), json("m", "ok", r#""down""#, "2026-12-02T08:40:00+09:00")).unwrap();
+        fs::write(d.join("m-zearly.json"), json("m", "ok", r#""up""#, "2026-12-02T08:10:00+09:00")).unwrap();
+        let v = load_judgments(root.path(), date, dl);
+        assert_eq!(v.iter().map(|j| j.regime).collect::<Vec<_>>(), [Some(Regime::Down)]);
     }
 
     #[test]

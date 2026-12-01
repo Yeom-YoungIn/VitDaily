@@ -34,27 +34,32 @@ export default function Dashboard({ onSettings }: { onSettings: () => void }) {
   }, [load]);
 
   const act = (cmd: string) => invoke(cmd).then(load, (e) => setErr(String(e)));
+  const resume = () => {
+    if (window.confirm("정지를 해제합니다. 월 손실 한도는 지금 계좌 평가액부터 다시 계산합니다. 계속할까요?")) void act("resume_trading");
+  };
   const stop = () => {
     if (window.confirm("오늘 매매를 중지하고 보유분을 정리합니다. 계속할까요?")) void act("stop_today");
   };
 
   if (!v) return <p className="p-6">{err ?? "불러오는 중…"}</p>;
-  const live = v.mode === "Live";
+  const shown = v.running_mode ?? v.mode; // 실제 주문은 실행 중인 모드로 나간다
+  const live = shown === "Live";
+  const restart = v.running_mode !== null && v.running_mode !== v.mode;
   return (
     <div className="mx-auto max-w-xl space-y-4 p-4">
       <div className={`flex items-center justify-between rounded px-3 py-2 font-bold ${live ? "bg-red-600 text-white" : "bg-slate-700"}`}>
-        <span>{live ? "실전" : "모의"}</span>
+        <span>{live ? "실전" : "모의"}{restart && ` · 설정은 ${v.mode === "Live" ? "실전" : "모의"}, 재시작 필요`}</span>
         <button className="text-sm font-normal underline" onClick={onSettings}>설정</button>
       </div>
       {(err || v.last_error) && <p role="alert" className="rounded bg-amber-900 px-3 py-2 text-sm">{err ?? v.last_error}</p>}
       {v.halted && (
         <div role="alert" className="flex items-center justify-between rounded bg-amber-900 px-3 py-2 text-sm">
-          <span>월 손실 한도로 정지됨</span>
-          <button className="underline" onClick={() => void act("resume_trading")}>정지 해제</button>
+          <span>월 손실 한도로 정지됨 (해제하면 월 한도는 지금부터 다시 계산)</span>
+          <button className="underline" onClick={resume}>정지 해제</button>
         </div>
       )}
       <section aria-label="계좌" className="flex justify-between">
-        <span>총 금액 {v.total_value_krw === null ? "-" : `${Math.round(v.total_value_krw).toLocaleString()}원`}</span>
+        <span>총 금액(추정) {v.total_value_krw === null ? "-" : `${Math.round(v.total_value_krw).toLocaleString()}원`}</span>
         <span>이번 달 <b className={tone(v.month_return_pct)}>{pct(v.month_return_pct)}</b></span>
       </section>
       <section aria-label="오늘 계획" className="space-y-1 rounded border border-slate-600 p-3">

@@ -4,8 +4,9 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum TradingMode {
+    #[default]
     Paper,
     Live,
 }
@@ -76,10 +77,20 @@ pub struct Settings {
     /// KIS 요청 사이 최소 간격. 모의 서버 한도가 초당 약 1회다.
     #[serde(default = "default_kis_min_interval_ms")]
     pub kis_min_interval_ms: u64,
+    /// 주문이 이 틱 수 안에 전량 체결되지 않으면 취소하고 실패로 처리한다.
+    #[serde(default = "default_three")]
+    pub pending_ticks: u32,
+    /// 같은 매도가 이 횟수만큼 연속 실패할 때마다 알린다.
+    #[serde(default = "default_three")]
+    pub sell_fail_alert: u32,
 }
 
 fn default_kis_min_interval_ms() -> u64 {
     1000
+}
+
+fn default_three() -> u32 {
+    3
 }
 
 impl Default for Settings {
@@ -117,6 +128,8 @@ impl Default for Settings {
             },
             context: ContextSettings { recent_days: 10, history_days: 60 },
             kis_min_interval_ms: default_kis_min_interval_ms(),
+            pending_ticks: default_three(),
+            sell_fail_alert: default_three(),
         }
     }
 }
@@ -126,6 +139,9 @@ pub struct MonthlyBaseline {
     /// "YYYY-MM"
     pub month: String,
     pub value_krw: f64,
+    /// 기준을 잡은 계좌의 모드. 모드가 다르면 다른 계좌이므로 기준을 다시 잡는다(예전 파일은 Paper).
+    #[serde(default)]
+    pub mode: TradingMode,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -178,7 +194,7 @@ mod tests {
         assert_eq!(load_state(dir.path()).unwrap(), RuntimeState::default());
         let st = RuntimeState {
             halted: true,
-            monthly_baseline: Some(MonthlyBaseline { month: "2026-12".into(), value_krw: 1_000_000.0 }),
+            monthly_baseline: Some(MonthlyBaseline { month: "2026-12".into(), value_krw: 1_000_000.0, mode: TradingMode::Live }),
             stopped_on: NaiveDate::from_ymd_opt(2026, 12, 1),
         };
         save_state(dir.path(), &st).unwrap();

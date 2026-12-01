@@ -16,7 +16,13 @@ pub mod vote;
 
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_log::Builder::new().build())
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .level(log::LevelFilter::Info)
+                .level_for("hyper", log::LevelFilter::Warn)
+                .level_for("reqwest", log::LevelFilter::Warn)
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             use std::sync::{Arc, Mutex};
@@ -27,11 +33,12 @@ pub fn run() {
             let dir = storage::data_dir();
             // 모드·자격증명은 시작할 때 한 번 읽는다. 바꾸면 앱을 다시 켜야 한다.
             let client = config::load_settings(&dir).and_then(|s| {
-                kis::KisClient::from_keyring(s.mode, &dir, std::time::Duration::from_millis(s.kis_min_interval_ms))
+                kis::KisClient::from_keyring(s.mode, &dir, std::time::Duration::from_millis(s.kis_min_interval_ms)).map(|k| (k, s.mode))
             });
             match client {
-                Ok(kis) => {
-                    tauri::async_runtime::spawn(runtime::run(app.handle().clone(), kis, view, rx));
+                Ok((kis, mode)) => {
+                    view.lock().unwrap().mode = Some(mode);
+                    tauri::async_runtime::spawn(runtime::run(app.handle().clone(), kis, mode, view, rx));
                 }
                 Err(e) => {
                     use tauri_plugin_notification::NotificationExt;

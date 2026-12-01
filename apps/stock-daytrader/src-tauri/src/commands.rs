@@ -36,7 +36,10 @@ pub struct TodayView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardView {
+    /// settings.json의 모드(재시작 후 적용)
     pub mode: TradingMode,
+    /// 지금 실행 중인 자동매매의 모드. 시작되지 않았으면 None.
+    pub running_mode: Option<TradingMode>,
     pub total_value_krw: Option<f64>,
     pub month_return_pct: Option<f64>,
     pub halted: bool,
@@ -115,10 +118,10 @@ pub fn dashboard_rows_from_journal(records: &[DayRecord]) -> Vec<DayRow> {
     rows
 }
 
-/// 이번 달 일지 손익을 월초 기준액에 더한 추정치. 기준액이 이번 달 것이 아니면 None.
-pub fn month_summary(records: &[DayRecord], baseline: Option<&config::MonthlyBaseline>, month: &str) -> (Option<f64>, Option<f64>) {
-    let Some(b) = baseline.filter(|b| b.month == month && b.value_krw > 0.0) else { return (None, None) };
-    let pnl: f64 = records.iter().filter(|r| r.date.format("%Y-%m").to_string() == month).map(day_pnl_krw).sum();
+/// 이번 달 같은 모드 일지 손익을 월초 기준액에 더한 추정치. 기준액이 이번 달·같은 모드 것이 아니면 None.
+pub fn month_summary(records: &[DayRecord], baseline: Option<&config::MonthlyBaseline>, month: &str, mode: TradingMode) -> (Option<f64>, Option<f64>) {
+    let Some(b) = baseline.filter(|b| b.month == month && b.mode == mode && b.value_krw > 0.0) else { return (None, None) };
+    let pnl: f64 = records.iter().filter(|r| r.mode == mode && r.date.format("%Y-%m").to_string() == month).map(day_pnl_krw).sum();
     (Some(b.value_krw + pnl), Some(pnl / b.value_krw * 100.0))
 }
 
@@ -155,9 +158,11 @@ pub fn get_dashboard(handle: State<RuntimeHandle>) -> Result<DashboardView, Stri
     let records = journal::load_all(&dir).map_err(err)?;
     let today = now_kst().date_naive();
     let month = today.format("%Y-%m").to_string();
-    let (total_value_krw, month_return_pct) = month_summary(&records, state.monthly_baseline.as_ref(), &month);
+    let running_mode = handle.view.lock().unwrap().mode;
+    let (total_value_krw, month_return_pct) = month_summary(&records, state.monthly_baseline.as_ref(), &month, running_mode.unwrap_or(settings.mode));
     Ok(DashboardView {
         mode: settings.mode,
+        running_mode,
         total_value_krw,
         month_return_pct,
         halted: state.halted,
@@ -172,12 +177,17 @@ pub fn stop_today(handle: State<RuntimeHandle>) -> Result<(), String> {
     handle.stop.send(()).map_err(|_| "자동매매가 실행 중이 아닙니다".to_string())
 }
 
+/// 정지를 풀고 월 기준도 지워 다음 계획 때 그 시점 평가액으로 다시 잡는다.
+pub(crate) fn resume_in(dir: &Path) -> anyhow::Result<()> {
+    let mut st = config::load_state(dir)?;
+    st.halted = false;
+    st.monthly_baseline = None;
+    config::save_state(dir, &st)
+}
+
 #[tauri::command]
 pub fn resume_trading() -> Result<(), String> {
-    let dir = data_dir();
-    let mut st = config::load_state(&dir).map_err(|e| format!("상태를 읽지 못했습니다: {e:#}"))?;
-    st.halted = false;
-    config::save_state(&dir, &st).map_err(|e| format!("상태를 저장하지 못했습니다: {e:#}"))
+    resume_in(&data_dir()).map_err(|e| format!("정지 상태를 해제하지 못했습니다: {e:#}"))
 }
 
 #[tauri::command]
@@ -189,7 +199,7 @@ pub fn get_settings() -> Result<Settings, String> {
 pub fn save_settings(settings: Settings) -> Result<(), String> {
     let r = &settings.risk;
     let pcts = [r.per_trade_stop_pct, r.daily_loss_pct, r.invalidation_move_pct, r.sideways_invalidation_pct, r.monthly_loss_pct];
-    if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 {
+    if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 || settings.pending_ticks == 0 || settings.sell_fail_alert == 0 {
         return Err("위험 한도는 0보다 커야 합니다".into());
     }
     if !(settings.vote.min_share > 0.0 && settings.vote.min_share <= 1.0) {
@@ -244,6 +254,18 @@ mod tests {
         assert!(rows[0].label.contains("쉼") && rows[0].label.contains("52%"));
         assert_eq!(rows[0].hit, None);
         assert_eq!(rows[0].date, d(28));
+    }
+
+    #[test]
+    fn month_summary_counts_only_current_mode() {
+        let d = |n| NaiveDate::from_ymd_opt(2026, 12, n).unwrap();
+        let mut live = record(d(1), None, vec![]);
+        live.mode = TradingMode::Live;
+        live.realized_pnl_krw = 5_000.0;
+        let paper = record(d(2), None, vec![]); // Paper 10_000
+        let base = |mode| config::MonthlyBaseline { month: "2026-12".into(), value_krw: 1_000_000.0, mode };
+        assert_eq!(month_summary(&[live.clone(), paper.clone()], Some(&base(TradingMode::Live)), "2026-12", TradingMode::Live), (Some(1_005_000.0), Some(0.5)));
+        assert_eq!(month_summary(&[live, paper], Some(&base(TradingMode::Paper)), "2026-12", TradingMode::Live), (None, None));
     }
 
     #[test]

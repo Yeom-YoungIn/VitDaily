@@ -4,6 +4,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::broker::Fill;
+use crate::config::TradingMode;
 use crate::judgment::{Judgment, Regime};
 use crate::risk::ExitReason;
 use crate::scoring::ScoredDay;
@@ -25,6 +26,9 @@ pub struct DayRecord {
     pub index_close: Option<f64>,
     pub actual_regime: Option<Regime>,
     pub carryover: bool,
+    /// 주문을 낸 계좌의 모드(예전 파일은 Paper)
+    #[serde(default)]
+    pub mode: TradingMode,
 }
 
 /// 날짜당 파일 하나. 같은 날짜를 다시 저장하면 덮어쓴다.
@@ -112,6 +116,7 @@ pub(crate) mod tests {
             index_close: Some(101.0),
             actual_regime: actual,
             carryover: false,
+            mode: TradingMode::Paper,
         }
     }
 

@@ -9,9 +9,9 @@ use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::mpsc;
 
-use crate::broker::{Broker, Fill, Rejected, Side};
+use crate::broker::{Broker, Fill, Position, Rejected, Side};
 use crate::clock::{kst, now_kst, parse_hm};
-use crate::config::{self, MonthlyBaseline, Settings};
+use crate::config::{self, MonthlyBaseline, Settings, TradingMode};
 use crate::judgment::{load_judgments, Judgment, Regime};
 use crate::risk::{monthly_halt, DayTimes, Holding};
 use crate::scoring::{actual_regime, rolling_scores};
@@ -32,10 +32,6 @@ fn awake_from() -> NaiveTime {
 
 /// 벽시계를 다시 읽는 간격
 const WALL_STEP: std::time::Duration = std::time::Duration::from_secs(30);
-/// 주문이 이 틱 수 안에 전량 체결되지 않으면 취소하고 실패로 처리한다.
-const PENDING_TICKS: u32 = 3;
-/// 같은 매도가 이 횟수만큼 연속 실패할 때마다 알린다.
-const SELL_FAIL_ALERT: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupMode {
@@ -58,6 +54,8 @@ pub fn startup_mode(now: NaiveTime, has_carryover: bool, t: &DayTimes, plan_time
 /// 화면(Task 11)이 읽는 오늘 상태
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RuntimeView {
+    /// 실행 중인 KIS 클라이언트의 모드. 런타임이 시작되지 않았으면 None.
+    pub mode: Option<TradingMode>,
     pub plan: Option<DayPlan>,
     pub status: String,
     pub unrealized_pct: Option<f64>,
@@ -76,7 +74,7 @@ fn at(date: NaiveDate, t: NaiveTime) -> DateTime<FixedOffset> {
 }
 
 /// 일일 루프. 날마다 설정을 다시 읽고 `run_day`를 실제 시계로 돌린다.
-pub async fn run<B: Broker>(app: AppHandle, broker: B, view: Arc<Mutex<RuntimeView>>, mut stop: mpsc::UnboundedReceiver<()>) {
+pub async fn run<B: Broker>(app: AppHandle, broker: B, mode: TradingMode, view: Arc<Mutex<RuntimeView>>, mut stop: mpsc::UnboundedReceiver<()>) {
     let dir = storage::data_dir();
     let notify = |msg: &str| {
         log::warn!("notify: {msg}");
@@ -85,8 +83,9 @@ pub async fn run<B: Broker>(app: AppHandle, broker: B, view: Arc<Mutex<RuntimeVi
         }
     };
     loop {
+        view.lock().unwrap().last_error = None;
         let now = now_kst();
-        let date = now.date_naive();
+        let mut date = now.date_naive();
         let parsed = config::load_settings(&dir).and_then(|s| {
             let times = (parse_hm(&s.times.plan)?, parse_hm(&s.times.day_close)?);
             Ok((s, times))
@@ -98,7 +97,10 @@ pub async fn run<B: Broker>(app: AppHandle, broker: B, view: Arc<Mutex<RuntimeVi
                 view.lock().unwrap().last_error = Some(format!("{e:#}"));
             }
             Ok((settings, (plan, day_close))) if now.time() < day_close => {
+                // 주문은 시작할 때 만든 클라이언트 모드로 나가므로 기록·월 기준도 그 모드로 한다.
+                let settings = Settings { mode, ..settings };
                 sleep_until(at(date, awake_from()), now_kst, WALL_STEP, None).await;
+                date = now_kst().date_naive(); // 잠자기로 날을 넘겼을 수 있다
                 while stop.try_recv().is_ok() {} // 장 시작 전 눌린 중지는 버린다
                 let caffeinate = std::process::Command::new("caffeinate")
                     .args(["-i", "-w", &std::process::id().to_string()])
@@ -156,18 +158,18 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         mark_stopped(dir, date, notify); // 계획 전에 누른 중지는 오늘 쉼으로 반영된다
     }
 
-    let mapped = [&settings.mapping.up.code, &settings.mapping.down.code, &settings.mapping.sideways.code];
-    // 잔고를 모르면 이월분을 놓치고 같은 종목을 더 살 수 있으므로 그날은 쉰다.
-    let positions = broker.positions().await.map_err(|e| notify(&format!("잔고를 읽지 못해 오늘은 쉽니다: {e:#}")));
+    // 휴장일에는 잔고를 읽지 않는다(주말 잔고 조회 오류 알림 방지).
+    let trading_day = broker.is_trading_day(date).await;
+    // 잔고를 모르면 이월분을 놓치고 같은 종목을 더 살 수 있으므로 신규 진입은 쉬고, 틱마다 다시 읽는다.
+    let positions = match trading_day {
+        Ok(false) => Ok(vec![]),
+        _ => broker.positions().await.map_err(|e| notify(&format!("잔고를 읽지 못해 오늘은 신규 진입 없이 잔고를 다시 조회합니다: {e:#}"))),
+    };
     let positions_ok = positions.is_ok();
-    let carry: Vec<_> = positions.unwrap_or_default().into_iter().filter(|p| p.qty > 0 && mapped.contains(&&p.code)).collect();
-    if carry.len() > 1 {
-        let codes: Vec<&str> = carry.iter().map(|p| p.code.as_str()).collect();
-        notify(&format!("이월 보유 종목 {}: {}만 정리합니다. 나머지는 직접 정리하세요", codes.join(", "), codes[0]));
-    }
-    let carry = carry.into_iter().next();
+    let carry = positions.ok().and_then(|p| pick_carry(p, settings, notify));
 
-    let mode = startup_mode(first, carry.is_some(), &times, plan_time);
+    // 잔고를 모르면 이월분이 있을 수 있다고 보고 정리할 기회를 남긴다.
+    let mode = startup_mode(first, carry.is_some() || !positions_ok, &times, plan_time);
     if mode == StartupMode::Idle {
         return Ok(());
     }
@@ -175,7 +177,6 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     let deadline = at(date, parse_hm(&settings.times.judge_deadline)?);
     let judgments = load_judgments(dir, date, deadline);
     log::info!("판단 수집: {}개 [{}]", judgments.len(), judgments.iter().map(|j| j.model_id.as_str()).collect::<Vec<_>>().join(", "));
-    let trading_day = broker.is_trading_day(date).await;
     let decision = match &trading_day {
         Ok(false) => Decision::Rest { reason: RestReason::NotTradingDay },
         Err(e) => {
@@ -220,6 +221,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         applied: None,
         pending: None,
         sell_failures: 0,
+        positions_unknown: !positions_ok,
     };
     if matches!(trading_day, Ok(false)) {
         // 휴장일은 일지만 남기고 컨텍스트는 갱신하지 않는다.
@@ -241,6 +243,17 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     }
     day.finish(at(date, day_close)).await;
     Ok(())
+}
+
+/// 매핑 종목 중 보유분 하나를 이월로 고른다. 여럿이면 첫 종목만 정리하고 알린다.
+fn pick_carry<N: Fn(&str)>(positions: Vec<Position>, settings: &Settings, notify: &N) -> Option<Position> {
+    let mapped = [&settings.mapping.up.code, &settings.mapping.down.code, &settings.mapping.sideways.code];
+    let carry: Vec<_> = positions.into_iter().filter(|p| p.qty > 0 && mapped.contains(&&p.code)).collect();
+    if carry.len() > 1 {
+        let codes: Vec<&str> = carry.iter().map(|p| p.code.as_str()).collect();
+        notify(&format!("이월 보유 종목 {}: {}만 정리합니다. 나머지는 직접 정리하세요", codes.join(", "), codes[0]));
+    }
+    carry.into_iter().next()
 }
 
 fn mark_stopped<N: Fn(&str)>(dir: &Path, date: NaiveDate, notify: &N) {
@@ -317,7 +330,7 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     };
     let month = format!("{:04}-{:02}", date.year(), date.month());
     match &state.monthly_baseline {
-        Some(b) if b.month == month => {
+        Some(b) if b.month == month && b.mode == s.mode => {
             if monthly_halt(b.value_krw, value, &s.risk) {
                 state.halted = true;
                 if let Err(e) = config::save_state(dir, &state) {
@@ -328,7 +341,7 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
             }
         }
         _ => {
-            state.monthly_baseline = Some(MonthlyBaseline { month, value_krw: value });
+            state.monthly_baseline = Some(MonthlyBaseline { month, value_krw: value, mode: s.mode });
             if let Err(e) = config::save_state(dir, &state) {
                 notify(&format!("월초 기준 저장 실패로 오늘은 쉽니다: {e:#}"));
                 return rest(RestReason::DataError);
@@ -391,6 +404,8 @@ struct DayRun<'a, B, N> {
     applied: Option<BTreeMap<(Side, String), (u64, f64)>>,
     pending: Option<Pending>,
     sell_failures: u32,
+    /// 시작 때 잔고 조회가 실패했으면 성공할 때까지 틱마다 다시 읽는다.
+    positions_unknown: bool,
 }
 
 fn totals(fills: &[Fill]) -> BTreeMap<(Side, String), (u64, f64, NaiveTime)> {
@@ -446,11 +461,13 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                 }
             }
             log::info!("fill {fill:?}");
-            self.session.on_fill(&fill);
+            if !self.session.on_fill(&fill) {
+                (self.notify)(&format!("계획에 없는 체결을 반영하지 않았습니다. 직접 확인하세요: {:?} {} {}주", fill.side, fill.code, fill.qty));
+            }
         }
     }
 
-    /// 전량 체결이면 풀고, PENDING_TICKS 틱이 지나도 남으면 취소 후 실패 처리한다.
+    /// 전량 체결이면 풀고, pending_ticks 틱이 지나도 남으면 취소 후 실패 처리한다.
     async fn check_pending(&mut self) {
         let Some(p) = self.pending.as_mut() else { return };
         let qty = match &p.action {
@@ -464,9 +481,10 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             return;
         }
         p.ticks += 1;
-        if p.ticks >= PENDING_TICKS {
+        let limit = self.settings.pending_ticks;
+        if p.ticks >= limit {
             let p = self.pending.take().expect("checked");
-            self.cancel_and_fail(p, &format!("{PENDING_TICKS}틱 안에 전량 체결되지 않음")).await;
+            self.cancel_and_fail(p, &format!("{limit}틱 안에 전량 체결되지 않음")).await;
         }
     }
 
@@ -503,7 +521,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             Action::Buy { code, qty } => (self.notify)(&format!("매수 실패 {code} {qty}주: {why}")),
             Action::Sell { code, qty, .. } => {
                 self.sell_failures += 1;
-                if self.sell_failures.is_multiple_of(SELL_FAIL_ALERT) {
+                if self.sell_failures.is_multiple_of(self.settings.sell_fail_alert) {
                     (self.notify)(&format!("매도 {}회 연속 실패 {code} {qty}주, 계속 재시도합니다: {why}", self.sell_failures));
                 }
             }
@@ -529,7 +547,24 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.index.values().next().filter(|b| b.time < self.times.entry_start).map_or(0.0, |b| b.open)
     }
 
+    /// 잔고를 다시 읽어 이월분이 있으면 세션에 넘기고 그 종목 분봉을 받기 시작한다.
+    async fn retry_positions(&mut self) {
+        let positions = match self.broker.positions().await {
+            Ok(p) => p,
+            Err(e) => return self.error(format!("잔고 재조회 실패: {e:#}")),
+        };
+        self.positions_unknown = false;
+        let Some(p) = pick_carry(positions, self.settings, self.notify) else { return };
+        (self.notify)(&format!("잔고를 다시 읽었습니다. 이월분 {} {}주를 정리합니다", p.code, p.qty));
+        self.session.adopt_holding(&p.code, Holding { entry_price: p.avg_price, qty: p.qty });
+        self.carryover = true;
+        self.feed_code.get_or_insert(p.code);
+    }
+
     async fn tick(&mut self, now: NaiveTime) {
+        if self.positions_unknown {
+            self.retry_positions().await;
+        }
         if self.applied.is_none() {
             self.applied = self.fills_baseline().await;
             if self.applied.is_none() {
@@ -605,6 +640,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             index_close,
             actual_regime: index_open.zip(index_close).map(|(o, c)| actual_regime(o, c, self.settings.scoring.regime_threshold_pct)),
             carryover: self.carryover,
+            mode: self.settings.mode,
         }
     }
 
@@ -612,6 +648,12 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.reconcile().await;
         if let Some((code, h)) = self.session.holding() {
             (self.notify)(&format!("장 마감 후에도 {code} {}주가 남아 있습니다. 직접 확인하세요", h.qty));
+        }
+        if let Some((code, h)) = self.session.carry() {
+            (self.notify)(&format!("장 마감 후에도 이월분 {code} {}주가 남아 있습니다. 직접 확인하세요", h.qty));
+        }
+        if self.positions_unknown {
+            (self.notify)("오늘 잔고를 끝내 읽지 못했습니다. 이월 보유분이 있는지 직접 확인하세요");
         }
         let day_dir = self.dir.join("bars").join(self.date.to_string());
         let mut saves = vec![("kospi200".to_string(), &self.index)];
@@ -781,11 +823,73 @@ mod tests {
 
     #[test]
     fn positions_error_rests_for_the_day() {
-        let mut day = Day::new();
-        day.broker.positions_error = true;
+        let day = Day::new();
+        day.broker.fail_next_positions.store(u32::MAX, std::sync::atomic::Ordering::SeqCst);
         day.run();
         assert!(day.broker.fills.lock().unwrap().is_empty());
         assert_eq!(day.record().plan.decision, Decision::Rest { reason: RestReason::DataError });
+    }
+
+    fn carry_broker() -> FakeBroker {
+        let b = FakeBroker::new(flat(10_000.0), flat(1000.0), 10_000_000.0);
+        b.positions.lock().unwrap().push(crate::broker::Position { code: "122630".into(), qty: 10, avg_price: 9_000.0 });
+        b
+    }
+
+    #[test]
+    fn positions_error_is_retried_and_carryover_sold() {
+        let mut day = Day::new();
+        day.broker = carry_broker();
+        day.broker.fail_next_positions.store(2, std::sync::atomic::Ordering::SeqCst); // 시작 + 첫 틱
+        day.run();
+        let fills: Vec<(Side, u64)> = day.broker.fills.lock().unwrap().iter().map(|f| (f.side, f.qty)).collect();
+        assert_eq!(fills, [(Side::Sell, 10)], "잔고를 다시 읽으면 이월분만 팔고 새로 사지 않는다");
+        let r = day.record();
+        assert!(r.carryover);
+        assert_eq!(r.plan.decision, Decision::Rest { reason: RestReason::DataError });
+    }
+
+    #[test]
+    fn carryover_still_held_at_finish_notifies() {
+        let mut day = Day::new();
+        day.broker = carry_broker();
+        day.broker.fail_next_sells.store(u32::MAX, std::sync::atomic::Ordering::SeqCst);
+        day.run();
+        let notes = day.notes.lock().unwrap();
+        assert!(notes.iter().any(|n| n.contains("이월분 122630 10주")), "{notes:?}");
+    }
+
+    fn save_baseline(day: &Day, value_krw: f64, mode: crate::config::TradingMode) {
+        let st = config::RuntimeState { monthly_baseline: Some(MonthlyBaseline { month: "2026-12".into(), value_krw, mode }), ..Default::default() };
+        config::save_state(day.dir.path(), &st).unwrap();
+    }
+
+    #[test]
+    fn monthly_baseline_is_per_mode() {
+        let mut day = Day::new();
+        day.settings.mode = crate::config::TradingMode::Live;
+        save_baseline(&day, 20_000_000.0, crate::config::TradingMode::Paper); // 같은 모드였다면 -50%로 정지
+        day.run();
+        assert!(!day.broker.fills.lock().unwrap().is_empty(), "다른 모드의 기준으로 정지하지 않는다");
+        let b = config::load_state(day.dir.path()).unwrap().monthly_baseline.unwrap();
+        assert_eq!((b.mode, b.value_krw), (crate::config::TradingMode::Live, 10_000_000.0));
+        assert_eq!(day.record().mode, crate::config::TradingMode::Live);
+    }
+
+    #[test]
+    fn monthly_halt_then_resume_rebaselines() {
+        let day = Day::new();
+        save_baseline(&day, 20_000_000.0, crate::config::TradingMode::Paper);
+        day.run();
+        assert!(day.broker.fills.lock().unwrap().is_empty());
+        assert!(config::load_state(day.dir.path()).unwrap().halted);
+
+        crate::commands::resume_in(day.dir.path()).unwrap();
+        day.run();
+        assert!(!day.broker.fills.lock().unwrap().is_empty(), "재개하면 지금 평가액을 새 기준으로 다시 거래한다");
+        let st = config::load_state(day.dir.path()).unwrap();
+        assert!(!st.halted);
+        assert_eq!(st.monthly_baseline.map(|b| b.value_krw), Some(10_000_000.0));
     }
 
     #[test]

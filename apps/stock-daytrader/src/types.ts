@@ -20,6 +20,7 @@ export interface TodayView {
 export interface DayRow { date: string; pnl_pct: number | null; label: string; hit: boolean | null; exit_reason: string | null }
 export interface DashboardView {
   mode: Mode;
+  running_mode: Mode | null;
   total_value_krw: number | null;
   month_return_pct: number | null;
   halted: boolean;
