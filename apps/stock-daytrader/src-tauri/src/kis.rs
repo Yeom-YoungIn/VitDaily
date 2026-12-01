@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use crate::broker::{Broker, Fill, Position, Side};
+use crate::broker::{Broker, Fill, Position, Rejected, Side};
 use crate::clock::{is_weekend, now_kst};
 use crate::config::TradingMode;
 use crate::strategy::Bar;
@@ -367,10 +367,11 @@ async fn read_body(res: reqwest::Response, tr_id: &str) -> anyhow::Result<Value>
     let text = res.text().await?;
     let v: Value = serde_json::from_str(&text)
         .with_context(|| format!("{tr_id} HTTP {status}: {}", text.chars().take(200).collect::<String>()))?;
-    check(&v).with_context(|| format!("{tr_id} HTTP {status}"))?;
+    // 2xx가 아니면 본문이 있어도 결과를 모르는 것으로 본다. 2xx에서 rt_cd가 실패여야 확실한 거부다.
     if !status.is_success() {
-        bail!("{tr_id} HTTP {status}");
+        bail!("{tr_id} HTTP {status}: {}", text.chars().take(200).collect::<String>());
     }
+    check(&v).with_context(|| format!("{tr_id} HTTP {status}"))?;
     Ok(v)
 }
 
@@ -414,11 +415,12 @@ fn rows<'a>(v: &'a Value, k: &str) -> anyhow::Result<&'a Vec<Value>> {
 pub(crate) fn check(v: &Value) -> anyhow::Result<()> {
     match v["rt_cd"].as_str() {
         Some("0") => Ok(()),
-        _ => bail!(
+        _ => Err(Rejected(format!(
             "KIS {} {}",
             v["msg_cd"].as_str().unwrap_or("?").trim(),
             v["msg1"].as_str().unwrap_or("(no msg1)").trim()
-        ),
+        ))
+        .into()),
     }
 }
 
@@ -539,6 +541,7 @@ mod tests {
 
         let err = parse_balance(&fixture("error.json")).unwrap_err();
         assert!(format!("{err:#}").contains("원장에서 허용 가능한 초당 거래건수를 초과하였습니다."), "{err:#}");
+        assert!(err.downcast_ref::<Rejected>().is_some(), "rt_cd 실패는 확실한 거부다");
     }
 
     #[test]

@@ -9,7 +9,7 @@ use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::mpsc;
 
-use crate::broker::{Broker, Fill, Side};
+use crate::broker::{Broker, Fill, Rejected, Side};
 use crate::clock::{kst, now_kst, parse_hm};
 use crate::config::{self, MonthlyBaseline, Settings};
 use crate::judgment::{load_judgments, Judgment, Regime};
@@ -30,6 +30,8 @@ fn awake_from() -> NaiveTime {
     NaiveTime::from_hms_opt(8, 30, 0).expect("valid time")
 }
 
+/// 벽시계를 다시 읽는 간격
+const WALL_STEP: std::time::Duration = std::time::Duration::from_secs(30);
 /// 주문이 이 틱 수 안에 전량 체결되지 않으면 취소하고 실패로 처리한다.
 const PENDING_TICKS: u32 = 3;
 /// 같은 매도가 이 횟수만큼 연속 실패할 때마다 알린다.
@@ -96,9 +98,7 @@ pub async fn run<B: Broker>(app: AppHandle, broker: B, view: Arc<Mutex<RuntimeVi
                 view.lock().unwrap().last_error = Some(format!("{e:#}"));
             }
             Ok((settings, (plan, day_close))) if now.time() < day_close => {
-                if now.time() < awake_from() {
-                    tokio::time::sleep((at(date, awake_from()) - now).to_std().unwrap_or_default()).await;
-                }
+                sleep_until(at(date, awake_from()), now_kst, WALL_STEP, None).await;
                 while stop.try_recv().is_ok() {} // 장 시작 전 눌린 중지는 버린다
                 let caffeinate = std::process::Command::new("caffeinate")
                     .args(["-i", "-w", &std::process::id().to_string()])
@@ -117,8 +117,7 @@ pub async fn run<B: Broker>(app: AppHandle, broker: B, view: Arc<Mutex<RuntimeVi
             }
             Ok(_) => {}
         }
-        let next = at(date.succ_opt().expect("date in range"), awake_from());
-        tokio::time::sleep((next - now_kst()).to_std().unwrap_or_default()).await;
+        sleep_until(at(date.succ_opt().expect("date in range"), awake_from()), now_kst, WALL_STEP, None).await;
     }
 }
 
@@ -158,13 +157,13 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     }
 
     let mapped = [&settings.mapping.up.code, &settings.mapping.down.code, &settings.mapping.sideways.code];
-    let positions = broker.positions().await.unwrap_or_else(|e| {
-        notify(&format!("잔고를 읽지 못했습니다: {e:#}"));
-        Vec::new()
-    });
-    let carry: Vec<_> = positions.into_iter().filter(|p| p.qty > 0 && mapped.contains(&&p.code)).collect();
+    // 잔고를 모르면 이월분을 놓치고 같은 종목을 더 살 수 있으므로 그날은 쉰다.
+    let positions = broker.positions().await.map_err(|e| notify(&format!("잔고를 읽지 못해 오늘은 쉽니다: {e:#}")));
+    let positions_ok = positions.is_ok();
+    let carry: Vec<_> = positions.unwrap_or_default().into_iter().filter(|p| p.qty > 0 && mapped.contains(&&p.code)).collect();
     if carry.len() > 1 {
-        notify(&format!("이월 보유 종목이 {}개라 첫 종목만 정리합니다. 나머지는 직접 정리하세요", carry.len()));
+        let codes: Vec<&str> = carry.iter().map(|p| p.code.as_str()).collect();
+        notify(&format!("이월 보유 종목 {}: {}만 정리합니다. 나머지는 직접 정리하세요", codes.join(", "), codes[0]));
     }
     let carry = carry.into_iter().next();
 
@@ -182,6 +181,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
             notify(&format!("휴장일을 확인하지 못해 오늘은 쉽니다: {e:#}"));
             Decision::Rest { reason: RestReason::DataError }
         }
+        Ok(true) if !positions_ok => Decision::Rest { reason: RestReason::DataError },
         Ok(true) if mode == StartupMode::ExitOnly => Decision::Rest { reason: RestReason::StartedLate },
         Ok(true) => plan_decision(broker, settings, dir, date, &judgments, notify).await,
     };
@@ -253,16 +253,36 @@ fn mark_stopped<N: Fn(&str)>(dir: &Path, date: NaiveDate, notify: &N) {
     }
 }
 
+/// `target`(KST 벽시계)까지 기다린다. 기다리는 중 중지 요청이 오면 true.
+async fn sleep_until<F: Fn() -> DateTime<FixedOffset>>(
+    target: DateTime<FixedOffset>,
+    now: F,
+    step: std::time::Duration,
+    mut stop: Option<&mut mpsc::UnboundedReceiver<()>>,
+) -> bool {
+    // tokio 타이머는 잠자기 중 멈추는 단조 시계라 짧게 나눠 자고 매번 벽시계를 다시 읽는다.
+    loop {
+        let left = (target - now()).to_std().unwrap_or_default();
+        if left.is_zero() {
+            return false;
+        }
+        let nap = tokio::time::sleep(left.min(step));
+        match stop.as_mut() {
+            Some(rx) => tokio::select! {
+                Some(()) = rx.recv() => return true,
+                _ = nap => {}
+            },
+            None => nap.await,
+        }
+    }
+}
+
 /// 실제 시계면 `t`까지 기다린다. 기다리는 중 중지 요청이 오면 true.
 async fn wait(date: NaiveDate, t: NaiveTime, realtime: bool, stop: &mut mpsc::UnboundedReceiver<()>) -> bool {
     if !realtime {
         return stop.try_recv().is_ok();
     }
-    let left = (at(date, t) - now_kst()).to_std().unwrap_or_default();
-    tokio::select! {
-        Some(()) = stop.recv() => true,
-        _ = tokio::time::sleep(left) => false,
-    }
+    sleep_until(at(date, t), now_kst, WALL_STEP, Some(stop)).await
 }
 
 async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
@@ -345,7 +365,8 @@ fn plan_message(p: &DayPlan) -> String {
 
 struct Pending {
     action: Action,
-    order_id: String,
+    /// 결과를 모르는 주문은 번호도 모른다.
+    order_id: Option<String>,
     filled: u64,
     ticks: u32,
 }
@@ -448,11 +469,30 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
     }
 
+    /// 취소하지 못한 매수는 늦게 체결될 수 있으므로 그날 신규 진입을 끊는다.
+    /// 매도는 다시 내도 이전 주문이 살아 있으면 매도가능수량 초과로 거부된다.
     async fn cancel_and_fail(&mut self, p: Pending, why: &str) {
-        if let Err(e) = self.broker.cancel_order(&p.order_id).await {
-            log::warn!("cancel {} failed (may be already filled): {e:#}", p.order_id);
+        let cancelled = match &p.order_id {
+            Some(id) => self.broker.cancel_order(id).await.map_err(|e| log::warn!("cancel {id} failed: {e:#}")).is_ok(),
+            None => false,
+        };
+        if !cancelled && matches!(p.action, Action::Buy { .. }) {
+            self.session.block_entries();
+            if p.order_id.is_some() {
+                (self.notify)("매수 주문 취소에 실패해 오늘은 더 진입하지 않습니다");
+            } // 번호 없는(결과 불명) 매수는 order_unknown에서 이미 알렸다
         }
         self.order_failed(&p.action, why);
+    }
+
+    /// 전송 오류·타임아웃 등으로 접수 여부를 모른다. 대기로 두고 체결 조회로 맞춘다.
+    fn order_unknown(&mut self, a: Action, why: &str) {
+        self.error(format!("주문 결과 불명 {a:?}: {why}"));
+        if matches!(a, Action::Buy { .. }) {
+            self.session.block_entries();
+            (self.notify)(&format!("매수 결과를 알 수 없어 오늘은 더 진입하지 않습니다: {why}"));
+        }
+        self.pending = Some(Pending { action: a, order_id: None, filled: 0, ticks: 0 });
     }
 
     fn order_failed(&mut self, a: &Action, why: &str) {
@@ -476,8 +516,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                 Action::Sell { code, qty, .. } => self.broker.market_sell(code, *qty).await,
             };
             match res {
-                Ok(order_id) => self.pending = Some(Pending { action: a, order_id, filled: 0, ticks: 0 }),
-                Err(e) => self.order_failed(&a, &format!("{e:#}")),
+                Ok(order_id) => self.pending = Some(Pending { action: a, order_id: Some(order_id), filled: 0, ticks: 0 }),
+                Err(e) if e.downcast_ref::<Rejected>().is_some() => self.order_failed(&a, &format!("{e:#}")),
+                Err(e) => self.order_unknown(a, &format!("{e:#}")),
             }
         }
     }
@@ -508,7 +549,14 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             }
         }
         let from = self.fed_until.map_or(Bound::Unbounded, Bound::Excluded);
-        let new: Vec<Bar> = self.bars.range((from, Bound::Included(now))).map(|(_, b)| b.clone()).collect();
+        let mut new: Vec<Bar> = self.bars.range((from, Bound::Included(now))).map(|(_, b)| b.clone()).collect();
+        // 동시호가나 조회 실패로 새 봉이 없어도 강제 정리·매도 재시도는 매 틱 돌아야 한다.
+        if new.is_empty() && now >= self.times.force_close {
+            if let Some(last) = self.bars.values().next_back() {
+                let c = last.close;
+                new.push(Bar { time: now, open: c, high: c, low: c, close: c, volume: 0 });
+            }
+        }
         let index_open = self.index_open();
         let index_last = self.index.values().next_back().map_or(0.0, |b| b.close);
         for bar in new {
@@ -710,6 +758,57 @@ mod tests {
         corrupt.run();
         assert!(corrupt.broker.fills.lock().unwrap().is_empty());
         assert!(!corrupt.notes.lock().unwrap().is_empty(), "손상된 일지는 알린다");
+    }
+
+    #[test]
+    fn sleep_until_follows_wall_clock_not_monotonic() {
+        let target = at(date(), t(8, 30));
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        // 잠자기에서 깨어난 것처럼 두 번째 조회부터 벽시계가 목표를 넘었다.
+        let now = || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                target - chrono::Duration::hours(15)
+            } else {
+                target + chrono::Duration::seconds(1)
+            }
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let started = std::time::Instant::now();
+        assert!(!rt.block_on(sleep_until(target, now, std::time::Duration::from_millis(5), None)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn positions_error_rests_for_the_day() {
+        let mut day = Day::new();
+        day.broker.positions_error = true;
+        day.run();
+        assert!(day.broker.fills.lock().unwrap().is_empty());
+        assert_eq!(day.record().plan.decision, Decision::Rest { reason: RestReason::DataError });
+    }
+
+    #[test]
+    fn unknown_buy_outcome_blocks_further_entries() {
+        let mut day = Day::new();
+        day.settings.mapping.up.strategy = crate::strategy::StrategyKind::RangeRevert { band_pct: 0.3 };
+        let mut bars = flat(9_960.0);
+        bars[0].open = 10_000.0; // 시가 대비 -0.4%라 평탄하면 매 봉 진입 신호가 난다
+        day.broker = FakeBroker::new(bars, flat(1000.0), 10_000_000.0);
+        day.broker.unknown_next_buys.store(1, std::sync::atomic::Ordering::SeqCst);
+        day.run();
+        let fills = day.broker.fills.lock().unwrap().clone();
+        assert!(fills.iter().all(|f| f.side != Side::Buy), "결과 불명 매수 뒤에는 다시 사지 않는다: {fills:?}");
+    }
+
+    #[test]
+    fn force_close_fires_without_new_bars() {
+        let mut day = Day::new();
+        let bars: Vec<Bar> = flat(10_000.0).into_iter().filter(|b| b.time < t(15, 15)).collect();
+        day.broker = FakeBroker::new(bars, flat(1000.0), 10_000_000.0);
+        day.run();
+        let sides: Vec<Side> = day.broker.fills.lock().unwrap().iter().map(|f| f.side).collect();
+        assert_eq!(sides, [Side::Buy, Side::Sell]);
+        assert_eq!(day.record().exit_reason, Some(ExitReason::ForceClose));
     }
 
     #[test]

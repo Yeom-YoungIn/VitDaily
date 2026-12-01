@@ -41,6 +41,8 @@ pub struct DaySession {
     exiting: Option<Option<ExitReason>>,
     ended: Option<ExitReason>,
     entries: u32,
+    /// 결과를 모르는 매수가 있으면 이중 진입을 막으려고 그날 신규 진입을 끊는다.
+    entries_blocked: bool,
     realized: f64,
     fills: Vec<Fill>,
     day_open: Option<f64>,
@@ -65,6 +67,7 @@ impl DaySession {
             exiting: None,
             ended: None,
             entries: 0,
+            entries_blocked: false,
             realized: 0.0,
             fills: Vec::new(),
             day_open: None,
@@ -125,7 +128,12 @@ impl DaySession {
 
         // OpenEntry는 Enter를 내는 순간 소진되므로 실제로 진입할 수 있을 때만 전략을 부른다.
         let qty = ((self.plan.budget_krw as f64 + self.realized.min(0.0)) / bar.close).floor();
-        if self.ended.is_some() || self.exit_only || self.entries >= self.risk.max_entries_per_day || qty < 1.0 {
+        if self.ended.is_some()
+            || self.exit_only
+            || self.entries_blocked
+            || self.entries >= self.risk.max_entries_per_day
+            || qty < 1.0
+        {
             return vec![];
         }
         let (Some((_, s)), Some(i)) = (&mut self.strategy, &self.plan.instrument) else {
@@ -237,6 +245,10 @@ impl DaySession {
 
     pub fn adopt_holding(&mut self, code: &str, h: Holding) {
         self.carry = Some((code.to_string(), h));
+    }
+
+    pub fn block_entries(&mut self) {
+        self.entries_blocked = true;
     }
 
     pub fn plan(&self) -> &DayPlan {

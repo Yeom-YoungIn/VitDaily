@@ -27,6 +27,18 @@ pub struct Position {
     pub avg_price: f64,
 }
 
+/// 증권사가 요청을 확실히 거부했다(응답 `rt_cd != "0"`). 그 밖의 오류(전송 실패·타임아웃·5xx·해석 불가)는 결과를 모르는 것으로 본다.
+#[derive(Debug)]
+pub struct Rejected(pub String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
 // `async fn` 대신 `+ Send` future를 명시해야 런타임이 tokio::spawn 할 수 있다. 제네릭으로만 쓴다(dyn 금지).
 pub trait Broker: Send + Sync {
     fn is_trading_day(&self, date: NaiveDate) -> impl Future<Output = anyhow::Result<bool>> + Send;
@@ -63,6 +75,9 @@ pub(crate) mod fake {
         pub fail_next_sells: AtomicU32,
         /// 설정하면 이 시각까지의 분봉만 보인다(런타임 재생용).
         pub now: Mutex<Option<NaiveTime>>,
+        pub positions_error: bool,
+        /// 이 횟수만큼 매수를 체결 없이 전송 오류(결과 불명)로 돌려준다.
+        pub unknown_next_buys: AtomicU32,
     }
 
     impl FakeBroker {
@@ -76,6 +91,8 @@ pub(crate) mod fake {
                 fills: Mutex::new(Vec::new()),
                 fail_next_sells: AtomicU32::new(0),
                 now: Mutex::new(None),
+                positions_error: false,
+                unknown_next_buys: AtomicU32::new(0),
             }
         }
 
@@ -107,7 +124,7 @@ pub(crate) mod fake {
                         positions.remove(i);
                     }
                 }
-                (Side::Sell, _) => anyhow::bail!("sell {qty} exceeds holding of {code}"),
+                (Side::Sell, _) => return Err(Rejected(format!("sell {qty} exceeds holding of {code}")).into()),
             }
             let signed = if side == Side::Buy { -1.0 } else { 1.0 };
             *self.cash.lock().unwrap() += signed * price * qty as f64;
@@ -128,11 +145,14 @@ pub(crate) mod fake {
             Ok(self.visible(&self.index_bars.lock().unwrap()))
         }
         async fn market_buy(&self, code: &str, qty: u64) -> anyhow::Result<String> {
+            if self.unknown_next_buys.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                anyhow::bail!("injected timeout");
+            }
             self.fill(Side::Buy, code, qty)
         }
         async fn market_sell(&self, code: &str, qty: u64) -> anyhow::Result<String> {
             if self.fail_next_sells.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
-                anyhow::bail!("injected sell failure");
+                return Err(Rejected("injected sell failure".into()).into());
             }
             self.fill(Side::Sell, code, qty)
         }
@@ -140,6 +160,9 @@ pub(crate) mod fake {
             Ok(())
         }
         async fn positions(&self) -> anyhow::Result<Vec<Position>> {
+            if self.positions_error {
+                anyhow::bail!("injected positions error");
+            }
             Ok(self.positions.lock().unwrap().clone())
         }
         async fn account_value_krw(&self) -> anyhow::Result<f64> {

@@ -33,7 +33,12 @@ pub fn run() {
                     tauri::async_runtime::spawn(runtime::run(app.handle().clone(), kis, view, rx));
                 }
                 Err(e) => {
+                    use tauri_plugin_notification::NotificationExt;
                     log::error!("runtime not started: {e:#}");
+                    let body = format!("자동매매가 시작되지 않았습니다(설정 또는 KIS 자격증명 확인): {e:#}");
+                    if let Err(n) = app.notification().builder().title("Stock Daytrader").body(body).show() {
+                        log::error!("notification failed: {n}");
+                    }
                     view.lock().unwrap().last_error = Some(format!("자동매매 시작 안 됨: {e:#}"));
                 }
             }

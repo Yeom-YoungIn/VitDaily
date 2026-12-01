@@ -9,7 +9,7 @@ use crate::journal::{to_scored, DayRecord};
 use crate::judgment::{Indicators, Regime};
 use crate::scoring::rolling_scores;
 use crate::storage::write_json_atomic;
-use crate::vote::Decision;
+use crate::vote::{Decision, RestReason};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecentDay {
@@ -49,7 +49,13 @@ pub fn build(history: &[DayRecord], s: &ContextSettings, window: usize, now: Dat
     let mut days: Vec<&DayRecord> = history.iter().collect();
     days.sort_by_key(|d| d.date);
 
-    let recent_days = days[days.len().saturating_sub(s.recent_days)..]
+    // 휴장일 기록은 일지에만 남기고 최근 일자에는 넣지 않는다.
+    let open_days: Vec<&DayRecord> = days
+        .iter()
+        .copied()
+        .filter(|d| !matches!(d.plan.decision, Decision::Rest { reason: RestReason::NotTradingDay }))
+        .collect();
+    let recent_days = open_days[open_days.len().saturating_sub(s.recent_days)..]
         .iter()
         .map(|d| RecentDay {
             date: d.date,
@@ -137,7 +143,10 @@ mod tests {
         let mut rest = record(d(3), None, vec![judgment(d(3), "A", Regime::Up)]);
         rest.plan.decision = Decision::Rest { reason: crate::vote::RestReason::NoJudgments };
         rest.plan.budget_krw = 0;
+        let mut closed = record(d(4), None, vec![]);
+        closed.plan.decision = Decision::Rest { reason: crate::vote::RestReason::NotTradingDay };
         let days = vec![
+            closed,
             record(d(1), Some(Regime::Up), vec![]),
             record(d(2), Some(Regime::Up), vec![judgment(d(2), "A", Regime::Up)]),
             rest,
@@ -147,5 +156,6 @@ mod tests {
         assert_eq!(c.recent_days[2].decision_label, "쉼(NoJudgments)");
         assert_eq!(c.recent_days[2].pnl_pct, 0.0);
         assert!(c.recent_days[2].actual_regime.is_none());
+        assert_eq!(c.recent_days.len(), 3, "휴장일 기록은 최근 일자에서 뺀다");
     }
 }
