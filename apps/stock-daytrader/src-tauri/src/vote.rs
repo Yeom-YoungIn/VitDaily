@@ -1,0 +1,151 @@
+use crate::config::VoteSettings;
+use crate::judgment::{Judgment, Regime};
+use crate::scoring::ModelScore;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RestReason {
+    NoJudgments,
+    LowShare { share: f64 },
+    Halted,
+    StoppedByUser,
+    NotTradingDay,
+    StartedLate,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Decision {
+    Trade { regime: Regime, share: f64, voters: Vec<String> },
+    Rest { reason: RestReason },
+}
+
+pub fn decide(judgments: &[Judgment], scores: &[ModelScore], s: &VoteSettings) -> Decision {
+    // 같은 모델의 파일이 여러 개면 가장 늦게 쓴 것만 투표한다.
+    let mut latest: BTreeMap<&str, &Judgment> = BTreeMap::new();
+    for j in judgments.iter().filter(|j| j.regime.is_some()) {
+        let slot = latest.entry(j.model_id.as_str()).or_insert(j);
+        if j.written_at > slot.written_at {
+            *slot = j;
+        }
+    }
+
+    let mut scores: Vec<&ModelScore> = scores.iter().collect();
+    scores.sort_by(|a, b| b.accuracy.total_cmp(&a.accuracy).then_with(|| a.model_id.cmp(&b.model_id)));
+    let ranked: Vec<(&Judgment, f64)> = scores
+        .into_iter()
+        .filter(|sc| sc.total as usize >= s.window_days)
+        .filter_map(|sc| latest.get(sc.model_id.as_str()).map(|j| (*j, sc.accuracy)))
+        .collect();
+    let voters: Vec<(&Judgment, f64)> = if ranked.len() >= s.top_k {
+        ranked.into_iter().take(s.top_k).collect()
+    } else {
+        latest.values().map(|j| (*j, 1.0)).collect()
+    };
+
+    let mut by_regime: BTreeMap<Regime, f64> = BTreeMap::new();
+    let mut sum = 0.0;
+    for (j, w) in &voters {
+        let w = if s.use_confidence { w * j.confidence.unwrap_or(0.0) } else { *w };
+        if let Some(r) = j.regime {
+            *by_regime.entry(r).or_default() += w;
+            sum += w;
+        }
+    }
+    let Some((regime, top)) = by_regime.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) else {
+        return Decision::Rest { reason: RestReason::NoJudgments };
+    };
+    if sum <= 0.0 {
+        return Decision::Rest { reason: RestReason::NoJudgments };
+    }
+    let share = top / sum;
+    if share < s.min_share {
+        return Decision::Rest { reason: RestReason::LowShare { share } };
+    }
+    Decision::Trade { regime, share, voters: voters.iter().map(|(j, _)| j.model_id.clone()).collect() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::judgment::{Indicators, JudgmentStatus};
+    use chrono::{DateTime, NaiveDate};
+
+    fn j(model: &str, regime: Regime, written: &str) -> Judgment {
+        Judgment {
+            schema_version: 1,
+            date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            model_id: model.into(),
+            status: JudgmentStatus::Ok,
+            regime: Some(regime),
+            confidence: None,
+            reasons: vec![],
+            indicators: Indicators {
+                sp500_pct: None,
+                nasdaq_pct: None,
+                dow_pct: None,
+                sox_pct: None,
+                us_futures_pct: None,
+                usdkrw: None,
+                usdkrw_change_pct: None,
+                kospi200_prev_pct: None,
+                foreign_net_buy_krw_bn: None,
+            },
+            events_today: vec![],
+            sources: vec![],
+            written_at: DateTime::parse_from_rfc3339(written).unwrap(),
+        }
+    }
+
+    fn sc(model: &str, accuracy: f64) -> ModelScore {
+        ModelScore { model_id: model.into(), hits: 0, total: 20, accuracy }
+    }
+
+    fn vs() -> VoteSettings {
+        VoteSettings { window_days: 20, top_k: 3, min_share: 0.6, use_confidence: false }
+    }
+
+    const T: &str = "2026-12-01T08:30:00+09:00";
+
+    #[test]
+    fn top_k_weighted_vote_trades() {
+        let js = [j("a", Regime::Up, T), j("b", Regime::Up, T), j("c", Regime::Down, T), j("d", Regime::Down, T)];
+        let scores = [sc("a", 0.7), sc("b", 0.6), sc("c", 0.5), sc("d", 0.2)];
+        let Decision::Trade { regime, share, voters } = decide(&js, &scores, &vs()) else {
+            panic!("expected trade");
+        };
+        assert_eq!(regime, Regime::Up);
+        assert!((share - 1.3 / 1.8).abs() < 1e-9);
+        assert_eq!(voters, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn unsorted_scores_still_pick_top_k() {
+        let js = [j("a", Regime::Up, T), j("b", Regime::Up, T), j("c", Regime::Down, T), j("d", Regime::Down, T)];
+        let scores = [sc("d", 0.2), sc("c", 0.5), sc("b", 0.6), sc("a", 0.7)];
+        let Decision::Trade { voters, .. } = decide(&js, &scores, &vs()) else { panic!("expected trade") };
+        assert_eq!(voters, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn split_vote_rests() {
+        let js = [j("a", Regime::Up, T), j("b", Regime::Down, T)];
+        assert_eq!(decide(&js, &[], &vs()), Decision::Rest { reason: RestReason::LowShare { share: 0.5 } });
+    }
+
+    #[test]
+    fn duplicate_model_counts_once_with_latest_file() {
+        let js = [
+            j("a", Regime::Up, "2026-12-01T08:00:00+09:00"),
+            j("a", Regime::Down, "2026-12-01T08:30:00+09:00"),
+            j("b", Regime::Up, T),
+        ];
+        // 중복을 세면 Up 2/3 으로 거래하지만, 최신 파일만 세면 Up 1 : Down 1 이다.
+        assert_eq!(decide(&js, &[], &vs()), Decision::Rest { reason: RestReason::LowShare { share: 0.5 } });
+    }
+
+    #[test]
+    fn no_judgments_rests() {
+        assert_eq!(decide(&[], &[], &vs()), Decision::Rest { reason: RestReason::NoJudgments });
+    }
+}

@@ -4,6 +4,7 @@ pub mod judgment;
 pub mod scoring;
 pub mod storage;
 pub mod strategy;
+pub mod vote;
 
 pub fn run() {
     tauri::Builder::default()
