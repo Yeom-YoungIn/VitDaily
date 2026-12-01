@@ -1,0 +1,178 @@
+use std::future::Future;
+
+use chrono::{NaiveDate, NaiveTime};
+use serde::{Deserialize, Serialize};
+
+use crate::strategy::Bar;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fill {
+    pub side: Side,
+    pub code: String,
+    pub qty: u64,
+    pub price: f64,
+    pub time: NaiveTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Position {
+    pub code: String,
+    pub qty: u64,
+    pub avg_price: f64,
+}
+
+// `async fn` 대신 `+ Send` future를 명시해야 런타임이 tokio::spawn 할 수 있다. 제네릭으로만 쓴다(dyn 금지).
+pub trait Broker: Send + Sync {
+    fn is_trading_day(&self, date: NaiveDate) -> impl Future<Output = anyhow::Result<bool>> + Send;
+    /// 당일 09:00~현재
+    fn minute_bars(&self, code: &str) -> impl Future<Output = anyhow::Result<Vec<Bar>>> + Send;
+    /// KOSPI200 지수 당일
+    fn index_minute_bars(&self) -> impl Future<Output = anyhow::Result<Vec<Bar>>> + Send;
+    /// 주문번호를 돌려준다
+    fn market_buy(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
+    fn market_sell(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
+    fn positions(&self) -> impl Future<Output = anyhow::Result<Vec<Position>>> + Send;
+    /// 예수금 + 평가액
+    fn account_value_krw(&self) -> impl Future<Output = anyhow::Result<f64>> + Send;
+    fn today_fills(&self) -> impl Future<Output = anyhow::Result<Vec<Fill>>> + Send;
+}
+
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+
+    /// 주문은 즉시 마지막 분봉 close로 체결한다.
+    /// shortcut: 종목 구분 없이 분봉 하나만 쓴다, 여러 종목을 재생하는 테스트가 생기면 code별로 나눈다.
+    pub(crate) struct FakeBroker {
+        pub trading_day: bool,
+        pub bars: Mutex<Vec<Bar>>,
+        pub index_bars: Mutex<Vec<Bar>>,
+        pub cash: Mutex<f64>,
+        pub positions: Mutex<Vec<Position>>,
+        pub fills: Mutex<Vec<Fill>>,
+        pub fail_next_sells: AtomicU32,
+    }
+
+    impl FakeBroker {
+        pub fn new(bars: Vec<Bar>, index_bars: Vec<Bar>, cash: f64) -> Self {
+            Self {
+                trading_day: true,
+                bars: Mutex::new(bars),
+                index_bars: Mutex::new(index_bars),
+                cash: Mutex::new(cash),
+                positions: Mutex::new(Vec::new()),
+                fills: Mutex::new(Vec::new()),
+                fail_next_sells: AtomicU32::new(0),
+            }
+        }
+
+        fn last(&self) -> anyhow::Result<(f64, NaiveTime)> {
+            let bars = self.bars.lock().unwrap();
+            let b = bars.last().ok_or_else(|| anyhow::anyhow!("no bars"))?;
+            Ok((b.close, b.time))
+        }
+
+        fn fill(&self, side: Side, code: &str, qty: u64) -> anyhow::Result<String> {
+            let (price, time) = self.last()?;
+            let mut positions = self.positions.lock().unwrap();
+            let idx = positions.iter().position(|p| p.code == code);
+            match (side, idx) {
+                (Side::Buy, Some(i)) => {
+                    let p = &mut positions[i];
+                    p.avg_price = (p.avg_price * p.qty as f64 + price * qty as f64) / (p.qty + qty) as f64;
+                    p.qty += qty;
+                }
+                (Side::Buy, None) => positions.push(Position { code: code.into(), qty, avg_price: price }),
+                (Side::Sell, Some(i)) if positions[i].qty >= qty => {
+                    positions[i].qty -= qty;
+                    if positions[i].qty == 0 {
+                        positions.remove(i);
+                    }
+                }
+                (Side::Sell, _) => anyhow::bail!("sell {qty} exceeds holding of {code}"),
+            }
+            let signed = if side == Side::Buy { -1.0 } else { 1.0 };
+            *self.cash.lock().unwrap() += signed * price * qty as f64;
+            let mut fills = self.fills.lock().unwrap();
+            fills.push(Fill { side, code: code.into(), qty, price, time });
+            Ok(fills.len().to_string())
+        }
+    }
+
+    impl Broker for FakeBroker {
+        async fn is_trading_day(&self, _date: NaiveDate) -> anyhow::Result<bool> {
+            Ok(self.trading_day)
+        }
+        async fn minute_bars(&self, _code: &str) -> anyhow::Result<Vec<Bar>> {
+            Ok(self.bars.lock().unwrap().clone())
+        }
+        async fn index_minute_bars(&self) -> anyhow::Result<Vec<Bar>> {
+            Ok(self.index_bars.lock().unwrap().clone())
+        }
+        async fn market_buy(&self, code: &str, qty: u64) -> anyhow::Result<String> {
+            self.fill(Side::Buy, code, qty)
+        }
+        async fn market_sell(&self, code: &str, qty: u64) -> anyhow::Result<String> {
+            if self.fail_next_sells.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                anyhow::bail!("injected sell failure");
+            }
+            self.fill(Side::Sell, code, qty)
+        }
+        async fn positions(&self) -> anyhow::Result<Vec<Position>> {
+            Ok(self.positions.lock().unwrap().clone())
+        }
+        async fn account_value_krw(&self) -> anyhow::Result<f64> {
+            let (close, _) = self.last()?;
+            let held: u64 = self.positions.lock().unwrap().iter().map(|p| p.qty).sum();
+            Ok(*self.cash.lock().unwrap() + held as f64 * close)
+        }
+        async fn today_fills(&self) -> anyhow::Result<Vec<Fill>> {
+            Ok(self.fills.lock().unwrap().clone())
+        }
+    }
+
+    mod tests {
+        use super::*;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        // FakeBroker의 future는 await 지점이 없어 한 번 poll로 끝난다.
+        fn ready<F: Future>(f: F) -> F::Output {
+            match pin!(f).poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(v) => v,
+                Poll::Pending => panic!("FakeBroker future pending"),
+            }
+        }
+
+        fn bar(h: u32, m: u32, close: f64) -> Bar {
+            let time = NaiveTime::from_hms_opt(h, m, 0).unwrap();
+            Bar { time, open: close, high: close, low: close, close, volume: 1 }
+        }
+
+        #[test]
+        fn fills_at_last_close_and_injects_sell_failure() {
+            let b = FakeBroker::new(vec![bar(9, 5, 10_000.0)], vec![], 1_000_000.0);
+            ready(b.market_buy("122630", 10)).unwrap();
+            b.bars.lock().unwrap().push(bar(9, 6, 10_100.0));
+            assert_eq!(ready(b.account_value_krw()).unwrap(), 1_001_000.0);
+
+            b.fail_next_sells.store(1, Ordering::SeqCst);
+            assert!(ready(b.market_sell("122630", 10)).is_err());
+            ready(b.market_sell("122630", 10)).unwrap();
+
+            let fills = ready(b.today_fills()).unwrap();
+            assert_eq!(fills.len(), 2);
+            assert_eq!(fills[1], Fill { side: Side::Sell, code: "122630".into(), qty: 10, price: 10_100.0, time: bar(9, 6, 0.0).time });
+            assert!(ready(b.positions()).unwrap().is_empty());
+            assert!(ready(b.market_sell("122630", 1)).is_err(), "보유보다 많이 팔 수 없다");
+        }
+    }
+}
