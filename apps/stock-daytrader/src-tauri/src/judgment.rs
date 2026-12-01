@@ -1,0 +1,128 @@
+use chrono::{DateTime, FixedOffset, NaiveDate};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Regime {
+    Up,
+    Down,
+    Sideways,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgmentStatus {
+    Ok,
+    MarketClosed,
+    InsufficientData,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Indicators {
+    pub sp500_pct: Option<f64>,
+    pub nasdaq_pct: Option<f64>,
+    pub dow_pct: Option<f64>,
+    pub sox_pct: Option<f64>,
+    pub us_futures_pct: Option<f64>,
+    pub usdkrw: Option<f64>,
+    pub usdkrw_change_pct: Option<f64>,
+    pub kospi200_prev_pct: Option<f64>,
+    pub foreign_net_buy_krw_bn: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Judgment {
+    pub schema_version: u32,
+    pub date: NaiveDate,
+    pub model_id: String,
+    pub status: JudgmentStatus,
+    pub regime: Option<Regime>,
+    pub confidence: Option<f64>,
+    pub reasons: Vec<String>,
+    pub indicators: Indicators,
+    pub events_today: Vec<String>,
+    pub sources: Vec<String>,
+    pub written_at: DateTime<FixedOffset>,
+}
+
+pub fn load_judgments(dir: &Path, date: NaiveDate, deadline: DateTime<FixedOffset>) -> Vec<Judgment> {
+    let day_dir = dir.join("judgments").join(date.to_string());
+    let Ok(entries) = std::fs::read_dir(&day_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|p| match crate::storage::read_json::<Judgment>(&p) {
+            Ok(Some(j)) => validate(&j, date, deadline).map(|()| j).map_err(|why| log::warn!("judgment {} skipped: {why}", p.display())).ok(),
+            Ok(None) => None,
+            Err(e) => {
+                log::warn!("judgment {} unreadable: {e}", p.display());
+                None
+            }
+        })
+        .collect()
+}
+
+fn validate(j: &Judgment, date: NaiveDate, deadline: DateTime<FixedOffset>) -> Result<(), &'static str> {
+    if j.status != JudgmentStatus::Ok {
+        return Err("status is not ok");
+    }
+    if j.regime.is_none() {
+        return Err("regime is null");
+    }
+    if j.date != date {
+        return Err("date mismatch");
+    }
+    if j.written_at > deadline {
+        return Err("written after deadline");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn json(model: &str, status: &str, regime: &str, written_at: &str) -> String {
+        format!(
+            r#"{{"schema_version":1,"date":"2026-12-02","model_id":"{model}","status":"{status}","regime":{regime},
+"confidence":0.55,"reasons":["a"],"indicators":{{"sp500_pct":0.8,"nasdaq_pct":null,"dow_pct":null,"sox_pct":2.1,
+"us_futures_pct":null,"usdkrw":1385.2,"usdkrw_change_pct":null,"kospi200_prev_pct":null,"foreign_net_buy_krw_bn":null}},
+"events_today":[],"sources":[],"written_at":"{written_at}"}}"#
+        )
+    }
+
+    fn setup() -> (tempfile::TempDir, std::path::PathBuf, NaiveDate, DateTime<FixedOffset>) {
+        let root = tempfile::tempdir().unwrap();
+        let d = root.path().join("judgments/2026-12-02");
+        fs::create_dir_all(&d).unwrap();
+        let deadline = DateTime::parse_from_rfc3339("2026-12-02T08:45:00+09:00").unwrap();
+        (root, d, NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(), deadline)
+    }
+
+    #[test]
+    fn loads_valid_judgment() {
+        let (root, d, date, dl) = setup();
+        fs::write(d.join("m.json"), json("m", "ok", r#""up""#, "2026-12-02T08:31:12+09:00")).unwrap();
+        let v = load_judgments(root.path(), date, dl);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].regime, Some(Regime::Up));
+    }
+
+    #[test]
+    fn skips_late_tmp_and_closed() {
+        let (root, d, date, dl) = setup();
+        fs::write(d.join("late.json"), json("late", "ok", r#""up""#, "2026-12-02T08:46:00+09:00")).unwrap();
+        fs::write(d.join("x.json.tmp"), json("x", "ok", r#""up""#, "2026-12-02T08:30:00+09:00")).unwrap();
+        fs::write(d.join("closed.json"), json("closed", "market_closed", "null", "2026-12-02T08:30:00+09:00")).unwrap();
+        fs::write(d.join("bad.json"), "{broken").unwrap();
+        assert!(load_judgments(root.path(), date, dl).is_empty());
+    }
+}
