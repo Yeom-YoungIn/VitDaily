@@ -46,6 +46,8 @@ pub enum ExitReason {
     Invalidated,
     ForceClose,
     UserStop,
+    /// 전날 이월 보유분 정리
+    Carryover,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
