@@ -114,7 +114,7 @@ impl DaySession {
                 RiskVerdict::EndDay(r) | RiskVerdict::ExitPosition(r) => Some(Some(r)),
                 RiskVerdict::Ok if self.exiting.is_some() => self.exiting,
                 RiskVerdict::Ok if self.ended.is_some() => Some(self.ended),
-                // 당일 보유는 전략이 있고 exit_only가 아닐 때만 생긴다.
+                RiskVerdict::Ok if self.exit_only => Some(None),
                 RiskVerdict::Ok => match &mut self.strategy {
                     Some((_, s)) => (s.on_bar(bar, &ctx(true)) == Signal::Exit).then_some(None),
                     None => Some(None),
@@ -192,7 +192,8 @@ impl DaySession {
                     h.qty += fill.qty;
                     true
                 }
-                None if pending_match => {
+                // 실패 처리 뒤 늦게 온 계획 종목 매수도 실제 보유이므로 관리한다.
+                None if pending_match || self.plan.instrument.as_ref().is_some_and(|i| i.code == code) => {
                     self.holding = Some((fill.code.clone(), Holding { entry_price: fill.price, qty: fill.qty }));
                     true
                 }
@@ -379,6 +380,25 @@ mod tests {
         assert_eq!(s.realized_pnl(), 0.0);
         assert_eq!(s.ended(), None);
         assert_eq!(step(&mut s, t(9, 6), 20_000.0), vec![Action::Buy { code: "252670".into(), qty: 50 }]);
+    }
+
+    #[test]
+    fn late_buy_fill_after_failure_is_managed() {
+        let mut s = session(StrategyKind::OpenEntry, false);
+        let a = step(&mut s, t(9, 5), 10_000.0);
+        s.on_order_failed(&a[0]);
+        s.on_fill(&fill(Side::Buy, 100, 10_000.0, t(9, 8)));
+        assert_eq!(s.fills().len(), 1);
+        assert_eq!(step(&mut s, t(15, 15), 10_000.0), vec![sell(100, Some(ExitReason::ForceClose))]);
+    }
+
+    #[test]
+    fn fill_of_unknown_code_is_ignored() {
+        let mut s = entered(StrategyKind::OpenEntry);
+        step(&mut s, t(15, 15), 10_000.0);
+        s.on_fill(&Fill { code: "999999".into(), ..fill(Side::Sell, 100, 10_000.0, t(15, 15)) });
+        assert_eq!(s.fills().len(), 1);
+        assert_eq!(step(&mut s, t(15, 16), 10_000.0), vec![], "원 매도 주문은 아직 대기 중이다");
     }
 
     #[test]
