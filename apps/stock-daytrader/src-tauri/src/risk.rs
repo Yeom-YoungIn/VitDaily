@@ -1,0 +1,172 @@
+use chrono::NaiveTime;
+use serde::{Deserialize, Serialize};
+
+use crate::clock::parse_hm;
+use crate::config::{RiskSettings, Times};
+use crate::judgment::Regime;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayTimes {
+    pub entry_start: NaiveTime,
+    pub invalidation_until: NaiveTime,
+    pub force_close: NaiveTime,
+}
+
+impl DayTimes {
+    pub fn from(t: &Times) -> anyhow::Result<Self> {
+        Ok(Self {
+            entry_start: parse_hm(&t.entry_start)?,
+            invalidation_until: parse_hm(&t.invalidation_until)?,
+            force_close: parse_hm(&t.force_close)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Holding {
+    pub entry_price: f64,
+    pub qty: u64,
+}
+
+pub struct RiskInput<'a> {
+    pub now: NaiveTime,
+    pub regime: Regime,
+    pub holding: Option<&'a Holding>,
+    pub last_price: f64,
+    pub realized_pnl: f64,
+    pub daily_budget: f64,
+    pub index_open: f64,
+    pub index_last: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ExitReason {
+    PerTradeStop,
+    DailyLossLimit,
+    Invalidated,
+    ForceClose,
+    UserStop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum RiskVerdict {
+    Ok,
+    ExitPosition(ExitReason),
+    EndDay(ExitReason),
+}
+
+// 임계 비교는 나눗셈 없이 곱셈 형태로 해서 경계값이 정확히 걸리게 한다.
+pub fn evaluate(i: &RiskInput, s: &RiskSettings, t: &DayTimes) -> RiskVerdict {
+    if i.now >= t.force_close {
+        return RiskVerdict::EndDay(ExitReason::ForceClose);
+    }
+
+    let unrealized = i.holding.map_or(0.0, |h| (i.last_price - h.entry_price) * h.qty as f64);
+    if i.daily_budget > 0.0 && (i.realized_pnl + unrealized) * 100.0 <= -s.daily_loss_pct * i.daily_budget {
+        return RiskVerdict::EndDay(ExitReason::DailyLossLimit);
+    }
+
+    if i.now <= t.invalidation_until && i.index_open > 0.0 {
+        let chg = (i.index_last - i.index_open) * 100.0; // 시가 대비 변화율(%) × index_open
+        let wrong = match i.regime {
+            Regime::Up => chg <= -s.invalidation_move_pct * i.index_open,
+            Regime::Down => chg >= s.invalidation_move_pct * i.index_open,
+            Regime::Sideways => chg.abs() >= s.sideways_invalidation_pct * i.index_open,
+        };
+        if wrong {
+            return RiskVerdict::EndDay(ExitReason::Invalidated);
+        }
+    }
+
+    if let Some(h) = i.holding {
+        if i.last_price * 100.0 <= h.entry_price * (100.0 - s.per_trade_stop_pct) {
+            return RiskVerdict::ExitPosition(ExitReason::PerTradeStop);
+        }
+    }
+
+    RiskVerdict::Ok
+}
+
+pub fn monthly_halt(baseline_krw: f64, current_krw: f64, s: &RiskSettings) -> bool {
+    current_krw * 100.0 <= baseline_krw * (100.0 - s.monthly_loss_pct)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Settings;
+
+    fn hm(h: u32, m: u32) -> NaiveTime {
+        NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    }
+
+    fn times() -> DayTimes {
+        DayTimes::from(&Settings::default().times).unwrap()
+    }
+
+    fn input<'a>(now: NaiveTime, regime: Regime, holding: Option<&'a Holding>, last: f64) -> RiskInput<'a> {
+        RiskInput {
+            now,
+            regime,
+            holding,
+            last_price: last,
+            realized_pnl: 0.0,
+            daily_budget: 10_000_000.0,
+            index_open: 1000.0,
+            index_last: 1000.0,
+        }
+    }
+
+    #[test]
+    fn per_trade_stop_triggers_at_threshold() {
+        let s = Settings::default().risk;
+        let h = Holding { entry_price: 10000.0, qty: 1 };
+        let v = |last| evaluate(&input(hm(11, 0), Regime::Up, Some(&h), last), &s, &times());
+        assert_eq!(v(9850.0), RiskVerdict::ExitPosition(ExitReason::PerTradeStop));
+        assert_eq!(v(9851.0), RiskVerdict::Ok);
+    }
+
+    #[test]
+    fn invalidation_depends_on_regime() {
+        let s = Settings::default().risk;
+        let v = |now, regime| {
+            let mut i = input(now, regime, None, 10000.0);
+            i.index_last = 993.0;
+            evaluate(&i, &s, &times())
+        };
+        assert_eq!(v(hm(9, 40), Regime::Up), RiskVerdict::EndDay(ExitReason::Invalidated));
+        assert_eq!(v(hm(9, 40), Regime::Sideways), RiskVerdict::Ok);
+        assert_eq!(v(hm(10, 1), Regime::Up), RiskVerdict::Ok);
+    }
+
+    #[test]
+    fn force_close_wins() {
+        let s = Settings::default().risk;
+        let h = Holding { entry_price: 10000.0, qty: 1000 };
+        let mut i = input(hm(15, 15), Regime::Up, Some(&h), 9000.0);
+        i.realized_pnl = -1_000_000.0;
+        assert_eq!(evaluate(&i, &s, &times()), RiskVerdict::EndDay(ExitReason::ForceClose));
+    }
+
+    #[test]
+    fn daily_loss_counts_unrealized_and_ignores_zero_budget() {
+        let s = Settings::default().risk;
+        let h = Holding { entry_price: 10000.0, qty: 100 };
+        let mut i = input(hm(11, 0), Regime::Up, Some(&h), 9000.0);
+        i.daily_budget = 5_000_000.0; // 한도 100,000, 미실현 -100,000
+        assert_eq!(evaluate(&i, &s, &times()), RiskVerdict::EndDay(ExitReason::DailyLossLimit));
+        i.last_price = 9001.0;
+        assert_eq!(evaluate(&i, &s, &times()), RiskVerdict::ExitPosition(ExitReason::PerTradeStop));
+        i.daily_budget = 0.0;
+        i.last_price = 9900.0;
+        i.realized_pnl = -1.0;
+        assert_eq!(evaluate(&i, &s, &times()), RiskVerdict::Ok);
+    }
+
+    #[test]
+    fn monthly_halt_threshold() {
+        let s = Settings::default().risk;
+        assert!(monthly_halt(10_000_000.0, 9_200_000.0, &s));
+        assert!(!monthly_halt(10_000_000.0, 9_200_001.0, &s));
+    }
+}
