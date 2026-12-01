@@ -55,7 +55,7 @@ pub enum RiskVerdict {
     EndDay(ExitReason),
 }
 
-// 임계 비교는 나눗셈 없이 곱셈 형태로 해서 경계값이 정확히 걸리게 한다.
+// 임계 비교는 나눗셈 없는 곱셈 형태이며 경계값을 포함한다.
 pub fn evaluate(i: &RiskInput, s: &RiskSettings, t: &DayTimes) -> RiskVerdict {
     if i.now >= t.force_close {
         return RiskVerdict::EndDay(ExitReason::ForceClose);
@@ -137,6 +137,14 @@ mod tests {
         assert_eq!(v(hm(9, 40), Regime::Up), RiskVerdict::EndDay(ExitReason::Invalidated));
         assert_eq!(v(hm(9, 40), Regime::Sideways), RiskVerdict::Ok);
         assert_eq!(v(hm(10, 1), Regime::Up), RiskVerdict::Ok);
+
+        let up = |regime, last| {
+            let mut i = input(hm(9, 40), regime, None, 10000.0);
+            i.index_last = last;
+            evaluate(&i, &s, &times())
+        };
+        assert_eq!(up(Regime::Down, 1007.0), RiskVerdict::EndDay(ExitReason::Invalidated));
+        assert_eq!(up(Regime::Sideways, 1010.0), RiskVerdict::EndDay(ExitReason::Invalidated));
     }
 
     #[test]
