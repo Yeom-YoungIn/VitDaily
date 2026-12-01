@@ -12,6 +12,10 @@ pub enum RestReason {
     StoppedByUser,
     NotTradingDay,
     StartedLate,
+    /// 하루 투입금 미설정(0). 일일 손실 한도가 꺼진 채로 거래하지 않는다.
+    NoBudget,
+    /// 일지·계좌·휴장일을 읽지 못해 판단할 수 없음
+    DataError,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

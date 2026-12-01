@@ -1,0 +1,38 @@
+{
+  "ctx_area_fk100": "12345678^01^20220103^20220103^ ^00^00^                                                              ",
+  "ctx_area_nk100": "                                                                                                    ",
+  "output1": [
+    {
+      "ord_dt": "20220103", "ord_gno_brno": "06010", "odno": "0001568198", "orgn_odno": "",
+      "ord_dvsn_name": "시장가", "sll_buy_dvsn_cd": "01", "sll_buy_dvsn_cd_name": "매도",
+      "pdno": "122630", "prdt_name": "KODEX 레버리지", "ord_qty": "100", "ord_unpr": "0",
+      "ord_tmd": "151500", "tot_ccld_qty": "60", "avg_prvs": "10100", "cncl_yn": "",
+      "tot_ccld_amt": "606000", "loan_dt": "", "ordr_empno": "Nsmart", "ord_dvsn_cd": "01",
+      "cncl_cfrm_qty": "0", "rmn_qty": "40", "rjct_qty": "0", "ccld_cndt_name": "None",
+      "inqr_ip_addr": "", "cpbc_ordp_ord_rcit_dvsn_cd": "", "cpbc_ordp_infm_mthd_dvsn_cd": "",
+      "infm_tmd": "", "ctac_tlno": "", "prdt_type_cd": "300", "excg_dvsn_cd": "02",
+      "cpbc_ordp_mtrl_dvsn_cd": "11", "ord_orgno": "00000", "rsvn_ord_end_dt": ""
+    },
+    {
+      "ord_dt": "20220103", "ord_gno_brno": "06010", "odno": "0001568197", "orgn_odno": "",
+      "ord_dvsn_name": "시장가", "sll_buy_dvsn_cd": "02", "sll_buy_dvsn_cd_name": "매수",
+      "pdno": "122630", "prdt_name": "KODEX 레버리지", "ord_qty": "100", "ord_unpr": "0",
+      "ord_tmd": "090500", "tot_ccld_qty": "100", "avg_prvs": "10000", "cncl_yn": "",
+      "tot_ccld_amt": "1000000", "loan_dt": "", "ordr_empno": "Nsmart", "ord_dvsn_cd": "01",
+      "cncl_cfrm_qty": "0", "rmn_qty": "0", "rjct_qty": "0", "ccld_cndt_name": "None",
+      "inqr_ip_addr": "", "cpbc_ordp_ord_rcit_dvsn_cd": "", "cpbc_ordp_infm_mthd_dvsn_cd": "",
+      "infm_tmd": "", "ctac_tlno": "", "prdt_type_cd": "300", "excg_dvsn_cd": "02",
+      "cpbc_ordp_mtrl_dvsn_cd": "11", "ord_orgno": "00000", "rsvn_ord_end_dt": ""
+    }
+  ],
+  "output2": {
+    "tot_ord_qty": "200",
+    "tot_ccld_qty": "160",
+    "tot_ccld_amt": "1606000",
+    "prsm_tlex_smtl": "0",
+    "pchs_avg_pric": "0.0000"
+  },
+  "rt_cd": "0",
+  "msg_cd": "KIOK0510",
+  "msg1": "조회가 완료되었습니다"
+}

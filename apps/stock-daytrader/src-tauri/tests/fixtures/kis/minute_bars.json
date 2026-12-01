@@ -1,0 +1,47 @@
+{
+  "output1": {
+    "acml_tr_pbmn": "96910660000",
+    "acml_vol": "1046883",
+    "hts_kor_isnm": "SK하이닉스",
+    "prdy_ctrt": "-0.11",
+    "prdy_vrss": "-100",
+    "prdy_vrss_sign": "5",
+    "stck_prdy_clpr": "92400",
+    "stck_prpr": "92300"
+  },
+  "output2": [
+    {
+      "acml_tr_pbmn": "55858827400",
+      "cntg_vol": "1383",
+      "stck_bsop_date": "20220902",
+      "stck_cntg_hour": "100000",
+      "stck_hgpr": "92500",
+      "stck_lwpr": "92400",
+      "stck_oprc": "92400",
+      "stck_prpr": "92500"
+    },
+    {
+      "acml_tr_pbmn": "55731000300",
+      "cntg_vol": "1564",
+      "stck_bsop_date": "20220902",
+      "stck_cntg_hour": "095900",
+      "stck_hgpr": "92500",
+      "stck_lwpr": "92400",
+      "stck_oprc": "92500",
+      "stck_prpr": "92400"
+    },
+    {
+      "acml_tr_pbmn": "55500000000",
+      "cntg_vol": "900",
+      "stck_bsop_date": "20220901",
+      "stck_cntg_hour": "153000",
+      "stck_hgpr": "93300",
+      "stck_lwpr": "93100",
+      "stck_oprc": "93100",
+      "stck_prpr": "93200"
+    }
+  ],
+  "rt_cd": "0",
+  "msg_cd": "MCA00000",
+  "msg1": "정상처리 되었습니다!"
+}

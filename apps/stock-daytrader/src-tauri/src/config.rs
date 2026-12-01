@@ -73,6 +73,13 @@ pub struct Settings {
     pub risk: RiskSettings,
     pub mapping: Mapping,
     pub context: ContextSettings,
+    /// KIS 요청 사이 최소 간격. 모의 서버 한도가 초당 약 1회다.
+    #[serde(default = "default_kis_min_interval_ms")]
+    pub kis_min_interval_ms: u64,
+}
+
+fn default_kis_min_interval_ms() -> u64 {
+    1000
 }
 
 impl Default for Settings {
@@ -109,6 +116,7 @@ impl Default for Settings {
                 },
             },
             context: ContextSettings { recent_days: 10, history_days: 60 },
+            kis_min_interval_ms: default_kis_min_interval_ms(),
         }
     }
 }

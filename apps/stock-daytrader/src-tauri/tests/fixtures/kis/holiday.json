@@ -1,0 +1,12 @@
+{
+  "ctx_area_nk": "20230119            ",
+  "ctx_area_fk": "20221227            ",
+  "output": [
+    { "bass_dt": "20221230", "wday_dvsn_cd": "06", "bzdy_yn": "Y", "tr_day_yn": "Y", "opnd_yn": "N", "sttl_day_yn": "N" },
+    { "bass_dt": "20221231", "wday_dvsn_cd": "07", "bzdy_yn": "N", "tr_day_yn": "Y", "opnd_yn": "N", "sttl_day_yn": "N" },
+    { "bass_dt": "20230102", "wday_dvsn_cd": "02", "bzdy_yn": "Y", "tr_day_yn": "Y", "opnd_yn": "Y", "sttl_day_yn": "Y" }
+  ],
+  "rt_cd": "0",
+  "msg_cd": "KIOK0500",
+  "msg1": "조회가 계속됩니다..다음버튼을 Click 하십시오."
+}

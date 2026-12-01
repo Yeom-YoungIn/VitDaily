@@ -4,7 +4,9 @@ pub mod config;
 pub mod context;
 pub mod journal;
 pub mod judgment;
+pub mod kis;
 pub mod risk;
+pub mod runtime;
 pub mod scoring;
 pub mod session;
 pub mod storage;
@@ -15,6 +17,28 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_log::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
+        .setup(|app| {
+            use std::sync::{Arc, Mutex};
+            use tauri::Manager;
+            let (stop, rx) = tokio::sync::mpsc::unbounded_channel();
+            let view = Arc::new(Mutex::new(runtime::RuntimeView::default()));
+            app.manage(runtime::RuntimeHandle { view: view.clone(), stop });
+            let dir = storage::data_dir();
+            // 모드·자격증명은 시작할 때 한 번 읽는다. 바꾸면 앱을 다시 켜야 한다.
+            let client = config::load_settings(&dir).and_then(|s| {
+                kis::KisClient::from_keyring(s.mode, &dir, std::time::Duration::from_millis(s.kis_min_interval_ms))
+            });
+            match client {
+                Ok(kis) => {
+                    tauri::async_runtime::spawn(runtime::run(app.handle().clone(), kis, view, rx));
+                }
+                Err(e) => {
+                    log::error!("runtime not started: {e:#}");
+                    view.lock().unwrap().last_error = Some(format!("자동매매 시작 안 됨: {e:#}"));
+                }
+            }
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

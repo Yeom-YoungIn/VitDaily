@@ -239,6 +239,15 @@ impl DaySession {
         self.carry = Some((code.to_string(), h));
     }
 
+    pub fn plan(&self) -> &DayPlan {
+        &self.plan
+    }
+
+    /// 당일 포지션(이월분 제외)
+    pub fn holding(&self) -> Option<(&str, &Holding)> {
+        self.holding.as_ref().map(|(c, h)| (c.as_str(), h))
+    }
+
     pub fn ended(&self) -> Option<ExitReason> {
         self.ended
     }

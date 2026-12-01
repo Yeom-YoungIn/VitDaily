@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::strategy::Bar;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Side {
     Buy,
     Sell,
@@ -30,13 +30,15 @@ pub struct Position {
 // `async fn` 대신 `+ Send` future를 명시해야 런타임이 tokio::spawn 할 수 있다. 제네릭으로만 쓴다(dyn 금지).
 pub trait Broker: Send + Sync {
     fn is_trading_day(&self, date: NaiveDate) -> impl Future<Output = anyhow::Result<bool>> + Send;
-    /// 당일 09:00~현재
+    /// 당일 분봉(오름차순). 최근 일부만 줄 수 있으므로 호출자가 누적한다.
     fn minute_bars(&self, code: &str) -> impl Future<Output = anyhow::Result<Vec<Bar>>> + Send;
-    /// KOSPI200 지수 당일
+    /// KOSPI200 지수 당일 분봉(오름차순). 최근 일부만 줄 수 있다.
     fn index_minute_bars(&self) -> impl Future<Output = anyhow::Result<Vec<Bar>>> + Send;
     /// 주문번호를 돌려준다
     fn market_buy(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
     fn market_sell(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
+    /// 미체결 잔량 취소
+    fn cancel_order(&self, order_id: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
     fn positions(&self) -> impl Future<Output = anyhow::Result<Vec<Position>>> + Send;
     /// 예수금 + 평가액
     fn account_value_krw(&self) -> impl Future<Output = anyhow::Result<f64>> + Send;
@@ -59,6 +61,8 @@ pub(crate) mod fake {
         pub positions: Mutex<Vec<Position>>,
         pub fills: Mutex<Vec<Fill>>,
         pub fail_next_sells: AtomicU32,
+        /// 설정하면 이 시각까지의 분봉만 보인다(런타임 재생용).
+        pub now: Mutex<Option<NaiveTime>>,
     }
 
     impl FakeBroker {
@@ -71,11 +75,17 @@ pub(crate) mod fake {
                 positions: Mutex::new(Vec::new()),
                 fills: Mutex::new(Vec::new()),
                 fail_next_sells: AtomicU32::new(0),
+                now: Mutex::new(None),
             }
         }
 
+        fn visible(&self, bars: &[Bar]) -> Vec<Bar> {
+            let now = *self.now.lock().unwrap();
+            bars.iter().filter(|b| now.is_none_or(|n| b.time <= n)).cloned().collect()
+        }
+
         fn last(&self) -> anyhow::Result<(f64, NaiveTime)> {
-            let bars = self.bars.lock().unwrap();
+            let bars = self.visible(&self.bars.lock().unwrap());
             let b = bars.last().ok_or_else(|| anyhow::anyhow!("no bars"))?;
             Ok((b.close, b.time))
         }
@@ -112,10 +122,10 @@ pub(crate) mod fake {
             Ok(self.trading_day)
         }
         async fn minute_bars(&self, _code: &str) -> anyhow::Result<Vec<Bar>> {
-            Ok(self.bars.lock().unwrap().clone())
+            Ok(self.visible(&self.bars.lock().unwrap()))
         }
         async fn index_minute_bars(&self) -> anyhow::Result<Vec<Bar>> {
-            Ok(self.index_bars.lock().unwrap().clone())
+            Ok(self.visible(&self.index_bars.lock().unwrap()))
         }
         async fn market_buy(&self, code: &str, qty: u64) -> anyhow::Result<String> {
             self.fill(Side::Buy, code, qty)
@@ -126,12 +136,15 @@ pub(crate) mod fake {
             }
             self.fill(Side::Sell, code, qty)
         }
+        async fn cancel_order(&self, _order_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
         async fn positions(&self) -> anyhow::Result<Vec<Position>> {
             Ok(self.positions.lock().unwrap().clone())
         }
         async fn account_value_krw(&self) -> anyhow::Result<f64> {
-            let (close, _) = self.last()?;
             let held: u64 = self.positions.lock().unwrap().iter().map(|p| p.qty).sum();
+            let close = if held == 0 { 0.0 } else { self.last()?.0 };
             Ok(*self.cash.lock().unwrap() + held as f64 * close)
         }
         async fn today_fills(&self) -> anyhow::Result<Vec<Fill>> {
