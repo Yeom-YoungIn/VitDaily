@@ -59,7 +59,7 @@ launchctl bootstrap gui/$UID ~/Library/LaunchAgents/kr.stock-daytrader.plist
 
 자격증명과 Orca가 필요해 사람이 직접 확인한다. 모드는 `Paper`, 예산은 소액으로 시작한다.
 
-- [ ] 1. Orca 자동화 1개를 수동 실행한다. `judgments/<오늘>/<모델>.json`이 생기고, 앱 로그에서 `load_judgments`가 그 파일을 유효로 읽는지 확인한다.
+- [ ] 1. Orca 자동화 1개를 수동 실행한다. `judgments/<오늘>/<모델>.json`이 생기고, 앱 로그에 `판단 수집: N개 [모델ID, ...]` 줄이 뜨고 해당 모델ID가 들어 있는지 확인한다. 08:50 계획 알림에도 반영된다.
 - [ ] 2. 모의 모드로 1거래일을 무인 운영한다. 아래를 확인한다.
   - [ ] 08:50 계획 알림
   - [ ] 매수 체결
@@ -67,7 +67,7 @@ launchctl bootstrap gui/$UID ~/Library/LaunchAgents/kr.stock-daytrader.plist
   - [ ] 15:30 `journal/<날짜>.json`과 `context/latest.json` 생성
   - [ ] 대시보드에 그날의 수익 행 표시
 - [ ] 3. 장중에 대시보드의 "오늘 중지"를 1회 눌러, 전량 매도와 당일 종료(`StoppedByUser`)를 확인한다.
-- [ ] 4. 토큰이 발급되고(`kis_token.json`), 분봉·지수·잔고 조회가 로그에 오류 없이 찍히는지 확인한다.
+- [ ] 4. `kis_token.json`이 생겼는지, 분봉·지수·잔고 조회 중 error/warn 로그 줄이 없는지 확인한다. 로그는 `tauri dev`의 터미널 출력과 `~/Library/Logs/kr.stock-daytrader/`에 남는다.
 - [ ] 5. 아래 "미검증 가정"을 로그로 확인해 결과를 기록한다.
 - [ ] 6. 5거래일 동안 일지가 쌓이고, 월·일 손실 한도와 알림이 의도대로 동작하는지 본다.
 

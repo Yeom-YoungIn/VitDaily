@@ -174,6 +174,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
 
     let deadline = at(date, parse_hm(&settings.times.judge_deadline)?);
     let judgments = load_judgments(dir, date, deadline);
+    log::info!("판단 수집: {}개 [{}]", judgments.len(), judgments.iter().map(|j| j.model_id.as_str()).collect::<Vec<_>>().join(", "));
     let trading_day = broker.is_trading_day(date).await;
     let decision = match &trading_day {
         Ok(false) => Decision::Rest { reason: RestReason::NotTradingDay },
