@@ -1,0 +1,151 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use chrono::{DateTime, FixedOffset, NaiveDate};
+use serde::{Deserialize, Serialize};
+
+use crate::config::ContextSettings;
+use crate::journal::{to_scored, DayRecord};
+use crate::judgment::{Indicators, Regime};
+use crate::scoring::rolling_scores;
+use crate::storage::write_json_atomic;
+use crate::vote::Decision;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecentDay {
+    pub date: NaiveDate,
+    pub decision_label: String,
+    pub actual_regime: Option<Regime>,
+    pub pnl_pct: f64,
+    pub picks: BTreeMap<String, Regime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryRow {
+    pub date: NaiveDate,
+    pub indicators: Indicators,
+    pub actual_regime: Regime,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelStat {
+    pub model_id: String,
+    pub accuracy: f64,
+    pub total: u32,
+    /// 장 유형 → (적중, 전체)
+    pub by_regime: BTreeMap<Regime, (u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextFile {
+    pub schema_version: u32,
+    pub generated_at: DateTime<FixedOffset>,
+    pub recent_days: Vec<RecentDay>,
+    pub history_table: Vec<HistoryRow>,
+    pub model_stats: Vec<ModelStat>,
+}
+
+pub fn build(history: &[DayRecord], s: &ContextSettings, window: usize, now: DateTime<FixedOffset>) -> ContextFile {
+    let mut days: Vec<&DayRecord> = history.iter().collect();
+    days.sort_by_key(|d| d.date);
+
+    let recent_days = days[days.len().saturating_sub(s.recent_days)..]
+        .iter()
+        .map(|d| RecentDay {
+            date: d.date,
+            decision_label: match &d.plan.decision {
+                Decision::Trade { regime: Regime::Up, .. } => "상승 거래".into(),
+                Decision::Trade { regime: Regime::Down, .. } => "하락 거래".into(),
+                Decision::Trade { regime: Regime::Sideways, .. } => "횡보 거래".into(),
+                Decision::Rest { reason } => format!("쉼({reason:?})"),
+            },
+            actual_regime: d.actual_regime,
+            pnl_pct: if d.plan.budget_krw == 0 { 0.0 } else { d.realized_pnl_krw / d.plan.budget_krw as f64 * 100.0 },
+            picks: d.judgments.iter().filter_map(|j| Some((j.model_id.clone(), j.regime?))).collect(),
+        })
+        .collect();
+
+    let rows: Vec<HistoryRow> = days
+        .iter()
+        .filter_map(|d| {
+            Some(HistoryRow { date: d.date, indicators: d.judgments.first()?.indicators.clone(), actual_regime: d.actual_regime? })
+        })
+        .collect();
+    let history_table = rows[rows.len().saturating_sub(s.history_days)..].to_vec();
+
+    let mut scored = to_scored(history);
+    scored.sort_by_key(|d| d.date);
+    let model_stats = rolling_scores(&scored, window)
+        .into_iter()
+        .map(|m| {
+            let mut by_regime: BTreeMap<Regime, (u32, u32)> = BTreeMap::new();
+            for d in &scored[scored.len().saturating_sub(window)..] {
+                if let Some((_, pick)) = d.picks.iter().find(|(id, _)| *id == m.model_id) {
+                    let e = by_regime.entry(d.actual).or_default();
+                    e.1 += 1;
+                    e.0 += u32::from(*pick == d.actual);
+                }
+            }
+            ModelStat { model_id: m.model_id, accuracy: m.accuracy, total: m.total, by_regime }
+        })
+        .collect();
+
+    ContextFile { schema_version: 1, generated_at: now, recent_days, history_table, model_stats }
+}
+
+pub fn write_latest(dir: &Path, c: &ContextFile) -> anyhow::Result<()> {
+    write_json_atomic(&dir.join("context").join("latest.json"), c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::tests::{judgment, record};
+
+    fn now() -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339("2026-06-01T16:00:00+09:00").unwrap()
+    }
+
+    #[test]
+    fn context_limits_recent_and_history() {
+        let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        // 70일, 실제 장은 짝수 일째 Up / 홀수 일째 Down, 모델 A는 항상 Up 을 고른다.
+        let days: Vec<DayRecord> = (0..70)
+            .map(|i| {
+                let date = start + chrono::Duration::days(i);
+                let actual = if i % 2 == 0 { Regime::Up } else { Regime::Down };
+                record(date, Some(actual), vec![judgment(date, "A", Regime::Up)])
+            })
+            .collect();
+        let c = build(&days, &ContextSettings { recent_days: 10, history_days: 60 }, 20, now());
+        assert_eq!(c.schema_version, 1);
+        assert_eq!(c.recent_days.len(), 10);
+        assert_eq!(c.history_table.len(), 60);
+        assert_eq!(c.recent_days.last().unwrap().date, start + chrono::Duration::days(69));
+        assert_eq!(c.recent_days[0].decision_label, "상승 거래");
+        assert_eq!(c.recent_days[0].pnl_pct, 1.0);
+        // 최근 20일(50..70)에서 짝수 10일이 Up
+        let a = &c.model_stats[0];
+        assert_eq!((a.total, a.accuracy), (20, 0.5));
+        assert_eq!(a.by_regime[&Regime::Up], (10, 10));
+        assert_eq!(a.by_regime[&Regime::Down], (0, 10));
+    }
+
+    #[test]
+    fn history_skips_days_without_judgment_or_actual_and_rest_label() {
+        let d = |n| NaiveDate::from_ymd_opt(2026, 1, n).unwrap();
+        let mut rest = record(d(3), None, vec![judgment(d(3), "A", Regime::Up)]);
+        rest.plan.decision = Decision::Rest { reason: crate::vote::RestReason::NoJudgments };
+        rest.plan.budget_krw = 0;
+        let days = vec![
+            record(d(1), Some(Regime::Up), vec![]),
+            record(d(2), Some(Regime::Up), vec![judgment(d(2), "A", Regime::Up)]),
+            rest,
+        ];
+        let c = build(&days, &ContextSettings { recent_days: 10, history_days: 60 }, 20, now());
+        assert_eq!(c.history_table.iter().map(|h| h.date).collect::<Vec<_>>(), [d(2)]);
+        assert_eq!(c.recent_days[2].decision_label, "쉼(NoJudgments)");
+        assert_eq!(c.recent_days[2].pnl_pct, 0.0);
+        assert!(c.recent_days[2].actual_regime.is_none());
+    }
+}

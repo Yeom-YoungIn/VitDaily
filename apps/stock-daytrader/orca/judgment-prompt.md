@@ -18,7 +18,7 @@ MODEL_ID: claude-opus-5-5
 
 - 데이터 폴더: `~/Library/Application Support/stock-daytrader/`
 - 오늘 날짜(TODAY): 한국 시간(KST) 기준 `YYYY-MM-DD`. 반드시 `TZ=Asia/Seoul date +%F`로 확인한다.
-- 입력: `context/TODAY.json` (앱이 전날 장 마감 후 작성한다)
+- 입력: `context/latest.json` (앱이 전날 장 마감 후 작성한다. `generated_at`이 3일 이상 지났으면 오래된 컨텍스트이므로 `reasons`에 적는다)
 - 출력: `judgments/TODAY/MODEL_ID.json`
 
 ## 1. 판단 대상 (가장 중요)
@@ -34,9 +34,9 @@ MODEL_ID: claude-opus-5-5
 ## 2. 먼저 할 일
 
 1. TODAY를 확인한다. 오늘이 한국 증시 휴장일(주말, 공휴일, 연말 휴장 등)이면 `status: "market_closed"`로 파일을 쓰고 끝낸다.
-2. `context/TODAY.json`을 읽는다. 파일이 없으면 컨텍스트 없이 진행하고, `reasons`에 "컨텍스트 파일 없음"을 적는다.
+2. `context/latest.json`을 읽는다. 파일이 없으면 컨텍스트 없이 진행하고, `reasons`에 "컨텍스트 파일 없음"을 적는다.
    - 최근 N일 일지: 최근 장 흐름과 판단이 어떻게 맞고 틀렸는지 본다.
-   - 비슷했던 과거 날들: 그날 실제 장 유형을 참고한다.
+   - 비슷했던 과거 날들: `history_table`에서 오늘 조사한 지표와 가장 비슷한 날 3–5개를 직접 골라, 그날의 실제 장 유형을 참고한다.
    - 장 유형별·모델별 적중률: 네 모델(MODEL_ID)이 최근 자주 틀린 장 유형이 있으면, 그 판단을 낼 때 확신도를 낮춘다.
 
 ## 3. 조사할 것
