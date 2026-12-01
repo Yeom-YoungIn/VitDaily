@@ -1,0 +1,255 @@
+use std::path::Path;
+
+use chrono::NaiveDate;
+use serde::Serialize;
+use tauri::State;
+
+use crate::clock::{now_kst, parse_hm};
+use crate::config::{self, Instrument, Settings, TradingMode};
+use crate::journal::{self, DayRecord};
+use crate::judgment::{load_judgments, Regime};
+use crate::kis::KEYRING_SERVICE;
+use crate::risk::ExitReason;
+use crate::runtime::RuntimeHandle;
+use crate::storage::data_dir;
+use crate::vote::{Decision, RestReason};
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DayRow {
+    pub date: NaiveDate,
+    pub pnl_pct: Option<f64>,
+    pub label: String,
+    pub hit: Option<bool>,
+    pub exit_reason: Option<ExitReason>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TodayView {
+    pub date: NaiveDate,
+    pub decision: Decision,
+    pub instrument: Option<Instrument>,
+    /// 득표 1위 모델의 근거(최대 3줄)
+    pub reasons: Vec<String>,
+    pub status: String,
+    pub unrealized_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardView {
+    pub mode: TradingMode,
+    pub total_value_krw: Option<f64>,
+    pub month_return_pct: Option<f64>,
+    pub halted: bool,
+    pub today: Option<TodayView>,
+    pub days: Vec<DayRow>,
+    pub last_error: Option<String>,
+}
+
+fn regime_ko(r: Regime) -> &'static str {
+    match r {
+        Regime::Up => "상승",
+        Regime::Down => "하락",
+        Regime::Sideways => "횡보",
+    }
+}
+
+fn rest_ko(r: &RestReason) -> String {
+    match r {
+        RestReason::NoJudgments => "판단 없음".into(),
+        RestReason::LowShare { share } => format!("득표 부족 {:.0}%", share * 100.0),
+        RestReason::Halted => "월 손실 정지".into(),
+        RestReason::StoppedByUser => "사용자 중지".into(),
+        RestReason::NotTradingDay => "휴장".into(),
+        RestReason::StartedLate => "늦은 시작".into(),
+        RestReason::NoBudget => "투입금 미설정".into(),
+        RestReason::DataError => "데이터 오류".into(),
+    }
+}
+
+fn exit_ko(e: ExitReason) -> &'static str {
+    match e {
+        ExitReason::PerTradeStop => "손절",
+        ExitReason::DailyLossLimit => "일일 한도",
+        ExitReason::Invalidated => "판단 틀림",
+        ExitReason::ForceClose => "강제 정리",
+        ExitReason::UserStop => "사용자 중지",
+        ExitReason::Carryover => "이월 정리",
+    }
+}
+
+fn day_pnl_krw(r: &DayRecord) -> f64 {
+    r.realized_pnl_krw + r.carryover_pnl_krw
+}
+
+/// 최신 날짜가 앞에 오는 일별 행
+pub fn dashboard_rows_from_journal(records: &[DayRecord]) -> Vec<DayRow> {
+    let mut rows: Vec<DayRow> = records
+        .iter()
+        .map(|r| {
+            let pnl = day_pnl_krw(r);
+            let budget = r.plan.budget_krw as f64;
+            let (label, hit) = match &r.plan.decision {
+                Decision::Rest { reason } => (format!("쉼 ({})", rest_ko(reason)), None),
+                Decision::Trade { regime, .. } => {
+                    let hit = r.actual_regime.map(|a| a == *regime);
+                    let mark = match hit {
+                        Some(true) => " ✓",
+                        Some(false) => " ✗",
+                        None => "",
+                    };
+                    let exit = r.exit_reason.map(|e| format!(" ({})", exit_ko(e))).unwrap_or_default();
+                    (format!("{} 판단{mark}{exit}", regime_ko(*regime)), hit)
+                }
+            };
+            let resting = matches!(r.plan.decision, Decision::Rest { .. });
+            DayRow {
+                date: r.date,
+                pnl_pct: (budget > 0.0 && !(resting && pnl == 0.0)).then(|| pnl / budget * 100.0),
+                label,
+                hit,
+                exit_reason: r.exit_reason,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| b.date.cmp(&a.date));
+    rows
+}
+
+/// 이번 달 일지 손익을 월초 기준액에 더한 추정치. 기준액이 이번 달 것이 아니면 None.
+pub fn month_summary(records: &[DayRecord], baseline: Option<&config::MonthlyBaseline>, month: &str) -> (Option<f64>, Option<f64>) {
+    let Some(b) = baseline.filter(|b| b.month == month && b.value_krw > 0.0) else { return (None, None) };
+    let pnl: f64 = records.iter().filter(|r| r.date.format("%Y-%m").to_string() == month).map(day_pnl_krw).sum();
+    (Some(b.value_krw + pnl), Some(pnl / b.value_krw * 100.0))
+}
+
+fn build_today(dir: &Path, settings: &Settings, h: &RuntimeHandle, today: NaiveDate) -> Option<TodayView> {
+    let (plan, status, unrealized_pct) = {
+        let v = h.view.lock().unwrap();
+        (v.plan.clone()?, v.status.clone(), v.unrealized_pct)
+    };
+    if plan.date != today {
+        return None;
+    }
+    let reasons = match &plan.decision {
+        Decision::Trade { voters, .. } => {
+            let deadline = today.and_time(parse_hm(&settings.times.judge_deadline).ok()?).and_local_timezone(crate::clock::kst()).single()?;
+            let top = voters.first();
+            load_judgments(dir, today, deadline)
+                .into_iter()
+                .filter(|j| Some(&j.model_id) == top)
+                .max_by_key(|j| j.written_at)
+                .map(|j| j.reasons.into_iter().take(3).collect())
+                .unwrap_or_default()
+        }
+        Decision::Rest { .. } => vec![],
+    };
+    Some(TodayView { date: today, decision: plan.decision, instrument: plan.instrument, reasons, status, unrealized_pct })
+}
+
+#[tauri::command]
+pub fn get_dashboard(handle: State<RuntimeHandle>) -> Result<DashboardView, String> {
+    let dir = data_dir();
+    let err = |e: anyhow::Error| format!("{e:#}");
+    let settings = config::load_settings(&dir).map_err(err)?;
+    let state = config::load_state(&dir).map_err(err)?;
+    let records = journal::load_all(&dir).map_err(err)?;
+    let today = now_kst().date_naive();
+    let month = today.format("%Y-%m").to_string();
+    let (total_value_krw, month_return_pct) = month_summary(&records, state.monthly_baseline.as_ref(), &month);
+    Ok(DashboardView {
+        mode: settings.mode,
+        total_value_krw,
+        month_return_pct,
+        halted: state.halted,
+        today: build_today(&dir, &settings, &handle, today),
+        days: dashboard_rows_from_journal(&records),
+        last_error: handle.view.lock().unwrap().last_error.clone(),
+    })
+}
+
+#[tauri::command]
+pub fn stop_today(handle: State<RuntimeHandle>) -> Result<(), String> {
+    handle.stop.send(()).map_err(|_| "자동매매가 실행 중이 아닙니다".to_string())
+}
+
+#[tauri::command]
+pub fn resume_trading() -> Result<(), String> {
+    let dir = data_dir();
+    let mut st = config::load_state(&dir).map_err(|e| format!("상태를 읽지 못했습니다: {e:#}"))?;
+    st.halted = false;
+    config::save_state(&dir, &st).map_err(|e| format!("상태를 저장하지 못했습니다: {e:#}"))
+}
+
+#[tauri::command]
+pub fn get_settings() -> Result<Settings, String> {
+    config::load_settings(&data_dir()).map_err(|e| format!("설정을 읽지 못했습니다: {e:#}"))
+}
+
+#[tauri::command]
+pub fn save_settings(settings: Settings) -> Result<(), String> {
+    let r = &settings.risk;
+    let pcts = [r.per_trade_stop_pct, r.daily_loss_pct, r.invalidation_move_pct, r.sideways_invalidation_pct, r.monthly_loss_pct];
+    if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 {
+        return Err("위험 한도는 0보다 커야 합니다".into());
+    }
+    if !(settings.vote.min_share > 0.0 && settings.vote.min_share <= 1.0) {
+        return Err("최소 득표율은 0 초과 1 이하여야 합니다".into());
+    }
+    config::save_settings(&data_dir(), &settings).map_err(|e| format!("설정을 저장하지 못했습니다: {e:#}"))
+}
+
+fn validate_credentials(app_key: &str, app_secret: &str, account_no: &str) -> Result<(), String> {
+    if app_key.trim().is_empty() || app_secret.trim().is_empty() {
+        return Err("앱 키와 앱 시크릿을 입력하세요".into());
+    }
+    let ok = account_no.split_once('-').is_some_and(|(a, b)| {
+        a.len() == 8 && b.len() == 2 && (a.chars().chain(b.chars())).all(|c| c.is_ascii_digit())
+    });
+    if !ok {
+        return Err("계좌번호는 8자리-2자리 숫자(예: 12345678-01) 형식이어야 합니다".into());
+    }
+    Ok(())
+}
+
+/// 키체인에만 저장한다. 값은 로그·반환에 쓰지 않는다.
+#[tauri::command]
+pub fn save_kis_credentials(app_key: String, app_secret: String, account_no: String) -> Result<(), String> {
+    validate_credentials(&app_key, &app_secret, &account_no)?;
+    for (k, v) in [("app_key", app_key.trim()), ("app_secret", app_secret.trim()), ("account_no", account_no.trim())] {
+        keyring::Entry::new(KEYRING_SERVICE, k)
+            .and_then(|e| e.set_password(v))
+            .map_err(|e| format!("키체인 저장 실패({k}): {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::tests::record;
+    use crate::judgment::Regime;
+    use crate::vote::{Decision, RestReason};
+
+    #[test]
+    fn rows_have_pnl_pct_and_rest_label() {
+        let d = |n| NaiveDate::from_ymd_opt(2026, 11, n).unwrap();
+        let mut trade = record(d(27), Some(Regime::Up), vec![]);
+        trade.realized_pnl_krw = 4_000.0;
+        let mut rest = record(d(28), None, vec![]);
+        rest.plan.decision = Decision::Rest { reason: RestReason::LowShare { share: 0.52 } };
+        rest.realized_pnl_krw = 0.0;
+        let rows = dashboard_rows_from_journal(&[trade, rest]);
+        assert_eq!(rows[1].pnl_pct, Some(0.4));
+        assert_eq!(rows[1].hit, Some(true));
+        assert!(rows[0].label.contains("쉼") && rows[0].label.contains("52%"));
+        assert_eq!(rows[0].hit, None);
+        assert_eq!(rows[0].date, d(28));
+    }
+
+    #[test]
+    fn credentials_validation() {
+        assert!(validate_credentials("k", "s", "12345678-01").is_ok());
+        assert!(validate_credentials("k", "s", "1234567801").is_err());
+        assert!(validate_credentials("k", " ", "12345678-01").is_err());
+    }
+}

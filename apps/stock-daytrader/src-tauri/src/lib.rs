@@ -1,5 +1,6 @@
 pub mod broker;
 pub mod clock;
+pub mod commands;
 pub mod config;
 pub mod context;
 pub mod journal;
@@ -44,6 +45,14 @@ pub fn run() {
             }
             Ok(())
         })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_dashboard,
+            commands::stop_today,
+            commands::resume_trading,
+            commands::get_settings,
+            commands::save_settings,
+            commands::save_kis_credentials,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
