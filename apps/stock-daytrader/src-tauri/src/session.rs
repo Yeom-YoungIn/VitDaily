@@ -346,6 +346,11 @@ impl DaySession {
         self.entries
     }
 
+    /// 결과 불명 매수 등으로 오늘 신규 진입을 끊었는지. 재계획해도 유지된다.
+    pub fn entries_blocked(&self) -> bool {
+        self.entries_blocked
+    }
+
     /// 현재 전략 인스턴스의 기준가(첫 분봉 시가). 재계획하면 다시 정한다.
     pub fn day_open(&self) -> Option<f64> {
         self.day_open

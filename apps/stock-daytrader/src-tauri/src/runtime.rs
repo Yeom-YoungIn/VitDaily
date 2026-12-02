@@ -147,8 +147,14 @@ pub struct ResumeFacts<'a> {
     pub daily_loss_krw: f64,
     pub entries: u32,
     pub max_entries: u32,
+    pub entries_blocked: bool,
     pub budget_krw: u64,
     pub positions_unknown: bool,
+}
+
+/// 보유 중이거나 거래 계획대로 도는 중이면 재개 대상이 아니다(버튼 숨김).
+fn trading_now(holding: bool, ended: Option<ExitReason>, decision: &Decision) -> bool {
+    holding || (ended.is_none() && matches!(decision, Decision::Trade { .. }))
 }
 
 /// Ok(true)면 재개할 수 있고, Ok(false)면 거래 중이라 해당 없음, Err면 막힌 사유.
@@ -156,7 +162,7 @@ pub fn resume_allowed(f: &ResumeFacts) -> Result<bool, String> {
     if f.mode != TradingMode::Paper {
         return Err("실전 모드에서는 사용할 수 없습니다".into());
     }
-    if f.holding || (f.ended.is_none() && matches!(f.decision, Decision::Trade { .. })) {
+    if trading_now(f.holding, f.ended, f.decision) {
         return Ok(false);
     }
     if f.now >= f.times.force_close {
@@ -177,6 +183,9 @@ pub fn resume_allowed(f: &ResumeFacts) -> Result<bool, String> {
     }
     if f.entries >= f.max_entries {
         return Err("진입 횟수 소진".into());
+    }
+    if f.entries_blocked {
+        return Err("매수 결과 불명으로 오늘 진입 차단".into());
     }
     if f.budget_krw == 0 {
         return Err("투입금 미설정".into());
@@ -942,6 +951,10 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     }
 
     fn resume_check(&self, now: NaiveTime) -> Result<bool, String> {
+        // 매 틱 불리므로 해당 없는 날은 상태 파일을 읽기 전에 숨긴다.
+        if trading_now(self.session.holding().is_some(), self.session.ended(), &self.session.plan().decision) {
+            return Ok(false);
+        }
         let st = config::load_state(self.dir).map_err(|e| format!("상태 파일을 읽지 못함: {e:#}"))?;
         resume_allowed(&ResumeFacts {
             mode: self.settings.mode,
@@ -956,6 +969,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             daily_loss_krw: self.settings.risk.daily_loss_pct / 100.0 * self.morning.budget_krw as f64,
             entries: self.session.entries(),
             max_entries: self.settings.risk.max_entries_per_day,
+            entries_blocked: self.session.entries_blocked(),
             budget_krw: self.settings.daily_budget_krw,
             positions_unknown: self.positions_unknown,
         })
@@ -1281,12 +1295,14 @@ mod tests {
             daily_loss_krw: 20_000.0,
             entries: 1,
             max_entries: 3,
+            entries_blocked: false,
             budget_krw: 1_000_000,
             positions_unknown: false,
         };
         assert_eq!(resume_allowed(&facts(Some(ExitReason::Invalidated), &trade)), Ok(true), "종료");
         assert_eq!(resume_allowed(&facts(None, &rest)), Ok(true), "쉼");
         assert_eq!(resume_allowed(&ResumeFacts { entries: 3, ..facts(None, &rest) }), Err("진입 횟수 소진".to_string()));
+        assert_eq!(resume_allowed(&ResumeFacts { entries_blocked: true, ..facts(None, &rest) }), Err("매수 결과 불명으로 오늘 진입 차단".to_string()));
     }
 
     #[test]
