@@ -10,7 +10,7 @@ use crate::journal::{self, DayRecord};
 use crate::judgment::{load_judgments, Regime};
 use crate::kis::KEYRING_SERVICE;
 use crate::risk::ExitReason;
-use crate::runtime::RuntimeHandle;
+use crate::runtime::{Request, RuntimeHandle};
 use crate::storage::data_dir;
 use crate::vote::{Decision, RestReason};
 
@@ -32,6 +32,12 @@ pub struct TodayView {
     pub reasons: Vec<String>,
     pub status: String,
     pub unrealized_pct: Option<f64>,
+    /// 오후 계획(정오 재판단·수동 재개) 요약
+    pub afternoon: Option<String>,
+    /// 모의 모드에서 지금 거래 재개를 누를 수 있으면 true
+    pub can_resume: bool,
+    /// 모의 모드에서 재개가 막힌 사유
+    pub resume_block: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,7 +54,7 @@ pub struct DashboardView {
     pub last_error: Option<String>,
 }
 
-fn regime_ko(r: Regime) -> &'static str {
+pub(crate) fn regime_ko(r: Regime) -> &'static str {
     match r {
         Regime::Up => "상승",
         Regime::Down => "하락",
@@ -56,7 +62,7 @@ fn regime_ko(r: Regime) -> &'static str {
     }
 }
 
-fn rest_ko(r: &RestReason) -> String {
+pub(crate) fn rest_ko(r: &RestReason) -> String {
     match r {
         RestReason::NoJudgments => "판단 없음".into(),
         RestReason::LowShare { share } => format!("득표 부족 {:.0}%", share * 100.0),
@@ -127,9 +133,11 @@ pub fn month_summary(records: &[DayRecord], baseline: Option<&config::MonthlyBas
 }
 
 fn build_today(dir: &Path, settings: &Settings, h: &RuntimeHandle, today: NaiveDate) -> Option<TodayView> {
-    let (plan, status, unrealized_pct) = {
+    let (plan, status, unrealized_pct, afternoon, can_resume, resume_block) = {
         let v = h.view.lock().unwrap();
-        (v.plan.clone()?, v.status.clone(), v.unrealized_pct)
+        // 재개는 모의 전용이라 실전·미실행이면 버튼도 사유도 내보내지 않는다.
+        let paper = v.mode == Some(TradingMode::Paper);
+        (v.plan.clone()?, v.status.clone(), v.unrealized_pct, v.afternoon.clone(), paper && v.can_resume, v.resume_block.clone().filter(|_| paper))
     };
     if plan.date != today {
         return None;
@@ -147,7 +155,7 @@ fn build_today(dir: &Path, settings: &Settings, h: &RuntimeHandle, today: NaiveD
         }
         Decision::Rest { .. } => vec![],
     };
-    Some(TodayView { date: today, decision: plan.decision, instrument: plan.instrument, reasons, status, unrealized_pct })
+    Some(TodayView { date: today, decision: plan.decision, instrument: plan.instrument, reasons, status, unrealized_pct, afternoon, can_resume, resume_block })
 }
 
 #[tauri::command]
@@ -175,7 +183,26 @@ pub fn get_dashboard(handle: State<RuntimeHandle>) -> Result<DashboardView, Stri
 
 #[tauri::command]
 pub fn stop_today(handle: State<RuntimeHandle>) -> Result<(), String> {
-    handle.stop.send(()).map_err(|_| "자동매매가 실행 중이 아닙니다".to_string())
+    handle.requests.send(Request::Stop).map_err(|_| "자동매매가 실행 중이 아닙니다".to_string())
+}
+
+/// 실전이면 런타임에 묻지 않고 거절한다. 나머지 판정은 런타임이 오늘 상태로 한다.
+pub(crate) async fn resume_now(h: &RuntimeHandle) -> Result<String, String> {
+    let not_running = || "자동매매가 실행 중이 아닙니다".to_string();
+    match h.view.lock().unwrap().mode {
+        None => return Err(not_running()),
+        Some(TradingMode::Live) => return Err("실전 모드에서는 사용할 수 없습니다".into()),
+        Some(TradingMode::Paper) => {}
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    h.requests.send(Request::Resume(tx)).map_err(|_| not_running())?;
+    rx.await.map_err(|_| not_running())?
+}
+
+/// 모의 전용 거래 재개(설계 4.6)
+#[tauri::command]
+pub async fn resume_trading_now(handle: State<'_, RuntimeHandle>) -> Result<String, String> {
+    resume_now(handle.inner()).await
 }
 
 /// 정지를 풀고 월 기준도 지워 다음 계획 때 그 시점 평가액으로 다시 잡는다.
@@ -267,6 +294,16 @@ mod tests {
         let base = |mode| config::MonthlyBaseline { month: "2026-12".into(), value_krw: 1_000_000.0, mode };
         assert_eq!(month_summary(&[live.clone(), paper.clone()], Some(&base(TradingMode::Live)), "2026-12", TradingMode::Live), (Some(1_005_000.0), Some(0.5)));
         assert_eq!(month_summary(&[live, paper], Some(&base(TradingMode::Paper)), "2026-12", TradingMode::Live), (None, None));
+    }
+
+    #[test]
+    fn resume_refused_in_live_mode() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let h = RuntimeHandle { view: Default::default(), requests: tx };
+        h.view.lock().unwrap().mode = Some(TradingMode::Live);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert_eq!(rt.block_on(resume_now(&h)), Err("실전 모드에서는 사용할 수 없습니다".to_string()));
+        assert!(rx.try_recv().is_err(), "실전이면 런타임에 요청을 보내지 않는다");
     }
 
     #[test]

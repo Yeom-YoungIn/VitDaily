@@ -28,9 +28,9 @@ pub fn run() {
         .setup(|app| {
             use std::sync::{Arc, Mutex};
             use tauri::Manager;
-            let (stop, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (requests, rx) = tokio::sync::mpsc::unbounded_channel();
             let view = Arc::new(Mutex::new(runtime::RuntimeView::default()));
-            app.manage(runtime::RuntimeHandle { view: view.clone(), stop });
+            app.manage(runtime::RuntimeHandle { view: view.clone(), requests });
             let dir = storage::data_dir();
             // 모드·자격증명은 시작할 때 한 번 읽는다. 바꾸면 앱을 다시 켜야 한다.
             let client = config::load_settings(&dir).and_then(|s| {
@@ -57,6 +57,7 @@ pub fn run() {
             commands::get_dashboard,
             commands::stop_today,
             commands::resume_trading,
+            commands::resume_trading_now,
             commands::get_settings,
             commands::save_settings,
             commands::save_kis_credentials,

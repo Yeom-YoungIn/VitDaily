@@ -16,6 +16,9 @@ export interface TodayView {
   reasons: string[];
   status: string;
   unrealized_pct: number | null;
+  afternoon: string | null;
+  can_resume: boolean;
+  resume_block: string | null;
 }
 export interface DayRow { date: string; pnl_pct: number | null; label: string; hit: boolean | null; exit_reason: string | null }
 export interface DashboardView {

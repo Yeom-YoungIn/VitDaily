@@ -37,6 +37,9 @@ export default function Dashboard({ onSettings }: { onSettings: () => void }) {
   const resume = () => {
     if (window.confirm("정지를 해제합니다. 월 손실 한도는 지금 계좌 평가액부터 다시 계산합니다. 계속할까요?")) void act("resume_trading");
   };
+  const resumeToday = () => {
+    if (window.confirm("가장 최근 판단으로 투표해 오늘 거래를 다시 시작합니다. 계속할까요?")) void act("resume_trading_now");
+  };
   const stop = () => {
     if (window.confirm("오늘 매매를 중지하고 보유분을 정리합니다. 계속할까요?")) void act("stop_today");
   };
@@ -69,10 +72,25 @@ export default function Dashboard({ onSettings }: { onSettings: () => void }) {
             <Plan decision={v.today.decision} />
             {v.today.instrument && <p>종목: {NAMES[v.today.instrument.code] ?? v.today.instrument.code} / 방식: {method(v.today.instrument)}</p>}
             {v.today.reasons.length > 0 && <p>근거: {v.today.reasons.join(", ")}</p>}
+            {v.today.afternoon && <p>오후: {v.today.afternoon}</p>}
             <div className="flex items-center justify-between pt-1">
               <span>상태: {v.today.status} <b className={tone(v.today.unrealized_pct)}>{v.today.unrealized_pct === null ? "" : pct(v.today.unrealized_pct)}</b></span>
-              <button aria-label="오늘 중지" className="rounded bg-slate-600 px-3 py-1" onClick={stop}>오늘 중지</button>
+              <span className="flex gap-2">
+                {!live && (v.today.can_resume || v.today.resume_block) && (
+                  <button
+                    aria-label="거래 재개"
+                    aria-describedby={v.today.resume_block ? "resume-block" : undefined}
+                    className="rounded bg-emerald-700 px-3 py-1 disabled:opacity-50"
+                    disabled={!v.today.can_resume}
+                    onClick={resumeToday}
+                  >
+                    거래 재개
+                  </button>
+                )}
+                <button aria-label="오늘 중지" className="rounded bg-slate-600 px-3 py-1" onClick={stop}>오늘 중지</button>
+              </span>
             </div>
+            {!live && v.today.resume_block && <p id="resume-block" className="text-right text-sm text-slate-400">재개 불가: {v.today.resume_block}</p>}
           </>
         ) : (
           <p className="text-slate-400">아직 오늘 계획이 없습니다</p>

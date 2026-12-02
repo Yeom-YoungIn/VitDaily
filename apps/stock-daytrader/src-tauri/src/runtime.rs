@@ -7,10 +7,11 @@ use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime};
 use serde::Serialize;
 use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::broker::{Broker, Fill, Position, Rejected, Side};
 use crate::clock::{kst, now_kst, parse_hm};
+use crate::commands::{regime_ko, rest_ko};
 use crate::config::{self, Instrument, MonthlyBaseline, Settings, TradingMode};
 use crate::journal::MiddayOutcome;
 use crate::judgment::{load_judgments, load_midday_judgments, Judgment, Regime};
@@ -102,13 +103,88 @@ pub struct RuntimeView {
     pub status: String,
     pub unrealized_pct: Option<f64>,
     pub last_error: Option<String>,
+    /// 오후 계획(정오 재판단·수동 재개) 요약
+    pub afternoon: Option<String>,
+    pub can_resume: bool,
+    pub resume_block: Option<String>,
 }
 
-/// Task 11이 `app.manage`로 꺼내 쓴다. `stop`에 보내면 오늘 중지다.
+pub type ResumeReply = oneshot::Sender<Result<String, String>>;
+
+/// 화면에서 런타임으로 보내는 요청
+pub enum Request {
+    /// 오늘 중지
+    Stop,
+    /// 모의 전용 거래 재개. 런타임의 처리 결과를 돌려준다.
+    Resume(ResumeReply),
+}
+
+/// Task 11이 `app.manage`로 꺼내 쓴다.
 #[derive(Clone)]
 pub struct RuntimeHandle {
     pub view: Arc<Mutex<RuntimeView>>,
-    pub stop: mpsc::UnboundedSender<()>,
+    pub requests: mpsc::UnboundedSender<Request>,
+}
+
+/// 오늘 거래가 돌지 않는 동안 온 요청. 중지는 버리고(기존 동작) 재개는 거절한다.
+fn reject(r: Request) {
+    if let Request::Resume(reply) = r {
+        let _ = reply.send(Err("지금은 자동매매가 오늘 거래를 진행하고 있지 않습니다".into()));
+    }
+}
+
+/// 수동 재개 판정에 쓰는 오늘 상태(설계 4.6)
+pub struct ResumeFacts<'a> {
+    pub mode: TradingMode,
+    pub now: NaiveTime,
+    pub times: &'a DayTimes,
+    pub startup: StartupMode,
+    pub halted: bool,
+    pub ended: Option<ExitReason>,
+    pub decision: &'a Decision,
+    pub holding: bool,
+    pub realized_pnl: f64,
+    pub daily_loss_krw: f64,
+    pub entries: u32,
+    pub max_entries: u32,
+    pub budget_krw: u64,
+    pub positions_unknown: bool,
+}
+
+/// Ok(true)면 재개할 수 있고, Ok(false)면 거래 중이라 해당 없음, Err면 막힌 사유.
+pub fn resume_allowed(f: &ResumeFacts) -> Result<bool, String> {
+    if f.mode != TradingMode::Paper {
+        return Err("실전 모드에서는 사용할 수 없습니다".into());
+    }
+    if f.holding || (f.ended.is_none() && matches!(f.decision, Decision::Trade { .. })) {
+        return Ok(false);
+    }
+    if f.now >= f.times.force_close {
+        return Err(format!("{} 이후에는 재개할 수 없습니다", f.times.force_close.format("%H:%M")));
+    }
+    if f.now < f.times.entry_start {
+        return Err(format!("{} 전에는 재개할 수 없습니다", f.times.entry_start.format("%H:%M")));
+    }
+    // 늦게 켜진 날은 월 손실 점검을 건너뛰었으므로 재개하지 않는다.
+    if f.startup == StartupMode::ExitOnly {
+        return Err("늦은 시작".into());
+    }
+    if f.halted {
+        return Err("월 손실 한도로 정지".into());
+    }
+    if f.ended == Some(ExitReason::DailyLossLimit) || (f.daily_loss_krw > 0.0 && f.realized_pnl <= -f.daily_loss_krw) {
+        return Err(exit_label(ExitReason::DailyLossLimit).into());
+    }
+    if f.entries >= f.max_entries {
+        return Err("진입 횟수 소진".into());
+    }
+    if f.budget_krw == 0 {
+        return Err("투입금 미설정".into());
+    }
+    if f.positions_unknown {
+        return Err("잔고를 확인하지 못함".into());
+    }
+    Ok(true)
 }
 
 fn at(date: NaiveDate, t: NaiveTime) -> DateTime<FixedOffset> {
@@ -116,7 +192,7 @@ fn at(date: NaiveDate, t: NaiveTime) -> DateTime<FixedOffset> {
 }
 
 /// 일일 루프. 날마다 설정을 다시 읽고 `run_day`를 실제 시계로 돌린다.
-pub async fn run<B: Broker>(app: AppHandle, broker: B, mode: TradingMode, view: Arc<Mutex<RuntimeView>>, mut stop: mpsc::UnboundedReceiver<()>) {
+pub async fn run<B: Broker>(app: AppHandle, broker: B, mode: TradingMode, view: Arc<Mutex<RuntimeView>>, mut requests: mpsc::UnboundedReceiver<Request>) {
     let dir = storage::data_dir();
     let notify = |msg: &str| {
         log::warn!("notify: {msg}");
@@ -141,16 +217,17 @@ pub async fn run<B: Broker>(app: AppHandle, broker: B, mode: TradingMode, view: 
             Ok((settings, (plan, day_close))) if now.time() < day_close => {
                 // 주문은 시작할 때 만든 클라이언트 모드로 나가므로 기록·월 기준도 그 모드로 한다.
                 let settings = Settings { mode, ..settings };
-                sleep_until(at(date, awake_from()), now_kst, WALL_STEP, None).await;
+                while let Some(r) = sleep_until(at(date, awake_from()), now_kst, WALL_STEP, Some(&mut requests)).await {
+                    reject(r); // 장 시작 전 눌린 중지는 버린다
+                }
                 date = now_kst().date_naive(); // 잠자기로 날을 넘겼을 수 있다
-                while stop.try_recv().is_ok() {} // 장 시작 전 눌린 중지는 버린다
                 let caffeinate = std::process::Command::new("caffeinate")
                     .args(["-i", "-w", &std::process::id().to_string()])
                     .spawn()
                     .map_err(|e| log::warn!("caffeinate spawn failed: {e}"))
                     .ok();
                 let ticks = day_ticks(now_kst().time(), plan, day_close);
-                if let Err(e) = run_day(&broker, &settings, &dir, date, ticks.into_iter(), true, &mut stop, &view, &notify).await {
+                if let Err(e) = run_day(&broker, &settings, &dir, date, ticks.into_iter(), true, &mut requests, &view, &notify).await {
                     notify(&format!("런타임 오류: {e:#}"));
                     view.lock().unwrap().last_error = Some(format!("{e:#}"));
                 }
@@ -161,7 +238,9 @@ pub async fn run<B: Broker>(app: AppHandle, broker: B, mode: TradingMode, view: 
             }
             Ok(_) => {}
         }
-        sleep_until(at(date.succ_opt().expect("date in range"), awake_from()), now_kst, WALL_STEP, None).await;
+        while let Some(r) = sleep_until(at(date.succ_opt().expect("date in range"), awake_from()), now_kst, WALL_STEP, Some(&mut requests)).await {
+            reject(r);
+        }
     }
 }
 
@@ -187,7 +266,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     date: NaiveDate,
     ticks: impl Iterator<Item = NaiveTime> + Send,
     realtime: bool,
-    stop: &mut mpsc::UnboundedReceiver<()>,
+    requests: &mut mpsc::UnboundedReceiver<Request>,
     view: &Mutex<RuntimeView>,
     notify: &N,
 ) -> anyhow::Result<()> {
@@ -199,8 +278,12 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     let midday_deadline = at(date, parse_hm(&settings.times.midday_deadline)?);
     let mut ticks = ticks;
     let Some(first) = ticks.next() else { return Ok(()) };
-    if wait(date, first, realtime, stop).await {
-        mark_stopped(dir, date, notify); // 계획 전에 누른 중지는 오늘 쉼으로 반영된다
+    while let Some(r) = wait(date, first, realtime, requests).await {
+        if let Request::Stop = r {
+            mark_stopped(dir, date, notify); // 계획 전에 누른 중지는 오늘 쉼으로 반영된다
+            break;
+        }
+        reject(r);
     }
 
     // 휴장일에는 잔고를 읽지 않는다(주말 잔고 조회 오류 알림 방지).
@@ -234,7 +317,11 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     };
     let plan = plan_for(settings, date, decision);
     notify(&plan_message(&plan));
-    view.lock().unwrap().plan = Some(plan.clone());
+    {
+        let mut v = view.lock().unwrap();
+        v.plan = Some(plan.clone());
+        (v.afternoon, v.can_resume, v.resume_block) = (None, false, None);
+    }
 
     let mut session = DaySession::new(plan.clone(), settings.risk.clone(), times.clone(), mode == StartupMode::ExitOnly);
     if let Some(p) = &carry {
@@ -280,8 +367,18 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     day.applied = day.fills_baseline().await;
 
     for t in ticks {
-        while wait(date, t, realtime, stop).await {
-            day.user_stop().await;
+        while let Some(r) = wait(date, t, realtime, requests).await {
+            let now = if realtime { now_kst().time() } else { t };
+            match r {
+                Request::Stop => day.user_stop(now).await,
+                Request::Resume(reply) => {
+                    let res = day.manual_resume(now).await;
+                    if let Err(why) = &res {
+                        log::warn!("manual resume refused: {why}");
+                    }
+                    let _ = reply.send(res);
+                }
+            }
         }
         if t >= day_close {
             break;
@@ -316,23 +413,23 @@ fn mark_stopped<N: Fn(&str)>(dir: &Path, date: NaiveDate, notify: &N) {
     }
 }
 
-/// `target`(KST 벽시계)까지 기다린다. 기다리는 중 중지 요청이 오면 true.
+/// `target`(KST 벽시계)까지 기다린다. 기다리는 중 요청이 오면 그 요청을 돌려준다.
 async fn sleep_until<F: Fn() -> DateTime<FixedOffset>>(
     target: DateTime<FixedOffset>,
     now: F,
     step: std::time::Duration,
-    mut stop: Option<&mut mpsc::UnboundedReceiver<()>>,
-) -> bool {
+    mut requests: Option<&mut mpsc::UnboundedReceiver<Request>>,
+) -> Option<Request> {
     // tokio 타이머는 잠자기 중 멈추는 단조 시계라 짧게 나눠 자고 매번 벽시계를 다시 읽는다.
     loop {
         let left = (target - now()).to_std().unwrap_or_default();
         if left.is_zero() {
-            return false;
+            return None;
         }
         let nap = tokio::time::sleep(left.min(step));
-        match stop.as_mut() {
+        match requests.as_mut() {
             Some(rx) => tokio::select! {
-                Some(()) = rx.recv() => return true,
+                Some(r) = rx.recv() => return Some(r),
                 _ = nap => {}
             },
             None => nap.await,
@@ -340,12 +437,12 @@ async fn sleep_until<F: Fn() -> DateTime<FixedOffset>>(
     }
 }
 
-/// 실제 시계면 `t`까지 기다린다. 기다리는 중 중지 요청이 오면 true.
-async fn wait(date: NaiveDate, t: NaiveTime, realtime: bool, stop: &mut mpsc::UnboundedReceiver<()>) -> bool {
+/// 실제 시계면 `t`까지 기다린다. 기다리는 중 요청이 오면 그 요청을 돌려준다.
+async fn wait(date: NaiveDate, t: NaiveTime, realtime: bool, requests: &mut mpsc::UnboundedReceiver<Request>) -> Option<Request> {
     if !realtime {
-        return stop.try_recv().is_ok();
+        return requests.try_recv().ok();
     }
-    sleep_until(at(date, t), now_kst, WALL_STEP, Some(stop)).await
+    sleep_until(at(date, t), now_kst, WALL_STEP, Some(requests)).await
 }
 
 async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
@@ -421,15 +518,22 @@ fn plan_for(settings: &Settings, date: NaiveDate, decision: Decision) -> DayPlan
     DayPlan { date, decision, instrument, budget_krw: settings.daily_budget_krw }
 }
 
-fn midday_message(o: &MiddayOutcome, plan: &DayPlan) -> String {
-    match (o, &plan.instrument) {
-        (MiddayOutcome::Applied { decision: Decision::Trade { regime, share, .. } }, Some(i)) => {
-            format!("오후 계획: {regime:?} (득표 {:.0}%) → {} {:?}", share * 100.0, i.code, i.strategy)
-        }
-        (MiddayOutcome::Applied { decision }, _) => format!("오후 계획: {decision:?}"),
-        (MiddayOutcome::KeptMorning { reason }, _) => format!("오후 계획: 오전 계획 유지({reason})"),
-        (MiddayOutcome::Refused { reason }, _) => format!("오후 계획: 재계획 거부({reason})"),
-        (MiddayOutcome::Skipped { reason }, _) => format!("오후 계획: 정오 재판단 안 함({reason})"),
+/// 화면 예: "하락 (득표 80%) → 252670"
+fn plan_label(plan: &DayPlan) -> String {
+    match (&plan.decision, &plan.instrument) {
+        (Decision::Trade { regime, share, .. }, Some(i)) => format!("{} (득표 {:.0}%) → {}", regime_ko(*regime), share * 100.0, i.code),
+        (Decision::Trade { regime, .. }, None) => regime_ko(*regime).into(),
+        (Decision::Rest { reason }, _) => format!("쉼({})", rest_ko(reason)),
+    }
+}
+
+/// 오늘 계획 카드의 "오후:" 줄
+fn afternoon_label(o: &MiddayOutcome, plan: &DayPlan) -> String {
+    match o {
+        MiddayOutcome::Applied { .. } => plan_label(plan),
+        MiddayOutcome::KeptMorning { reason } => format!("오전 계획 유지({reason})"),
+        MiddayOutcome::Refused { reason } => format!("재계획 거부({reason})"),
+        MiddayOutcome::Skipped { reason } => format!("정오 재판단 안 함({reason})"),
     }
 }
 
@@ -709,7 +813,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         if self.midday_outcome.is_none() && now >= self.midday_plan {
             self.run_midday_plan(now).await;
         }
-        self.update_view();
+        self.update_view(now);
     }
 
     fn log_base(&self) {
@@ -765,7 +869,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         // 정오 채점 기준. 모의는 지수 일봉 오늘 행의 현재가, 실전은 마지막 분봉 종가다.
         self.midday_index = self.index.values().next_back().map(|b| b.close).filter(|v| v.is_finite() && *v > 0.0);
         let outcome = self.midday_decide(now).await;
-        (self.notify)(&midday_message(&outcome, self.session.plan()));
+        let label = afternoon_label(&outcome, self.session.plan());
+        (self.notify)(&format!("오후 계획: {label}"));
+        self.view.lock().unwrap().afternoon = Some(label);
         self.midday_outcome = Some(outcome);
     }
 
@@ -786,7 +892,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         let scores = rolling_scores(&journal::to_scored_midday(&history), self.settings.vote.window_days);
         let plan = self.plan_from_vote(&self.midday_judgments, &scores);
         if let Decision::Rest { reason } = &plan.decision {
-            return MiddayOutcome::KeptMorning { reason: format!("{reason:?}") };
+            return MiddayOutcome::KeptMorning { reason: rest_ko(reason) };
         }
         let decision = plan.decision.clone();
         match self.apply_replan(plan, now).await {
@@ -817,7 +923,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         Ok(())
     }
 
-    async fn user_stop(&mut self) {
+    async fn user_stop(&mut self, now: NaiveTime) {
         mark_stopped(self.dir, self.date, self.notify);
         self.reconcile().await;
         if let Some(p) = self.pending.take() {
@@ -825,7 +931,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
         let actions = self.session.user_stop();
         self.execute(actions).await;
-        self.update_view();
+        self.update_view(now);
     }
 
     /// 받는 분봉이 보유 종목의 것일 때만 계산한다.
@@ -835,10 +941,64 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         (Some(code) == self.feed_code.as_deref()).then(|| (last / h.entry_price - 1.0) * 100.0)
     }
 
-    fn update_view(&self) {
+    fn resume_check(&self, now: NaiveTime) -> Result<bool, String> {
+        let st = config::load_state(self.dir).map_err(|e| format!("상태 파일을 읽지 못함: {e:#}"))?;
+        resume_allowed(&ResumeFacts {
+            mode: self.settings.mode,
+            now,
+            times: &self.times,
+            startup: self.startup,
+            halted: st.halted,
+            ended: self.session.ended(),
+            decision: &self.session.plan().decision,
+            holding: self.session.holding().is_some(),
+            realized_pnl: self.session.realized_pnl(),
+            daily_loss_krw: self.settings.risk.daily_loss_pct / 100.0 * self.morning.budget_krw as f64,
+            entries: self.session.entries(),
+            max_entries: self.settings.risk.max_entries_per_day,
+            budget_krw: self.settings.daily_budget_krw,
+            positions_unknown: self.positions_unknown,
+        })
+    }
+
+    /// 모의 전용 수동 재개(설계 4.6). 가장 최근 판단 세트로 투표해 재계획한다.
+    async fn manual_resume(&mut self, now: NaiveTime) -> Result<String, String> {
+        if !self.resume_check(now)? {
+            return Err("거래 중에는 재개할 수 없습니다".into());
+        }
+        let history = journal::load_all(self.dir).map_err(|e| format!("일지를 읽지 못함: {e:#}"))?;
+        let midday = load_midday_judgments(self.dir, self.date, self.midday_deadline);
+        let (set, judgments, scored) = if midday.is_empty() {
+            ("오전", self.judgments.clone(), journal::to_scored(&history))
+        } else {
+            ("정오", midday, journal::to_scored_midday(&history))
+        };
+        let plan = self.plan_from_vote(&judgments, &rolling_scores(&scored, self.settings.vote.window_days));
+        if let Decision::Rest { reason } = &plan.decision {
+            return Err(format!("{set} 판단 투표 결과 쉼({})", rest_ko(reason)));
+        }
+        let label = plan_label(&plan);
+        self.apply_replan(plan, now).await.map_err(|r| match r {
+            ReplanRefusal::SameRegime => "이미 같은 장 유형으로 거래 중".to_string(),
+            ReplanRefusal::DailyLossLimit => exit_label(ExitReason::DailyLossLimit).to_string(),
+        })?;
+        self.manual_resumes.push(now);
+        let msg = format!("거래 재개({set} 판단): {label}");
+        (self.notify)(&msg);
+        self.view.lock().unwrap().afternoon = Some(format!("수동 재개 {} {label}", now.format("%H:%M")));
+        self.update_view(now);
+        Ok(msg)
+    }
+
+    fn update_view(&self, now: NaiveTime) {
         let plan_code = self.session.plan().instrument.as_ref().map(|i| i.code.as_str());
         let unrealized = self.unrealized_pct();
+        let resume = self.resume_check(now);
         let mut v = self.view.lock().unwrap();
+        (v.can_resume, v.resume_block) = match resume {
+            Ok(ok) => (ok, None),
+            Err(why) => (false, Some(why)),
+        };
         (v.status, v.unrealized_pct) = match (self.session.holding(), self.session.ended()) {
             (Some((code, _)), None) if Some(code) != plan_code => ("갈아타는 중".into(), unrealized),
             (Some(_), _) => ("보유 중".into(), unrealized),
@@ -897,7 +1057,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         if let Err(e) = written {
             (self.notify)(&format!("컨텍스트 파일 갱신 실패: {e:#}"));
         }
-        self.update_view();
+        self.update_view(now.time());
     }
 }
 
@@ -972,13 +1132,26 @@ mod tests {
 
         /// `stop_at` 틱 직전에 오늘 중지를 누른다.
         fn run_with_stop(&self, stop_at: Option<NaiveTime>) {
+            self.run_with(stop_at.map(|t| (t, Request::Stop)));
+        }
+
+        /// `at` 틱 직전에 재개를 누르고 런타임의 답을 돌려준다.
+        fn run_with_resume(&self, at: NaiveTime) -> Result<String, String> {
+            let (tx, mut rx) = oneshot::channel();
+            self.run_with(Some((at, Request::Resume(tx))));
+            rx.try_recv().expect("runtime replied")
+        }
+
+        fn run_with(&self, req: Option<(NaiveTime, Request)>) {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let view = Mutex::new(RuntimeView::default());
             let notify = |m: &str| self.notes.lock().unwrap().push(m.to_string());
+            let req = Mutex::new(req);
             let ticks = day_ticks().into_iter().inspect(|n| {
                 *self.broker.now.lock().unwrap() = Some(*n);
-                if Some(*n) == stop_at {
-                    tx.send(()).unwrap();
+                let mut req = req.lock().unwrap();
+                if req.as_ref().is_some_and(|(t, _)| t == n) {
+                    tx.send(req.take().unwrap().1).unwrap();
                 }
             });
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -1075,6 +1248,48 @@ mod tests {
     }
 
     #[test]
+    fn resume_uses_midday_set_when_present() {
+        let mut day = Day::new(); // 오전 a·b 상승
+        let index: Vec<Bar> = flat(1000.0).into_iter().map(|b| if b.time >= t(9, 30) { Bar { open: 990.0, close: 990.0, ..b } } else { b }).collect();
+        day.broker = FakeBroker::new(flat(10_000.0), index, 10_000_000.0);
+        day.write_judgments("midday/", &["a", "b", "c"], Regime::Down);
+        let reply = day.run_with_resume(t(10, 0));
+        assert!(reply.as_ref().is_ok_and(|m| m.contains("정오")), "{reply:?}");
+        assert_eq!(
+            day.fills(),
+            [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(9, 30)), fill(Side::Buy, "252670", t(10, 1)), fill(Side::Sell, "252670", t(15, 15))],
+            "오전 세트였다면 122630을 다시 샀다"
+        );
+        assert_eq!(day.record().manual_resumes, [t(10, 0)]);
+    }
+
+    #[test]
+    fn can_resume_flags() {
+        let times = DayTimes::from(&Settings::default().times).unwrap();
+        let rest = Decision::Rest { reason: RestReason::LowShare { share: 0.5 } };
+        let trade = Decision::Trade { regime: Regime::Up, share: 1.0, voters: vec![] };
+        let facts = |ended, decision| ResumeFacts {
+            mode: TradingMode::Paper,
+            now: t(11, 0),
+            times: &times,
+            startup: StartupMode::Normal,
+            halted: false,
+            ended,
+            decision,
+            holding: false,
+            realized_pnl: 0.0,
+            daily_loss_krw: 20_000.0,
+            entries: 1,
+            max_entries: 3,
+            budget_krw: 1_000_000,
+            positions_unknown: false,
+        };
+        assert_eq!(resume_allowed(&facts(Some(ExitReason::Invalidated), &trade)), Ok(true), "종료");
+        assert_eq!(resume_allowed(&facts(None, &rest)), Ok(true), "쉼");
+        assert_eq!(resume_allowed(&ResumeFacts { entries: 3, ..facts(None, &rest) }), Err("진입 횟수 소진".to_string()));
+    }
+
+    #[test]
     fn midday_replan_bases_on_first_bar_after_replan() {
         let mut day = Day::new();
         std::fs::remove_dir_all(day.dir.path().join("judgments")).unwrap(); // 오전 NoJudgments
@@ -1160,7 +1375,7 @@ mod tests {
         };
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let started = std::time::Instant::now();
-        assert!(!rt.block_on(sleep_until(target, now, std::time::Duration::from_millis(5), None)));
+        assert!(rt.block_on(sleep_until(target, now, std::time::Duration::from_millis(5), None)).is_none());
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
