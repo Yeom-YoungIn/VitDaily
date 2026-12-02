@@ -79,6 +79,8 @@ pub(crate) mod fake {
         pub fail_next_positions: AtomicU32,
         /// 이 횟수만큼 매수를 체결 없이 전송 오류(결과 불명)로 돌려준다.
         pub unknown_next_buys: AtomicU32,
+        /// 이 종목들은 분봉을 돌려주지 않는다(새 종목 분봉이 끝내 오지 않는 경우 재생용).
+        pub silent_codes: Mutex<Vec<String>>,
     }
 
     impl FakeBroker {
@@ -94,6 +96,7 @@ pub(crate) mod fake {
                 now: Mutex::new(None),
                 fail_next_positions: AtomicU32::new(0),
                 unknown_next_buys: AtomicU32::new(0),
+                silent_codes: Mutex::new(Vec::new()),
             }
         }
 
@@ -139,7 +142,10 @@ pub(crate) mod fake {
         async fn is_trading_day(&self, _date: NaiveDate) -> anyhow::Result<bool> {
             Ok(self.trading_day)
         }
-        async fn minute_bars(&self, _code: &str) -> anyhow::Result<Vec<Bar>> {
+        async fn minute_bars(&self, code: &str) -> anyhow::Result<Vec<Bar>> {
+            if self.silent_codes.lock().unwrap().iter().any(|c| c == code) {
+                return Ok(vec![]);
+            }
             Ok(self.visible(&self.bars.lock().unwrap()))
         }
         async fn index_minute_bars(&self) -> anyhow::Result<Vec<Bar>> {

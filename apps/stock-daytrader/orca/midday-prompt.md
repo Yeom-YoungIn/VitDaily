@@ -35,7 +35,7 @@ MODEL_ID: claude-opus-5-5
 ## 2. 먼저 할 일
 
 1. TODAY를 확인한다. 오늘이 한국 증시 휴장일이면 `status: "market_closed"`로 파일을 쓰고 끝낸다.
-2. `context/midday.json`을 읽는다. 파일이 없으면(앱이 오늘 재계획 대상이 아니라고 판단한 날) 장중 상황 없이 진행하고, `reasons`에 "정오 상황 파일 없음"을 적는다. 주요 필드:
+2. `context/midday.json`을 읽는다. 파일이 없으면(앱이 오늘 재계획 대상이 아니라고 판단한 날) 장중 상황 없이 진행하고, `reasons`에 "정오 상황 파일 없음"을 적는다. 파일의 `date`가 TODAY와 다르면 지난 거래일 파일이므로 없는 것으로 보고 똑같이 진행하며, `reasons`에 "정오 상황 파일 없음(날짜 불일치)"을 적는다. 주요 필드:
    - `morning.decision_label`, `morning.judgments`: 오전 계획과 오전 모델 판단. 참고만 하고 그대로 따르지 않는다.
    - `position`: 보유분. 없으면 `null`. 있으면 `code`, `qty`, `avg_price`, `unrealized_pct`.
    - `fills`, `realized_pnl_krw`, `entries_used`, `ended`: 오전 체결, 실현 손익, 진입 횟수, 종료 사유.

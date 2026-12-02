@@ -7,12 +7,12 @@ use tauri::State;
 use crate::clock::{now_kst, parse_hm};
 use crate::config::{self, Instrument, Settings, TradingMode};
 use crate::journal::{self, DayRecord};
-use crate::judgment::{load_judgments, Regime};
+use crate::judgment::{load_judgments, regime_ko};
 use crate::kis::KEYRING_SERVICE;
-use crate::risk::ExitReason;
+use crate::risk::{exit_ko, ExitReason};
 use crate::runtime::{Request, RuntimeHandle};
 use crate::storage::data_dir;
-use crate::vote::{Decision, RestReason};
+use crate::vote::{rest_ko, Decision};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DayRow {
@@ -52,39 +52,6 @@ pub struct DashboardView {
     pub today: Option<TodayView>,
     pub days: Vec<DayRow>,
     pub last_error: Option<String>,
-}
-
-pub(crate) fn regime_ko(r: Regime) -> &'static str {
-    match r {
-        Regime::Up => "상승",
-        Regime::Down => "하락",
-        Regime::Sideways => "횡보",
-    }
-}
-
-pub(crate) fn rest_ko(r: &RestReason) -> String {
-    match r {
-        RestReason::NoJudgments => "판단 없음".into(),
-        RestReason::LowShare { share } => format!("득표 부족 {:.0}%", share * 100.0),
-        RestReason::Halted => "월 손실 정지".into(),
-        RestReason::StoppedByUser => "사용자 중지".into(),
-        RestReason::NotTradingDay => "휴장".into(),
-        RestReason::StartedLate => "늦은 시작".into(),
-        RestReason::NoBudget => "투입금 미설정".into(),
-        RestReason::DataError => "데이터 오류".into(),
-    }
-}
-
-fn exit_ko(e: ExitReason) -> &'static str {
-    match e {
-        ExitReason::PerTradeStop => "손절",
-        ExitReason::DailyLossLimit => "일일 한도",
-        ExitReason::Invalidated => "판단 틀림",
-        ExitReason::ForceClose => "강제 정리",
-        ExitReason::UserStop => "사용자 중지",
-        ExitReason::Carryover => "이월 정리",
-        ExitReason::Replan => "갈아타기",
-    }
 }
 
 fn day_pnl_krw(r: &DayRecord) -> f64 {
@@ -223,6 +190,30 @@ pub fn get_settings() -> Result<Settings, String> {
     config::load_settings(&data_dir()).map_err(|e| format!("설정을 읽지 못했습니다: {e:#}"))
 }
 
+/// 시각이 모두 읽히고 정오 시각이 상황 파일 < 판단 마감 < 오후 계획 < 전량 정리 순서인지 본다.
+fn validate_times(t: &config::Times) -> Result<(), String> {
+    let all = [
+        ("judge_deadline", &t.judge_deadline),
+        ("plan", &t.plan),
+        ("entry_start", &t.entry_start),
+        ("invalidation_until", &t.invalidation_until),
+        ("force_close", &t.force_close),
+        ("day_close", &t.day_close),
+        ("midday_context", &t.midday_context),
+        ("midday_deadline", &t.midday_deadline),
+        ("midday_plan", &t.midday_plan),
+    ];
+    for (name, v) in all {
+        parse_hm(v).map_err(|_| format!("시각 형식이 잘못되었습니다({name}: {v}). HH:MM으로 입력하세요"))?;
+    }
+    let hm = |v: &str| parse_hm(v).expect("checked above");
+    let order = [hm(&t.midday_context), hm(&t.midday_deadline), hm(&t.midday_plan), hm(&t.force_close)];
+    if !order.windows(2).all(|w| w[0] < w[1]) {
+        return Err("정오 시각은 상황 파일 작성 < 정오 판단 마감 < 오후 계획 < 전량 정리 순서여야 합니다".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn save_settings(settings: Settings) -> Result<(), String> {
     let r = &settings.risk;
@@ -233,6 +224,7 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
     if !(settings.vote.min_share > 0.0 && settings.vote.min_share <= 1.0) {
         return Err("최소 득표율은 0 초과 1 이하여야 합니다".into());
     }
+    validate_times(&settings.times)?;
     config::save_settings(&data_dir(), &settings).map_err(|e| format!("설정을 저장하지 못했습니다: {e:#}"))
 }
 
@@ -304,6 +296,16 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         assert_eq!(rt.block_on(resume_now(&h)), Err("실전 모드에서는 사용할 수 없습니다".to_string()));
         assert!(rx.try_recv().is_err(), "실전이면 런타임에 요청을 보내지 않는다");
+    }
+
+    #[test]
+    fn times_validation() {
+        let ok = Settings::default().times;
+        assert_eq!(validate_times(&ok), Ok(()));
+        let swapped = config::Times { midday_plan: "12:40".into(), ..ok.clone() };
+        assert!(validate_times(&swapped).is_err(), "오후 계획이 판단 마감보다 이르면 거부");
+        let bad = config::Times { day_close: "25:00".into(), ..ok };
+        assert!(validate_times(&bad).is_err(), "읽을 수 없는 시각은 거부");
     }
 
     #[test]

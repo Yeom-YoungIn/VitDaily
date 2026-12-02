@@ -11,15 +11,14 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::broker::{Broker, Fill, Position, Rejected, Side};
 use crate::clock::{kst, now_kst, parse_hm};
-use crate::commands::{regime_ko, rest_ko};
 use crate::config::{self, Instrument, MonthlyBaseline, Settings, TradingMode};
 use crate::journal::MiddayOutcome;
-use crate::judgment::{load_judgments, load_midday_judgments, Judgment, Regime};
-use crate::risk::{monthly_halt, DayTimes, ExitReason, Holding};
+use crate::judgment::{load_judgments, load_midday_judgments, regime_ko, Judgment, Regime};
+use crate::risk::{exit_ko, monthly_halt, DayTimes, ExitReason, Holding};
 use crate::scoring::{actual_regime, rolling_scores, ModelScore};
 use crate::session::{Action, DayPlan, DaySession, ReplanRefusal};
 use crate::strategy::{Bar, StrategyKind};
-use crate::vote::{decide, Decision, RestReason};
+use crate::vote::{decide, rest_ko, Decision, RestReason};
 use crate::{context, journal, storage};
 
 /// KRX 정규장 시작(설계 3절). 설정값이 아니라 거래소 시간이다.
@@ -71,26 +70,14 @@ pub fn midday_eligible(
         return Err("월 손실 한도로 정지".into());
     }
     if stopped_by_user || ended == Some(ExitReason::UserStop) {
-        return Err(exit_label(ExitReason::UserStop).into());
+        return Err(exit_ko(ExitReason::UserStop).into());
     }
     if ended == Some(ExitReason::DailyLossLimit) || (daily_loss_krw > 0.0 && realized_pnl <= -daily_loss_krw) {
-        return Err(exit_label(ExitReason::DailyLossLimit).into());
+        return Err(exit_ko(ExitReason::DailyLossLimit).into());
     }
     match morning {
         Decision::Trade { .. } | Decision::Rest { reason: RestReason::NoJudgments | RestReason::LowShare { .. } } => Ok(()),
         Decision::Rest { reason } => Err(format!("오전 쉼({reason:?})")),
-    }
-}
-
-fn exit_label(r: ExitReason) -> &'static str {
-    match r {
-        ExitReason::Invalidated => "판단 틀림",
-        ExitReason::DailyLossLimit => "일일 손실 한도",
-        ExitReason::PerTradeStop => "손절",
-        ExitReason::ForceClose => "강제 정리",
-        ExitReason::UserStop => "사용자 중지",
-        ExitReason::Carryover => "이월",
-        ExitReason::Replan => "재계획",
     }
 }
 
@@ -150,6 +137,8 @@ pub struct ResumeFacts<'a> {
     pub entries_blocked: bool,
     pub budget_krw: u64,
     pub positions_unknown: bool,
+    /// 오늘 월 손실 검사(월 기준 평가액 대조)를 마쳤는지
+    pub monthly_checked: bool,
 }
 
 /// 보유 중이거나 거래 계획대로 도는 중이면 재개 대상이 아니다(버튼 숨김).
@@ -165,11 +154,9 @@ pub fn resume_allowed(f: &ResumeFacts) -> Result<bool, String> {
     if trading_now(f.holding, f.ended, f.decision) {
         return Ok(false);
     }
-    if f.now >= f.times.force_close {
-        return Err(format!("{} 이후에는 재개할 수 없습니다", f.times.force_close.format("%H:%M")));
-    }
-    if f.now < f.times.entry_start {
-        return Err(format!("{} 전에는 재개할 수 없습니다", f.times.entry_start.format("%H:%M")));
+    // 버튼은 진입 시작부터 전량 정리(15:15) 전까지만 보인다(설계 4.6).
+    if f.now >= f.times.force_close || f.now < f.times.entry_start {
+        return Ok(false);
     }
     // 늦게 켜진 날은 월 손실 점검을 건너뛰었으므로 재개하지 않는다.
     if f.startup == StartupMode::ExitOnly {
@@ -178,8 +165,11 @@ pub fn resume_allowed(f: &ResumeFacts) -> Result<bool, String> {
     if f.halted {
         return Err("월 손실 한도로 정지".into());
     }
+    if !f.monthly_checked {
+        return Err("월 손실 검사 미실행".into());
+    }
     if f.ended == Some(ExitReason::DailyLossLimit) || (f.daily_loss_krw > 0.0 && f.realized_pnl <= -f.daily_loss_krw) {
-        return Err(exit_label(ExitReason::DailyLossLimit).into());
+        return Err(exit_ko(ExitReason::DailyLossLimit).into());
     }
     if f.entries >= f.max_entries {
         return Err("진입 횟수 소진".into());
@@ -314,14 +304,14 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     let deadline = at(date, parse_hm(&settings.times.judge_deadline)?);
     let judgments = load_judgments(dir, date, deadline);
     log::info!("판단 수집: {}개 [{}]", judgments.len(), judgments.iter().map(|j| j.model_id.as_str()).collect::<Vec<_>>().join(", "));
-    let decision = match &trading_day {
-        Ok(false) => Decision::Rest { reason: RestReason::NotTradingDay },
+    let (decision, monthly_checked) = match &trading_day {
+        Ok(false) => (Decision::Rest { reason: RestReason::NotTradingDay }, false),
         Err(e) => {
             notify(&format!("휴장일을 확인하지 못해 오늘은 쉽니다: {e:#}"));
-            Decision::Rest { reason: RestReason::DataError }
+            (Decision::Rest { reason: RestReason::DataError }, false)
         }
-        Ok(true) if !positions_ok => Decision::Rest { reason: RestReason::DataError },
-        Ok(true) if mode == StartupMode::ExitOnly => Decision::Rest { reason: RestReason::StartedLate },
+        Ok(true) if !positions_ok => (Decision::Rest { reason: RestReason::DataError }, false),
+        Ok(true) if mode == StartupMode::ExitOnly => (Decision::Rest { reason: RestReason::StartedLate }, false),
         Ok(true) => plan_decision(broker, settings, dir, date, &judgments, notify).await,
     };
     let plan = plan_for(settings, date, decision);
@@ -353,12 +343,14 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         bars: BTreeMap::new(),
         index: BTreeMap::new(),
         fed_until: None,
+        prev_close: None,
         applied: None,
         pending: None,
         sell_failures: 0,
         positions_unknown: !positions_ok,
         morning: plan,
         startup: mode,
+        monthly_checked,
         midday_context,
         midday_plan,
         midday_deadline,
@@ -383,7 +375,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
                 Request::Resume(reply) => {
                     let res = day.manual_resume(now).await;
                     if let Err(why) = &res {
-                        log::warn!("manual resume refused: {why}");
+                        notify(&format!("거래 재개 거부: {why}"));
                     }
                     let _ = reply.send(res);
                 }
@@ -454,6 +446,7 @@ async fn wait(date: NaiveDate, t: NaiveTime, realtime: bool, requests: &mut mpsc
     sleep_until(at(date, t), now_kst, WALL_STEP, Some(requests)).await
 }
 
+/// 결정과 월 손실 검사를 마쳤는지를 돌려준다.
 async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     broker: &B,
     s: &Settings,
@@ -461,8 +454,8 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     date: NaiveDate,
     judgments: &[Judgment],
     notify: &N,
-) -> Decision {
-    let rest = |reason| Decision::Rest { reason };
+) -> (Decision, bool) {
+    let rest = |reason| (Decision::Rest { reason }, false);
     let mut state = match config::load_state(dir) {
         Ok(st) => st,
         Err(e) => {
@@ -503,18 +496,19 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
             }
         }
     }
+    let checked = |reason| (Decision::Rest { reason }, true);
     if s.daily_budget_krw == 0 {
-        return rest(RestReason::NoBudget);
+        return checked(RestReason::NoBudget);
     }
     let history = match journal::load_all(dir) {
         Ok(h) => h,
         Err(e) => {
             notify(&format!("일지를 읽지 못해 오늘은 쉽니다: {e:#}"));
-            return rest(RestReason::DataError);
+            return checked(RestReason::DataError);
         }
     };
     let scores = rolling_scores(&journal::to_scored(&history), s.vote.window_days);
-    decide(judgments, &scores, &s.vote)
+    (decide(judgments, &scores, &s.vote), true)
 }
 
 fn plan_for(settings: &Settings, date: NaiveDate, decision: Decision) -> DayPlan {
@@ -584,6 +578,8 @@ struct DayRun<'a, B, N> {
     bars: BTreeMap<NaiveTime, Bar>,
     index: BTreeMap<NaiveTime, Bar>,
     fed_until: Option<NaiveTime>,
+    /// 재계획으로 분봉 종목을 바꾸기 전 마지막 종가. 새 종목 분봉이 끝내 안 와도 강제 정리 봉을 만든다.
+    prev_close: Option<f64>,
     /// (방향, 종목) → 세션에 넣은 (누적 수량, 누적 금액). None이면 기준을 아직 못 잡았다.
     applied: Option<BTreeMap<(Side, String), (u64, f64)>>,
     pending: Option<Pending>,
@@ -593,6 +589,8 @@ struct DayRun<'a, B, N> {
     /// 오전 계획. 재계획해도 일지의 `plan`은 이것이다.
     morning: DayPlan,
     startup: StartupMode,
+    /// 오전에 월 손실 검사를 마쳤는지. 안 했으면 수동 재개를 거부한다.
+    monthly_checked: bool,
     midday_context: NaiveTime,
     midday_plan: NaiveTime,
     midday_deadline: DateTime<FixedOffset>,
@@ -794,8 +792,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         let mut new: Vec<Bar> = self.bars.range((from, Bound::Included(now))).map(|(_, b)| b.clone()).collect();
         // 동시호가나 조회 실패로 새 봉이 없어도 강제 정리·매도 재시도는 매 틱 돌아야 한다.
         if new.is_empty() && now >= self.times.force_close {
-            if let Some(last) = self.bars.values().next_back() {
-                let c = last.close;
+            if let Some(c) = self.bars.values().next_back().map(|b| b.close).or(self.prev_close) {
                 new.push(Bar { time: now, open: c, high: c, low: c, close: c, volume: 0 });
             }
         }
@@ -840,7 +837,13 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     /// 정오 모델이 읽을 상황 파일. 실패해도 12:50 단계는 그대로 간다.
     fn write_midday_context(&self, now: NaiveTime) {
         if let Err(why) = self.midday_check() {
-            return log::info!("정오 상황 파일 생략: {why}");
+            log::info!("정오 상황 파일 생략: {why}");
+            // 지난 거래일 파일이 남아 있으면 정오 모델이 그것을 오늘 상황으로 읽는다.
+            match std::fs::remove_file(self.dir.join("context").join("midday.json")) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => self.error(format!("이전 정오 상황 파일 삭제 실패: {e}")),
+                _ => {}
+            }
+            return;
         }
         let pct = |v: Option<f64>, base: Option<f64>| v.zip(base.filter(|b| *b > 0.0)).map(|(v, b)| (v / b - 1.0) * 100.0);
         let last = self.bars.values().next_back().map(|b| b.close);
@@ -907,7 +910,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         match self.apply_replan(plan, now).await {
             Ok(()) => MiddayOutcome::Applied { decision },
             Err(ReplanRefusal::SameRegime) => MiddayOutcome::KeptMorning { reason: "오전과 같은 장 유형".into() },
-            Err(ReplanRefusal::DailyLossLimit) => MiddayOutcome::Refused { reason: exit_label(ExitReason::DailyLossLimit).into() },
+            Err(ReplanRefusal::DailyLossLimit) => MiddayOutcome::Refused { reason: exit_ko(ExitReason::DailyLossLimit).into() },
         }
     }
 
@@ -923,6 +926,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.fed_until = Some(self.fed_until.map_or(now, |f| f.max(now)));
         let code = self.session.plan().instrument.as_ref().map(|i| i.code.clone());
         if code.is_some() && code != self.feed_code {
+            self.prev_close = self.bars.values().next_back().map(|b| b.close).or(self.prev_close);
             if let Some(old) = self.feed_code.take() {
                 save_bars(&self.dir.join("bars").join(self.date.to_string()), &old, &std::mem::take(&mut self.bars));
             }
@@ -972,13 +976,14 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             entries_blocked: self.session.entries_blocked(),
             budget_krw: self.settings.daily_budget_krw,
             positions_unknown: self.positions_unknown,
+            monthly_checked: self.monthly_checked,
         })
     }
 
     /// 모의 전용 수동 재개(설계 4.6). 가장 최근 판단 세트로 투표해 재계획한다.
     async fn manual_resume(&mut self, now: NaiveTime) -> Result<String, String> {
         if !self.resume_check(now)? {
-            return Err("거래 중에는 재개할 수 없습니다".into());
+            return Err("거래 중이거나 재개할 수 있는 시간이 아닙니다".into());
         }
         let history = journal::load_all(self.dir).map_err(|e| format!("일지를 읽지 못함: {e:#}"))?;
         let midday = load_midday_judgments(self.dir, self.date, self.midday_deadline);
@@ -994,7 +999,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         let label = plan_label(&plan);
         self.apply_replan(plan, now).await.map_err(|r| match r {
             ReplanRefusal::SameRegime => "이미 같은 장 유형으로 거래 중".to_string(),
-            ReplanRefusal::DailyLossLimit => exit_label(ExitReason::DailyLossLimit).to_string(),
+            ReplanRefusal::DailyLossLimit => exit_ko(ExitReason::DailyLossLimit).to_string(),
         })?;
         self.manual_resumes.push(now);
         let msg = format!("거래 재개({set} 판단): {label}");
@@ -1016,7 +1021,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         (v.status, v.unrealized_pct) = match (self.session.holding(), self.session.ended()) {
             (Some((code, _)), None) if Some(code) != plan_code => ("갈아타는 중".into(), unrealized),
             (Some(_), _) => ("보유 중".into(), unrealized),
-            (None, Some(r)) => (format!("종료({})", exit_label(r)), None),
+            (None, Some(r)) => (format!("종료({})", exit_ko(r)), None),
             (None, None) if matches!(self.session.plan().decision, Decision::Rest { .. }) => ("쉼".into(), None),
             (None, None) => ("대기".into(), None),
         };
@@ -1236,6 +1241,7 @@ mod tests {
     #[test]
     fn midday_skipped_after_user_stop() {
         let day = Day::new();
+        write_json_atomic(&day.dir.path().join("context/midday.json"), &"어제 파일").unwrap();
         day.write_judgments("midday/", &["a", "b", "c"], Regime::Down);
         day.run_with_stop(Some(t(10, 0)));
         assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(10, 0))]);
@@ -1298,11 +1304,38 @@ mod tests {
             entries_blocked: false,
             budget_krw: 1_000_000,
             positions_unknown: false,
+            monthly_checked: true,
         };
         assert_eq!(resume_allowed(&facts(Some(ExitReason::Invalidated), &trade)), Ok(true), "종료");
         assert_eq!(resume_allowed(&facts(None, &rest)), Ok(true), "쉼");
         assert_eq!(resume_allowed(&ResumeFacts { entries: 3, ..facts(None, &rest) }), Err("진입 횟수 소진".to_string()));
         assert_eq!(resume_allowed(&ResumeFacts { entries_blocked: true, ..facts(None, &rest) }), Err("매수 결과 불명으로 오늘 진입 차단".to_string()));
+        assert_eq!(resume_allowed(&ResumeFacts { now: t(15, 15), ..facts(None, &rest) }), Ok(false), "15:15부터는 버튼을 숨긴다");
+        assert_eq!(resume_allowed(&ResumeFacts { now: t(8, 55), ..facts(None, &rest) }), Ok(false), "진입 시작 전에는 버튼을 숨긴다");
+        assert_eq!(resume_allowed(&ResumeFacts { monthly_checked: false, ..facts(None, &rest) }), Err("월 손실 검사 미실행".to_string()));
+    }
+
+    #[test]
+    fn resume_refusal_notifies() {
+        let day = Day::new(); // 오전 상승 거래 중
+        let reply = day.run_with_resume(t(10, 0));
+        assert!(reply.is_err(), "{reply:?}");
+        let notes = day.notes.lock().unwrap();
+        assert!(notes.iter().any(|n| n.starts_with("거래 재개 거부:")), "{notes:?}");
+    }
+
+    #[test]
+    fn force_close_sells_old_holding_when_new_feed_never_arrives() {
+        let mut day = Day::new(); // 오전 상승 → 122630
+        day.write_judgments("midday/", &["a", "b", "c"], Regime::Down);
+        let bars: Vec<Bar> = flat(10_000.0).into_iter().filter(|b| b.time <= t(12, 50)).collect();
+        day.broker = FakeBroker::new(bars, flat(1000.0), 10_000_000.0);
+        day.broker.silent_codes.lock().unwrap().push("252670".into());
+        day.broker.fail_next_sells.store(1, std::sync::atomic::Ordering::SeqCst); // 12:50 갈아타기 매도 실패
+        day.run();
+        // 가짜 체결 시각은 마지막으로 보인 분봉(12:50)이다. 매도는 15:15 강제 정리에서 나간다.
+        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(12, 50))]);
+        assert_eq!(day.record().exit_reason, Some(ExitReason::ForceClose));
     }
 
     #[test]

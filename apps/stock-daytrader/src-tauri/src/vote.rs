@@ -69,6 +69,19 @@ pub fn decide(judgments: &[Judgment], scores: &[ModelScore], s: &VoteSettings) -
     Decision::Trade { regime, share, voters: voters.iter().map(|(j, _)| j.model_id.clone()).collect() }
 }
 
+pub fn rest_ko(r: &RestReason) -> String {
+    match r {
+        RestReason::NoJudgments => "판단 없음".into(),
+        RestReason::LowShare { share } => format!("득표 부족 {:.0}%", share * 100.0),
+        RestReason::Halted => "월 손실 정지".into(),
+        RestReason::StoppedByUser => "사용자 중지".into(),
+        RestReason::NotTradingDay => "휴장".into(),
+        RestReason::StartedLate => "늦은 시작".into(),
+        RestReason::NoBudget => "투입금 미설정".into(),
+        RestReason::DataError => "데이터 오류".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

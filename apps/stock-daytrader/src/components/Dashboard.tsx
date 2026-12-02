@@ -23,6 +23,8 @@ function Plan({ decision }: { decision: Decision }) {
 export default function Dashboard({ onSettings }: { onSettings: () => void }) {
   const [v, setV] = useState<DashboardView | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  // 버튼 동작 실패(재개 거부 등)는 5초 갱신에 지워지지 않게 따로 둔다. 닫거나 다음 동작 때 지운다.
+  const [actErr, setActErr] = useState<string | null>(null);
 
   const load = useCallback(() => {
     invoke<DashboardView>("get_dashboard").then((d) => { setV(d); setErr(null); }, (e) => setErr(String(e)));
@@ -33,7 +35,10 @@ export default function Dashboard({ onSettings }: { onSettings: () => void }) {
     return () => clearInterval(id);
   }, [load]);
 
-  const act = (cmd: string) => invoke(cmd).then(load, (e) => setErr(String(e)));
+  const act = (cmd: string) => {
+    setActErr(null);
+    return invoke(cmd).then(load, (e) => setActErr(String(e)));
+  };
   const resume = () => {
     if (window.confirm("정지를 해제합니다. 월 손실 한도는 지금 계좌 평가액부터 다시 계산합니다. 계속할까요?")) void act("resume_trading");
   };
@@ -54,6 +59,12 @@ export default function Dashboard({ onSettings }: { onSettings: () => void }) {
         <span>{live ? "실전" : "모의"}{restart && ` · 설정은 ${v.mode === "Live" ? "실전" : "모의"}, 재시작 필요`}</span>
         <button className="text-sm font-normal underline" onClick={onSettings}>설정</button>
       </div>
+      {actErr && (
+        <div role="alert" className="flex items-center justify-between rounded bg-amber-900 px-3 py-2 text-sm">
+          <span>{actErr}</span>
+          <button className="underline" onClick={() => setActErr(null)}>닫기</button>
+        </div>
+      )}
       {(err || v.last_error) && <p role="alert" className="rounded bg-amber-900 px-3 py-2 text-sm">{err ?? v.last_error}</p>}
       {v.halted && (
         <div role="alert" className="flex items-center justify-between rounded bg-amber-900 px-3 py-2 text-sm">

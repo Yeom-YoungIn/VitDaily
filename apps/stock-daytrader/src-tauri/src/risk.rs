@@ -95,6 +95,18 @@ pub fn monthly_halt(baseline_krw: f64, current_krw: f64, s: &RiskSettings) -> bo
     current_krw * 100.0 <= baseline_krw * (100.0 - s.monthly_loss_pct)
 }
 
+pub fn exit_ko(e: ExitReason) -> &'static str {
+    match e {
+        ExitReason::PerTradeStop => "손절",
+        ExitReason::DailyLossLimit => "일일 한도",
+        ExitReason::Invalidated => "판단 틀림",
+        ExitReason::ForceClose => "강제 정리",
+        ExitReason::UserStop => "사용자 중지",
+        ExitReason::Carryover => "이월 정리",
+        ExitReason::Replan => "갈아타기",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -100,6 +100,14 @@ fn validate(j: &Judgment, date: NaiveDate, deadline: DateTime<FixedOffset>) -> R
     Ok(())
 }
 
+pub fn regime_ko(r: Regime) -> &'static str {
+    match r {
+        Regime::Up => "상승",
+        Regime::Down => "하락",
+        Regime::Sideways => "횡보",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
