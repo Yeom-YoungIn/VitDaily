@@ -35,6 +35,11 @@ export function DailyPnlChart({ rows }: { rows: DashboardView["daily_pnl"] }) {
   const from = earliest(today, period);
   const shown = rows.filter(({ date }) => date >= from && date <= today);
   const total = shown.reduce((sum, { pnl }) => sum + pnl, 0);
+  const noTrade = Object.entries(shown.reduce<Record<string, number>>((acc, { no_trade }) => {
+    if (no_trade) acc[no_trade] = (acc[no_trade] ?? 0) + 1;
+    return acc;
+  }, {}));
+  const noTradeDays = noTrade.reduce((sum, [, n]) => sum + n, 0);
   const highest = Math.max(0, ...shown.map(({ pnl }) => pnl));
   const lowest = Math.min(0, ...shown.map(({ pnl }) => pnl));
   const step = tickStep((highest - lowest) / 3);
@@ -77,6 +82,9 @@ export function DailyPnlChart({ rows }: { rows: DashboardView["daily_pnl"] }) {
           {labels.map(({ value, at, anchor }) => <text key={anchor} x={at} y={193} textAnchor={anchor}>{value.slice(5).replace("-", ".")}</text>)}
         </svg>
       ) : <p className="empty-state">선택한 기간에 거래 일지가 없습니다.</p>}
+      {noTradeDays > 0 && (
+        <p className="dashboard-caption">거래 없는 날 {noTradeDays}일 · {noTrade.map(([why, n]) => `${why} ${n}`).join(" · ")}</p>
+      )}
     </Card>
   );
 }

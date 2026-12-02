@@ -41,7 +41,7 @@ export interface DashboardView {
     cash: number | null;
     cash_ratio: number | null;
   };
-  daily_pnl: { date: string; pnl: number }[];
+  daily_pnl: { date: string; pnl: number; no_trade: string | null }[];
   plan_steps: PlanStep[];
   today_trades: TodayTradesView;
   recent_trades: TradeRow[];

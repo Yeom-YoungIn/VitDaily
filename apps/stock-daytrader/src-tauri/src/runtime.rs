@@ -55,6 +55,11 @@ pub fn startup_mode(now: NaiveTime, has_carryover: bool, t: &DayTimes, plan_time
 
 /// 정오 자동 재계획을 해도 되는 날인지(설계 4.4의 6~8항). 안 되면 사유.
 /// `daily_loss_krw`는 일일 손실 한도 금액(양수). 오늘 실현 손익이 이미 그 아래면 오후에도 거래할 수 없다.
+/// 판단 틀림으로 오전이 끝났지만 정오 재판단에서 재개될 수 있는 상태인가.
+fn awaiting_midday(ended: Option<ExitReason>, eligible: bool, midday_done: bool, now: NaiveTime, midday_plan: NaiveTime) -> bool {
+    ended == Some(ExitReason::Invalidated) && eligible && !midday_done && now < midday_plan
+}
+
 pub fn midday_eligible(
     ended: Option<ExitReason>,
     morning: &Decision,
@@ -1000,7 +1005,10 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             let (ended, base) = (self.session.ended(), self.session.day_open());
             let actions = self.session.on_bar(&bar, index_open, index_last);
             if ended.is_none() && self.session.ended() == Some(ExitReason::Invalidated) {
-                let msg = format!("판단 틀림으로 오늘 거래 종료: 지수 시가 {index_open:.2} → 현재 {index_last:.2} ({:+.2}%)", (index_last / index_open - 1.0) * 100.0);
+                let mut msg = format!("판단 틀림으로 오늘 거래 종료: 지수 시가 {index_open:.2} → 현재 {index_last:.2} ({:+.2}%)", (index_last / index_open - 1.0) * 100.0);
+                if awaiting_midday(self.session.ended(), self.midday_check().is_ok(), self.midday_outcome.is_some(), bar.time, self.midday_plan) {
+                    msg += &format!(" · {} 정오 재판단에서 재개될 수 있습니다", self.midday_plan.format("%H:%M"));
+                }
                 log::warn!("{msg}");
                 (self.notify)(&msg);
             }
@@ -1249,6 +1257,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         (v.status, v.unrealized_pct) = match (self.session.holding(), self.session.ended()) {
             (Some((code, _)), None) if Some(code) != plan_code => ("갈아타는 중".into(), unrealized),
             (Some(_), _) => ("보유 중".into(), unrealized),
+            (None, Some(r)) if awaiting_midday(Some(r), midday_eligible, self.midday_outcome.is_some(), now, self.midday_plan) => ("정오 재판단 대기".into(), None),
             (None, Some(r)) => (format!("종료({})", exit_ko(r)), None),
             (None, None) if matches!(self.session.plan().decision, Decision::Rest { .. }) => ("쉼".into(), None),
             (None, None) => ("대기".into(), None),
@@ -1346,6 +1355,16 @@ mod tests {
     use crate::storage::{read_json, write_json_atomic};
     use crate::strategy::Bar;
     use crate::vote::{Decision, RestReason};
+
+    #[test]
+    fn awaiting_midday_only_before_midday_plan_on_eligible_invalidated_days() {
+        let inv = Some(ExitReason::Invalidated);
+        assert!(awaiting_midday(inv, true, false, t(10, 0), t(12, 50)));
+        assert!(!awaiting_midday(inv, true, false, t(12, 50), t(12, 50)), "정오 재판단 시각이 지나면 대기가 아니다");
+        assert!(!awaiting_midday(inv, true, true, t(11, 0), t(12, 50)), "이미 정오 결과가 있으면 대기가 아니다");
+        assert!(!awaiting_midday(inv, false, false, t(10, 0), t(12, 50)), "정오 재판단 대상이 아니면 그대로 종료");
+        assert!(!awaiting_midday(Some(ExitReason::UserStop), true, false, t(10, 0), t(12, 50)));
+    }
 
     #[test]
     fn balance_request_reuses_the_result_until_cache_expires() {
@@ -1616,7 +1635,7 @@ mod tests {
         );
         assert!(matches!(day.record().midday_outcome, Some(MiddayOutcome::Applied { .. })));
         let notes = day.notes.lock().unwrap();
-        assert!(notes.iter().any(|n| n == "판단 틀림으로 오늘 거래 종료: 지수 시가 1000.00 → 현재 990.00 (-1.00%)"), "{notes:?}");
+        assert!(notes.iter().any(|n| n == "판단 틀림으로 오늘 거래 종료: 지수 시가 1000.00 → 현재 990.00 (-1.00%) · 12:50 정오 재판단에서 재개될 수 있습니다"), "{notes:?}");
     }
 
     #[test]

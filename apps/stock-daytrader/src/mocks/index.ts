@@ -130,7 +130,7 @@ export const mockApi = {
       }
     }
     const daily_pnl = [25_000, -12_000, 48_000, 32_000, -18_000, 62_000, 40_000, -24_000, 88_000, 40_000, 0, 48_000]
-      .map((pnl, i, all) => ({ date: shiftDate(date, (i - all.length + 1) * 2), pnl: mode === "Paper" ? pnl : Math.round(pnl * -0.28) }));
+      .map((pnl, i, all) => ({ date: shiftDate(date, (i - all.length + 1) * 2), pnl: mode === "Paper" ? pnl : Math.round(pnl * -0.28), no_trade: pnl === 0 ? "판단 갈림" : null }));
     const enabled = getConfig(mode).enabled;
     const { cash_krw, total_eval_krw } = holdings(mode);
     const today_realized = fills.reduce((sum, row) => sum + (row.realized_pnl ?? 0), 0);

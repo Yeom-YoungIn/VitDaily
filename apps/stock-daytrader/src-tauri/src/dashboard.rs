@@ -40,6 +40,8 @@ pub struct Metrics {
 pub struct DailyPnl {
     pub date: NaiveDate,
     pub pnl: f64,
+    /// 체결이 없던 거래일의 사유
+    pub no_trade: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +124,7 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
             daily_pnl.push(DailyPnl {
                 date: day.date,
                 pnl,
+                no_trade: no_trade_reason(day),
             });
         }
         if recent_trades.len() < 4 {
@@ -135,6 +138,7 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
         daily_pnl.push(DailyPnl {
             date,
             pnl: day_pnl_krw(day),
+            no_trade: no_trade_reason(day),
         });
     }
     for row in &mut recent_trades {
@@ -227,6 +231,23 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
 
 pub(crate) fn day_pnl_krw(day: &DayRecord) -> f64 {
     day.realized_pnl_krw + day.carryover_pnl_krw
+}
+
+/// 체결이 없는 거래일의 사유. 체결이 있거나 휴장이면 None.
+pub(crate) fn no_trade_reason(day: &DayRecord) -> Option<String> {
+    if !day.fills.is_empty() {
+        return None;
+    }
+    let afternoon = matches!(day.midday_outcome, Some(MiddayOutcome::Applied { .. }));
+    Some(match (&day.plan.decision, day.exit_reason) {
+        (Decision::Rest { reason: RestReason::NotTradingDay }, _) => return None,
+        _ if afternoon => "진입 조건 미충족".into(),
+        (Decision::Rest { reason: RestReason::LowShare { .. } }, _) => "판단 갈림".into(),
+        (Decision::Rest { reason }, _) => rest_ko(reason),
+        (_, Some(ExitReason::Invalidated)) => "판단 틀림 종료".into(),
+        (_, Some(ExitReason::UserStop)) => "사용자 중지".into(),
+        _ => "진입 조건 미충족".into(),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -507,6 +528,33 @@ mod tests {
     use crate::journal::{self, MiddayOutcome};
     use crate::vote::Decision;
     use chrono::NaiveDate;
+
+    #[test]
+    fn no_trade_reason_by_cause() {
+        let day = |f: &dyn Fn(&mut DayRecord)| {
+            let mut d = journal::tests::record(NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(), None, vec![]);
+            f(&mut d);
+            no_trade_reason(&d)
+        };
+        let rest = |r: RestReason| move |d: &mut DayRecord| d.plan.decision = Decision::Rest { reason: r.clone() };
+        assert_eq!(day(&rest(RestReason::LowShare { share: 0.5 })).as_deref(), Some("판단 갈림"));
+        assert_eq!(day(&rest(RestReason::DataError)).as_deref(), Some("데이터 오류"));
+        assert_eq!(day(&rest(RestReason::NotTradingDay)), None, "휴장일은 세지 않는다");
+        assert_eq!(day(&|d| d.exit_reason = Some(ExitReason::Invalidated)).as_deref(), Some("판단 틀림 종료"));
+        assert_eq!(day(&|d| d.exit_reason = Some(ExitReason::UserStop)).as_deref(), Some("사용자 중지"));
+        assert_eq!(day(&|d| d.exit_reason = Some(ExitReason::ForceClose)).as_deref(), Some("진입 조건 미충족"));
+        // 오전에 끊겼어도 정오에 오후 계획이 적용됐다면 오후 진입 조건을 못 맞춘 것이다
+        assert_eq!(
+            day(&|d| {
+                d.exit_reason = Some(ExitReason::Invalidated);
+                d.midday_outcome = Some(MiddayOutcome::Applied { decision: d.plan.decision.clone() });
+            })
+            .as_deref(),
+            Some("진입 조건 미충족")
+        );
+        let traded = day(&|d| d.fills.push(Fill { side: crate::broker::Side::Buy, code: "069500".into(), qty: 1, price: 1.0, time: parse_hm("09:05").unwrap() }));
+        assert_eq!(traded, None);
+    }
 
     #[test]
     fn plan_steps_states_by_time_and_outcome() {
