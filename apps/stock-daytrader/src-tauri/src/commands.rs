@@ -10,6 +10,7 @@ use crate::config::{self, Instrument, Settings, TradingMode};
 use crate::journal::{self, DayRecord};
 use crate::judgment::{load_judgments, regime_ko};
 use crate::broker::Balance;
+use crate::dashboard::{self, DashboardDetails, DashboardInput};
 use crate::engine::{self, EngineHandle, EngineManager, EngineStatus, Shared};
 use crate::events::{self, Event, Level};
 use crate::kis::{key_name, KeyStore, Keychain, KEY_FIELDS};
@@ -46,6 +47,8 @@ pub struct TodayView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardView {
+    #[serde(flatten)]
+    pub details: DashboardDetails,
     /// 요청한 엔진의 모드
     pub mode: TradingMode,
     /// 그 엔진이 실행 중이면 Some(mode).
@@ -134,20 +137,44 @@ pub fn get_dashboard(mode: TradingMode, engines: State<Shared>) -> Result<Dashbo
     let dir = data_dir();
     let err = |e: anyhow::Error| format!("{e:#}");
     let settings = config::load_settings(&dir).map_err(err)?;
-    let (view, status) = {
+    let snapshot = now_kst();
+    let (handle, status) = {
         let m = engines.lock().unwrap();
-        (m.handle(mode).map(|h| h.view), m.status(mode))
+        (m.handle(mode), m.status(mode))
     };
-    let view = view.unwrap_or_default();
+    let view = handle.as_ref().map(|h| h.view.clone()).unwrap_or_default();
     let running_mode = matches!(status, EngineStatus::Running | EngineStatus::Stopping).then_some(mode);
-    let last_error = view.lock().unwrap().last_error.clone();
+    let (last_error, broker_ok, live_day, balance) = {
+        let mut view = view.lock().unwrap();
+        let balance = view.cached_balance().and_then(|value| value.as_ref().ok()).cloned();
+        if let Some(handle) = handle.filter(|_| status == EngineStatus::Running) {
+            if view.cached_balance().is_none() && !view.balance_refresh_pending {
+                view.balance_refresh_pending = handle.requests.send(Request::Balance(None)).is_ok();
+            }
+        }
+        (view.last_error.clone(), view.broker_ok, view.day_record.clone(), balance)
+    };
     let edir = engine_dir(mode);
     let state = config::load_state(&edir).map_err(err)?;
     let records = journal::load_all(&edir).map_err(err)?;
-    let today = now_kst().date_naive();
+    let today = snapshot.date_naive();
     let month = today.format("%Y-%m").to_string();
     let (total_value_krw, month_return_pct) = month_summary(&records, state.monthly_baseline.as_ref(), &month, mode);
+    let details = dashboard::build(DashboardInput {
+        settings: &settings,
+        records: &records,
+        live_day: live_day.as_ref(),
+        balance: balance.as_ref(),
+        engine: &status,
+        state: &state,
+        now: snapshot,
+        mode,
+        broker_ok,
+        last_error: last_error.as_deref(),
+        shared_dir: &dir,
+    }).map_err(err)?;
     Ok(DashboardView {
+        details,
         mode,
         running_mode,
         total_value_krw,
@@ -171,7 +198,7 @@ fn balance_handle(engines: &EngineManager, mode: TradingMode) -> Result<EngineHa
 async fn request_balance(engines: &Shared, mode: TradingMode) -> Result<Balance, String> {
     let handle = balance_handle(&engines.lock().unwrap(), mode)?;
     let (send, recv) = tokio::sync::oneshot::channel();
-    handle.requests.send(Request::Balance(send)).map_err(|_| "엔진 꺼짐")?;
+    handle.requests.send(Request::Balance(Some(send))).map_err(|_| "엔진 꺼짐")?;
     let balance = recv.await.map_err(|_| "엔진 꺼짐")?;
     let current = balance_handle(&engines.lock().unwrap(), mode)?;
     if !std::sync::Arc::ptr_eq(&handle.view, &current.view) {

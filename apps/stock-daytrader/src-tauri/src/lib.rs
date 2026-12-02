@@ -3,6 +3,7 @@ pub mod clock;
 pub mod commands;
 pub mod config;
 pub mod context;
+pub mod dashboard;
 pub mod engine;
 pub mod events;
 pub mod journal;

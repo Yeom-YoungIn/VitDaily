@@ -102,6 +102,10 @@ pub struct RuntimeView {
     pub market_data_ok: Option<bool>,
     #[serde(skip)]
     pub(crate) balance: Option<(Instant, Result<Balance, String>)>,
+    #[serde(skip)]
+    pub(crate) balance_refresh_pending: bool,
+    #[serde(skip)]
+    pub day_record: Option<journal::DayRecord>,
 }
 
 /// 엔진 하나만 쓰는 공유 컨텍스트 파일
@@ -114,6 +118,7 @@ pub enum ContextWrite {
 }
 
 pub type ResumeReply = oneshot::Sender<Result<String, String>>;
+pub type BalanceReply = oneshot::Sender<Result<Balance, String>>;
 /// 장 밖 종료면 남은 보유분 경고를, 장중이면 None(정리 후 종료)을 돌려준다.
 pub type ShutdownReply = oneshot::Sender<Option<String>>;
 
@@ -125,36 +130,46 @@ pub enum Request {
     Resume(ResumeReply),
     /// 엔진 끄기. 장중이면 오늘 중지처럼 정리한 뒤 끝내고, 장 밖이면 바로 끝낸다.
     Shutdown(ShutdownReply),
-    Balance(oneshot::Sender<Result<Balance, String>>),
+    /// 대시보드는 응답을 기다리지 않고 잔고 캐시 갱신만 예약한다.
+    Balance(Option<BalanceReply>),
 }
 
 async fn reply_balance<B: Broker>(
     broker: &B,
     view: &Mutex<RuntimeView>,
     dir: &Path,
-    reply: oneshot::Sender<Result<Balance, String>>,
+    reply: Option<BalanceReply>,
 ) {
-    if reply.is_closed() {
+    if reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
         return;
     }
-    let cached = view.lock().unwrap().balance.as_ref()
-        .filter(|(at, _)| at.elapsed() < Duration::from_secs(30))
-        .map(|(_, result)| result.clone());
-    if let Some(result) = cached {
-        let _ = reply.send(result);
-        return;
-    }
-    let result = broker.balance().await.map_err(|e| format!("잔고 조회 실패: {e:#}"));
-    if let Err(msg) = &result {
-        record_event(dir, Level::Error, "Broker API", msg, None);
-    }
-    {
+    let cached = view.lock().unwrap().cached_balance().cloned();
+    let result = if let Some(result) = cached {
+        result
+    } else {
+        let result = broker.balance().await.map_err(|e| format!("잔고 조회 실패: {e:#}"));
+        if let Err(msg) = &result {
+            record_event(dir, Level::Error, "Broker API", msg, None);
+        }
         let mut view = view.lock().unwrap();
         view.api_latency_ms = broker.api_latency_ms();
         view.broker_ok = Some(result.is_ok());
         view.balance = Some((Instant::now(), result.clone()));
+        result
+    };
+    if let Some(reply) = reply {
+        let _ = reply.send(result);
+    } else {
+        view.lock().unwrap().balance_refresh_pending = false;
     }
-    let _ = reply.send(result);
+}
+
+impl RuntimeView {
+    pub(crate) fn cached_balance(&self) -> Option<&Result<Balance, String>> {
+        self.balance.as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(30))
+            .map(|(_, result)| result)
+    }
 }
 
 pub(crate) fn record_event(dir: &Path, level: Level, service: &str, message: &str, detail: Option<String>) {
@@ -455,6 +470,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         judgments,
         carryover: carry.is_some(),
         carry_fill_costs: BTreeMap::new(),
+        prior_record: journal::load_day(dir, date).ok().flatten(),
         session,
         feed_code,
         bars: BTreeMap::new(),
@@ -479,10 +495,12 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         shutting_down: false,
         closed_early: false,
     };
+    let record = day.view_record();
+    view.lock().unwrap().day_record = Some(record);
     if matches!(trading_day, Ok(false)) {
         // 휴장일은 일지만 남기고 컨텍스트는 갱신하지 않는다.
         match journal::save_day(dir, &day.record()) {
-            Ok(()) => {},
+            Ok(()) => view.lock().unwrap().day_record = None,
             Err(e) => notify(&format!("일지 저장 실패: {e:#}")),
         }
         return Ok(false);
@@ -718,6 +736,7 @@ struct DayRun<'a, B, N> {
     judgments: Vec<Judgment>,
     carryover: bool,
     carry_fill_costs: BTreeMap<usize, f64>,
+    prior_record: Option<journal::DayRecord>,
     session: DaySession,
     feed_code: Option<String>,
     bars: BTreeMap<NaiveTime, Bar>,
@@ -1218,8 +1237,10 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         let unrealized = self.unrealized_pct();
         let resume = self.resume_check(now);
         let midday_eligible = self.midday_check().is_ok();
+        let record = self.view_record();
         let mut v = self.view.lock().unwrap();
         v.api_latency_ms = self.broker.api_latency_ms();
+        v.day_record = Some(record);
         v.midday_eligible = midday_eligible;
         (v.can_resume, v.resume_block) = match resume {
             Ok(ok) => (ok, None),
@@ -1257,6 +1278,18 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             midday_actual_regime: self.midday_index.zip(index_close).map(|(o, c)| actual_regime(o, c, self.settings.scoring.regime_threshold_pct)),
             manual_resumes: self.manual_resumes.clone(),
         }
+    }
+
+    fn view_record(&self) -> journal::DayRecord {
+        let mut current = self.record();
+        if let Some(previous) = &self.prior_record {
+            let merged = journal::merge_same_day(previous.clone(), current.clone());
+            current.fills = merged.fills;
+            current.carry_fill_costs = merged.carry_fill_costs;
+            current.realized_pnl_krw = merged.realized_pnl_krw;
+            current.carryover_pnl_krw = merged.carryover_pnl_krw;
+        }
+        current
     }
 
     async fn finish(&mut self, now: DateTime<FixedOffset>) {
@@ -1297,6 +1330,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             }
         }
         self.update_view(now.time());
+        self.view.lock().unwrap().day_record = None;
     }
 }
 
@@ -1322,13 +1356,13 @@ mod tests {
         tauri::async_runtime::block_on(async {
             for _ in 0..2 {
                 let (send, recv) = oneshot::channel();
-                reply_balance(&broker, &view, dir.path(), send).await;
+                reply_balance(&broker, &view, dir.path(), Some(send)).await;
                 assert!(recv.await.unwrap().is_err());
             }
             view.lock().unwrap().balance.as_mut().unwrap().0 =
                 Instant::now().checked_sub(Duration::from_secs(31)).unwrap();
             let (send, recv) = oneshot::channel();
-            reply_balance(&broker, &view, dir.path(), send).await;
+            reply_balance(&broker, &view, dir.path(), Some(send)).await;
             assert_eq!(recv.await.unwrap().unwrap().cash_krw, 10_000.0);
         });
     }

@@ -1,0 +1,674 @@
+use std::cmp::Reverse;
+use std::path::Path;
+
+use chrono::{DateTime, Datelike, FixedOffset, Months, NaiveDate, NaiveTime, Timelike};
+use serde::Serialize;
+
+use crate::broker::{Balance, Side};
+use crate::clock::{is_weekend, kst, parse_hm};
+use crate::config::{RuntimeState, Settings, Times, TradingMode};
+use crate::engine::EngineStatus;
+use crate::journal::{trades_for_day, DayRecord, MiddayOutcome, TradeRow};
+use crate::judgment::{load_judgments, regime_ko, Judgment, Regime};
+use crate::risk::ExitReason;
+use crate::runtime::market_open;
+use crate::vote::{rest_ko, Decision, RestReason};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardDetails {
+    pub metrics: Metrics,
+    pub daily_pnl: Vec<DailyPnl>,
+    pub plan_steps: Vec<PlanStep>,
+    pub today_trades: TodayTrades,
+    pub recent_trades: Vec<TradeRow>,
+    pub connection: Connection,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Metrics {
+    pub total_eval: Option<f64>,
+    pub total_eval_delta: Option<f64>,
+    pub month_return_pct: Option<f64>,
+    pub month_pnl: Option<f64>,
+    pub today_realized: Option<f64>,
+    pub today_realized_pct: Option<f64>,
+    pub cash: Option<f64>,
+    pub cash_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DailyPnl {
+    pub date: NaiveDate,
+    pub pnl: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Connection {
+    pub system_ok: Option<bool>,
+    pub broker_ok: Option<bool>,
+    pub detail: Option<String>,
+}
+
+pub struct DashboardInput<'a> {
+    pub settings: &'a Settings,
+    pub records: &'a [DayRecord],
+    pub live_day: Option<&'a DayRecord>,
+    pub balance: Option<&'a Balance>,
+    pub engine: &'a EngineStatus,
+    pub state: &'a RuntimeState,
+    pub now: DateTime<FixedOffset>,
+    pub mode: TradingMode,
+    pub broker_ok: Option<bool>,
+    pub last_error: Option<&'a str>,
+    pub shared_dir: &'a Path,
+}
+
+pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
+    let DashboardInput {
+        settings,
+        records,
+        live_day,
+        balance,
+        engine,
+        state,
+        now,
+        mode,
+        broker_ok,
+        last_error,
+        shared_dir,
+    } = input;
+    let now = now.with_timezone(&kst());
+    let date = now.date_naive();
+    let saved_day = records
+        .iter()
+        .find(|day| day.date == date && day.mode == mode);
+    let live_day = live_day.filter(|day| day.date == date && day.mode == mode);
+    let day = live_day.or(saved_day);
+    // 일지 저장 직전 화면 스냅샷을 읽었다면 저장본에 마지막 체결이 더 들어 있을 수 있다.
+    let financial_day = match (live_day, saved_day) {
+        (Some(live), Some(saved)) if saved.fills.len() > live.fills.len() => Some(saved),
+        _ => day,
+    };
+    let active = matches!(engine, EngineStatus::Running | EngineStatus::Stopping);
+    let balance = balance.filter(|_| matches!(engine, EngineStatus::Running));
+    let total_eval = balance.map(|balance| balance.total_eval_krw);
+    let cash = balance.map(|balance| balance.cash_krw);
+    let today_realized = financial_day.map(day_pnl_krw);
+    let today_realized_pct = financial_day
+        .filter(|day| day.plan.budget_krw > 0)
+        .map(|day| day_pnl_krw(day) / day.plan.budget_krw as f64 * 100.0);
+    let month = date.format("%Y-%m").to_string();
+    let mut month_pnl = today_realized;
+    let mut daily_pnl = Vec::new();
+    let earliest = date
+        .checked_sub_months(Months::new(3))
+        .unwrap_or(NaiveDate::MIN);
+    let mut recent_trades = Vec::new();
+    let mut today_rows =
+        financial_day.map_or_else(Vec::new, |day| trades_for_day(day, settings.fee_rate));
+    today_rows.sort_by_key(|row| Reverse(row.at));
+    recent_trades.extend(today_rows.iter().take(4).cloned());
+
+    for day in records
+        .iter()
+        .rev()
+        .filter(|day| day.mode == mode && day.date < date)
+    {
+        let pnl = day_pnl_krw(day);
+        if day.date.year() == date.year() && day.date.month() == date.month() {
+            *month_pnl.get_or_insert(0.0) += pnl;
+        }
+        if day.date >= earliest {
+            daily_pnl.push(DailyPnl {
+                date: day.date,
+                pnl,
+            });
+        }
+        if recent_trades.len() < 4 {
+            let mut rows = trades_for_day(day, settings.fee_rate);
+            rows.sort_by_key(|row| Reverse(row.at));
+            recent_trades.extend(rows.into_iter().take(4 - recent_trades.len()));
+        }
+    }
+    daily_pnl.reverse();
+    if let Some(day) = saved_day {
+        daily_pnl.push(DailyPnl {
+            date,
+            pnl: day_pnl_krw(day),
+        });
+    }
+    for row in &mut recent_trades {
+        if row.name == row.code {
+            let mapping = &settings.mapping;
+            let name = [&mapping.up, &mapping.down, &mapping.sideways]
+                .into_iter()
+                .find(|item| item.code == row.code && !item.name.is_empty())
+                .map(|item| &item.name)
+                .or_else(|| {
+                    balance?
+                        .positions
+                        .iter()
+                        .find(|item| item.code == row.code && !item.name.is_empty())
+                        .map(|item| &item.name)
+                });
+            if let Some(name) = name {
+                row.name.clone_from(name);
+            }
+        }
+    }
+    let baseline = state.monthly_baseline.as_ref().filter(|baseline| {
+        baseline.month == month && baseline.mode == mode && baseline.value_krw > 0.0
+    });
+    let month_return_pct =
+        baseline.map(|baseline| month_pnl.unwrap_or(0.0) / baseline.value_krw * 100.0);
+    let metrics = Metrics {
+        total_eval,
+        total_eval_delta: None,
+        month_return_pct,
+        month_pnl,
+        today_realized,
+        today_realized_pct,
+        cash,
+        cash_ratio: cash
+            .zip(total_eval.filter(|value| *value > 0.0))
+            .map(|(cash, total)| cash / total * 100.0),
+    };
+    let last_error = last_error.or(match engine {
+        EngineStatus::Failed(reason) => Some(reason),
+        _ => None,
+    });
+    let market_closed = is_weekend(date)
+        || day.is_some_and(|day| {
+            matches!(
+                day.plan.decision,
+                Decision::Rest {
+                    reason: RestReason::NotTradingDay
+                }
+            )
+        });
+    let stopped = state.halted || state.stopped_on == Some(date);
+    let morning_judgments = if day.is_none() && !market_closed {
+        let deadline = date
+            .and_time(parse_hm(&settings.times.judge_deadline)?)
+            .and_local_timezone(kst())
+            .single()
+            .expect("KST fixed offset");
+        load_judgments(shared_dir, date, deadline.min(now))
+    } else {
+        Vec::new()
+    };
+    let plan_steps = plan_steps(
+        &settings.times,
+        now.time(),
+        PlanProgress {
+            day,
+            saved: live_day.is_none() && saved_day.is_some(),
+            stopped,
+            active,
+            market_closed,
+            morning_judgments: &morning_judgments,
+        },
+    )?;
+    let today_trades = today_trades(&today_rows, parse_hm(&settings.times.day_close)?.hour());
+    let connection = Connection {
+        system_ok: Some(active),
+        broker_ok: active.then_some(broker_ok).flatten(),
+        detail: last_error.map(str::to_owned),
+    };
+    Ok(DashboardDetails {
+        metrics,
+        daily_pnl,
+        plan_steps,
+        today_trades,
+        recent_trades,
+        connection,
+    })
+}
+
+pub(crate) fn day_pnl_krw(day: &DayRecord) -> f64 {
+    day.realized_pnl_krw + day.carryover_pnl_krw
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum PlanState {
+    Done,
+    Running,
+    Stopped,
+    Pending,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JudgmentPanel {
+    pub decision_label: String,
+    pub share: Option<f64>,
+    pub models: Vec<ModelJudgment>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelJudgment {
+    pub model_id: String,
+    pub regime: Option<Regime>,
+    pub confidence: Option<f64>,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanStep {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub time: String,
+    pub state: PlanState,
+    pub judgments: Option<JudgmentPanel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HourlyTrades {
+    pub hour: u32,
+    pub buy: f64,
+    pub sell: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TodayTrades {
+    pub buy_count: usize,
+    pub sell_count: usize,
+    pub buy_amount: f64,
+    pub sell_amount: f64,
+    pub hourly: Vec<HourlyTrades>,
+}
+
+fn today_trades(rows: &[TradeRow], close_hour: u32) -> TodayTrades {
+    let open_hour = market_open().hour();
+    let mut summary = TodayTrades {
+        hourly: (open_hour..=close_hour)
+            .map(|hour| HourlyTrades {
+                hour,
+                buy: 0.0,
+                sell: 0.0,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    for row in rows {
+        let bucket = row
+            .at
+            .hour()
+            .checked_sub(open_hour)
+            .and_then(|index| summary.hourly.get_mut(index as usize));
+        match row.side {
+            Side::Buy => {
+                summary.buy_count += 1;
+                summary.buy_amount += row.amount;
+                if let Some(bucket) = bucket {
+                    bucket.buy += row.amount;
+                }
+            }
+            Side::Sell => {
+                summary.sell_count += 1;
+                summary.sell_amount += row.amount;
+                if let Some(bucket) = bucket {
+                    bucket.sell += row.amount;
+                }
+            }
+        }
+    }
+    summary
+}
+
+struct PlanProgress<'a> {
+    day: Option<&'a DayRecord>,
+    saved: bool,
+    stopped: bool,
+    active: bool,
+    market_closed: bool,
+    morning_judgments: &'a [Judgment],
+}
+
+fn plan_steps(
+    times: &Times,
+    now: NaiveTime,
+    progress: PlanProgress<'_>,
+) -> anyhow::Result<Vec<PlanStep>> {
+    use PlanState::*;
+    let PlanProgress {
+        day,
+        saved,
+        stopped,
+        active,
+        market_closed,
+        morning_judgments,
+    } = progress;
+    // AI 판정 시작은 앱이 아닌 Orca 자동화의 운영 시간이다.
+    let judgment_at = parse_hm("08:20")?;
+    let judge_deadline = parse_hm(&times.judge_deadline)?;
+    let plan_at = parse_hm(&times.plan)?;
+    let open_at = market_open();
+    let midday_at = parse_hm(&times.midday_plan)?;
+    let close_at = parse_hm(&times.force_close)?;
+    let journal_at = parse_hm(&times.day_close)?;
+    let morning = day.map_or(morning_judgments, |day| &day.judgments);
+    let morning_decision = day.map(|day| &day.plan.decision);
+    let morning_label = morning_decision
+        .map(decision_label)
+        .unwrap_or_else(|| "계획 확정 대기".into());
+    let morning_panel = (!morning.is_empty() || day.is_some())
+        .then(|| judgment_panel(morning_label, morning_decision, morning));
+    let midday_outcome = day.and_then(|day| day.midday_outcome.as_ref());
+    let midday_panel = midday_outcome.zip(day).map(|(outcome, day)| {
+        let (label, decision) = match outcome {
+            MiddayOutcome::Applied { decision } => (decision_label(decision), Some(decision)),
+            MiddayOutcome::KeptMorning { reason } => (format!("오전 계획 유지 ({reason})"), None),
+            MiddayOutcome::Refused { reason } => (format!("재판단 적용 보류 ({reason})"), None),
+            MiddayOutcome::Skipped { reason } => (format!("정오 재판단 건너뜀 ({reason})"), None),
+        };
+        judgment_panel(label, decision, &day.midday_judgments)
+    });
+    let effective_decision = match midday_outcome {
+        Some(MiddayOutcome::Applied { decision }) => Some(decision),
+        _ => morning_decision,
+    };
+    let trade_stopped = stopped
+        || day.is_some_and(|day| {
+            matches!(
+                day.exit_reason,
+                Some(ExitReason::UserStop | ExitReason::DailyLossLimit | ExitReason::Invalidated)
+            ) || (day.manual_resumes.is_empty()
+                && matches!(effective_decision, Some(Decision::Rest { .. })))
+        });
+
+    let judgment = if market_closed {
+        Stopped
+    } else if !morning.is_empty() {
+        if now >= judge_deadline || day.is_some() {
+            Done
+        } else {
+            Running
+        }
+    } else if day.is_some() {
+        Stopped
+    } else if (judgment_at..judge_deadline).contains(&now) {
+        Running
+    } else {
+        Pending
+    };
+    let plan = if market_closed {
+        Stopped
+    } else if day.is_some() {
+        Done
+    } else if active && (plan_at..open_at).contains(&now) {
+        Running
+    } else {
+        Pending
+    };
+    let trade = if market_closed || trade_stopped {
+        Stopped
+    } else if day.is_none() || now < open_at {
+        Pending
+    } else if saved || now >= close_at {
+        Done
+    } else if active {
+        Running
+    } else {
+        Stopped
+    };
+    let midday = match midday_outcome {
+        Some(MiddayOutcome::Skipped { .. }) => Stopped,
+        Some(_) => Done,
+        None if market_closed || stopped => Stopped,
+        None if active && day.is_some() && (midday_at..close_at).contains(&now) => Running,
+        None => Pending,
+    };
+    let close = if market_closed {
+        Stopped
+    } else if saved {
+        Done
+    } else if active && day.is_some() && now >= close_at {
+        Running
+    } else {
+        Pending
+    };
+    let journal = if saved {
+        Done
+    } else if market_closed {
+        Stopped
+    } else if active && day.is_some() && now >= journal_at {
+        Running
+    } else {
+        Pending
+    };
+    Ok([
+        (
+            "judgment",
+            "AI 시장 판단",
+            judgment_at,
+            judgment,
+            morning_panel,
+        ),
+        ("plan", "오늘 계획 확정", plan_at, plan, None),
+        ("trade", "장중 매매", open_at, trade, None),
+        ("midday", "정오 재판단", midday_at, midday, midday_panel),
+        ("close", "전량 정리", close_at, close, None),
+        ("journal", "일지·채점", journal_at, journal, None),
+    ]
+    .into_iter()
+    .map(|(key, title, time, state, judgments)| PlanStep {
+        key,
+        title,
+        time: time.format("%H:%M").to_string(),
+        state,
+        judgments,
+    })
+    .collect())
+}
+
+fn decision_label(decision: &Decision) -> String {
+    match decision {
+        Decision::Trade { regime, .. } => regime_ko(*regime).into(),
+        Decision::Rest { reason } => format!("쉼 ({})", rest_ko(reason)),
+    }
+}
+
+fn judgment_panel(
+    decision_label: String,
+    decision: Option<&Decision>,
+    judgments: &[Judgment],
+) -> JudgmentPanel {
+    let share = match decision {
+        Some(
+            Decision::Trade { share, .. }
+            | Decision::Rest {
+                reason: RestReason::LowShare { share },
+            },
+        ) => Some(*share),
+        _ => None,
+    };
+    let models = judgments
+        .iter()
+        .map(|judgment| ModelJudgment {
+            model_id: judgment.model_id.clone(),
+            regime: judgment.regime,
+            confidence: judgment.confidence,
+            reasons: judgment.reasons.iter().take(4).cloned().collect(),
+        })
+        .collect();
+    JudgmentPanel {
+        decision_label,
+        share,
+        models,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker::Fill;
+    use crate::clock::parse_hm;
+    use crate::config::Settings;
+    use crate::journal::{self, MiddayOutcome};
+    use crate::vote::Decision;
+    use chrono::NaiveDate;
+
+    #[test]
+    fn plan_steps_states_by_time_and_outcome() {
+        let times = Settings::default().times;
+        let date = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let mut record = journal::tests::record(date, None, vec![]);
+        let step = |at, record: &DayRecord, stopped, key| {
+            plan_steps(
+                &times,
+                parse_hm(at).unwrap(),
+                PlanProgress {
+                    day: Some(record),
+                    saved: false,
+                    stopped,
+                    active: true,
+                    market_closed: false,
+                    morning_judgments: &[],
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .find(|step| step.key == key)
+            .expect("계획 단계 존재")
+        };
+        assert_eq!(
+            step("11:00", &record, false, "midday").state,
+            PlanState::Pending
+        );
+        let kept = MiddayOutcome::KeptMorning {
+            reason: "유효한 정오 판단 없음".into(),
+        };
+        record.midday_outcome = Some(kept);
+        let midday = step("13:00", &record, false, "midday");
+        assert_eq!(midday.state, PlanState::Done);
+        assert!(midday
+            .judgments
+            .unwrap()
+            .decision_label
+            .contains("오전 계획 유지"));
+        record.midday_outcome = Some(MiddayOutcome::Applied {
+            decision: Decision::Trade {
+                regime: Regime::Sideways,
+                share: 0.75,
+                voters: vec![],
+            },
+        });
+        assert_eq!(
+            step("13:00", &record, false, "midday")
+                .judgments
+                .unwrap()
+                .share,
+            Some(0.75)
+        );
+        assert_eq!(
+            step("13:00", &record, true, "trade").state,
+            PlanState::Stopped
+        );
+    }
+
+    #[test]
+    fn hourly_trades_bucketed() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let mut record = journal::tests::record(date, None, vec![]);
+        record.fills = [
+            (Side::Buy, "09:05", 1, 100.0),
+            (Side::Buy, "09:59", 2, 100.0),
+            (Side::Sell, "15:15", 3, 110.0),
+        ]
+        .into_iter()
+        .map(|(side, at, qty, price)| Fill {
+            side,
+            code: "069500".into(),
+            qty,
+            price,
+            time: parse_hm(at).unwrap(),
+        })
+        .collect();
+        let result = today_trades(&journal::trades_for_day(&record, 0.00015), 15);
+        assert_eq!(
+            (
+                result.buy_count,
+                result.sell_count,
+                result.buy_amount,
+                result.sell_amount
+            ),
+            (2, 1, 300.0, 330.0)
+        );
+        assert_eq!(result.hourly.len(), 7);
+        assert_eq!(
+            result.hourly[0],
+            HourlyTrades {
+                hour: 9,
+                buy: 300.0,
+                sell: 0.0
+            }
+        );
+        assert_eq!(
+            result.hourly[1],
+            HourlyTrades {
+                hour: 10,
+                buy: 0.0,
+                sell: 0.0
+            }
+        );
+        assert_eq!(
+            result.hourly[6],
+            HourlyTrades {
+                hour: 15,
+                buy: 0.0,
+                sell: 330.0
+            }
+        );
+    }
+
+    #[test]
+    fn finishing_during_read_keeps_all_fills_and_live_progress() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let mut live = journal::tests::record(date, None, vec![]);
+        live.fills.push(Fill {
+            side: Side::Buy,
+            code: "069500".into(),
+            qty: 2,
+            price: 100.0,
+            time: parse_hm("09:05").unwrap(),
+        });
+        live.realized_pnl_krw = 0.0;
+        let mut saved = live.clone();
+        saved.fills.push(Fill {
+            side: Side::Sell,
+            code: "069500".into(),
+            qty: 2,
+            price: 110.0,
+            time: parse_hm("10:15").unwrap(),
+        });
+        saved.realized_pnl_krw = 20.0;
+        saved.exit_reason = Some(ExitReason::UserStop);
+        let now = date
+            .and_time(parse_hm("13:00").unwrap())
+            .and_local_timezone(kst())
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let view = build(DashboardInput {
+            settings: &Settings::default(),
+            records: &[saved],
+            live_day: Some(&live),
+            balance: None,
+            engine: &EngineStatus::Running,
+            state: &RuntimeState::default(),
+            now,
+            mode: TradingMode::Paper,
+            broker_ok: Some(true),
+            last_error: None,
+            shared_dir: dir.path(),
+        })
+        .unwrap();
+
+        assert_eq!(view.metrics.today_realized, Some(20.0));
+        assert_eq!(
+            (view.today_trades.buy_count, view.today_trades.sell_count),
+            (1, 1)
+        );
+        assert_eq!(view.recent_trades.len(), 2);
+        assert_eq!(view.plan_steps[2].state, PlanState::Running);
+    }
+}
