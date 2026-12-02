@@ -10,7 +10,6 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{self, TradingMode};
 use crate::kis::KisClient;
-use crate::clock::now_kst;
 use crate::runtime::{self, ContextWrite, Request, RuntimeView};
 use crate::storage::{data_dir, engine_dir, engine_dir_in};
 
@@ -169,7 +168,17 @@ fn ran_today(edir: &Path, today: chrono::NaiveDate) -> bool {
 
 /// 켜기는 시작에 성공해 Running일 때만, 끄기는 바로 settings.json에 반영한다. 끌 때 남은 보유분 경고를 돌려준다.
 /// `dir`은 설정 폴더이고 엔진 폴더는 그 아래 모드별 폴더다.
-pub async fn set_enabled<F, L, Fut>(shared: &Shared, dir: &Path, mode: TradingMode, enabled: bool, confirmed: bool, launch: F) -> Result<Option<String>, String>
+/// `now`는 KST 현재 시각(테스트에서 주입).
+#[allow(clippy::too_many_arguments)]
+pub async fn set_enabled<F, L, Fut>(
+    shared: &Shared,
+    dir: &Path,
+    mode: TradingMode,
+    enabled: bool,
+    confirmed: bool,
+    now: chrono::DateTime<chrono::FixedOffset>,
+    launch: F,
+) -> Result<Option<String>, String>
 where
     F: FnOnce(Arc<Mutex<RuntimeView>>, mpsc::UnboundedReceiver<Request>) -> L,
     L: Future<Output = anyhow::Result<Fut>>,
@@ -180,7 +189,9 @@ where
             return Err("확인 필요".into());
         }
         let status = shared.lock().unwrap().status(mode);
-        if !matches!(status, EngineStatus::Running | EngineStatus::Starting) && ran_today(&engine_dir_in(dir, mode), now_kst().date_naive()) {
+        // 장 마감 뒤에 시작한 실행은 오늘 마감 처리를 하지 않으므로 오늘 기록을 덮지 않는다. 마감 시각을 모르면 막는 쪽으로 본다.
+        let before_close = config::load_settings(dir).ok().and_then(|s| crate::clock::parse_hm(&s.times.day_close).ok()).is_none_or(|close| now.time() < close);
+        if before_close && !matches!(status, EngineStatus::Running | EngineStatus::Starting) && ran_today(&engine_dir_in(dir, mode), now.date_naive()) {
             return Err("오늘 이미 중지된 엔진입니다. 다음 거래일부터 다시 켤 수 있습니다".into());
         }
         start(shared, mode, launch).await?;
@@ -291,6 +302,11 @@ mod tests {
         move |_, _| std::future::ready(Err(anyhow::anyhow!(why)))
     }
 
+    /// 오늘 KST h:m
+    fn kst(h: u32, m: u32) -> chrono::DateTime<chrono::FixedOffset> {
+        crate::clock::now_kst().date_naive().and_hms_opt(h, m, 0).unwrap().and_local_timezone(crate::clock::kst()).single().unwrap()
+    }
+
     fn block_on<F: Future>(f: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(f)
     }
@@ -349,12 +365,12 @@ mod tests {
             called.store(true, Ordering::SeqCst);
             fake_launch(None)(v, rx)
         };
-        assert_eq!(block_on(set_enabled(&shared, dir.path(), TradingMode::Live, true, false, spy)), Err("확인 필요".to_string()));
+        assert_eq!(block_on(set_enabled(&shared, dir.path(), TradingMode::Live, true, false, kst(10, 0), spy)), Err("확인 필요".to_string()));
         assert!(!called.load(Ordering::SeqCst), "확인 없이는 시작하지 않는다");
         assert!(!dir.path().join("settings.json").exists(), "확인 없이는 설정을 바꾸지 않는다");
         assert_eq!(shared.lock().unwrap().status(TradingMode::Live), EngineStatus::Off);
 
-        assert_eq!(block_on(set_enabled(&shared, dir.path(), TradingMode::Live, true, true, fake_launch(None))), Ok(None));
+        assert_eq!(block_on(set_enabled(&shared, dir.path(), TradingMode::Live, true, true, kst(10, 0), fake_launch(None))), Ok(None));
         assert_eq!(shared.lock().unwrap().status(TradingMode::Live), EngineStatus::Running);
         assert!(config::load_settings(dir.path()).unwrap().engines.live.enabled);
     }
@@ -365,7 +381,7 @@ mod tests {
         let shared = Shared::default();
         let (release, rel_rx) = oneshot::channel();
         block_on(start(&shared, TradingMode::Paper, fake_launch(Some(rel_rx)))).unwrap();
-        assert_eq!(block_on(set_enabled(&shared, dir.path(), TradingMode::Paper, false, false, fake_launch(None))), Ok(None));
+        assert_eq!(block_on(set_enabled(&shared, dir.path(), TradingMode::Paper, false, false, kst(10, 0), fake_launch(None))), Ok(None));
         assert!(!config::load_settings(dir.path()).unwrap().engines.paper.enabled, "끄기는 바로 저장한다");
         assert_eq!(shared.lock().unwrap().status(TradingMode::Paper), EngineStatus::Stopping);
         assert!(block_on(start(&shared, TradingMode::Paper, fake_launch(None))).is_err(), "정리 중에는 다시 켜지 않는다");
@@ -379,9 +395,9 @@ mod tests {
         let shared = Shared::default();
         let journal = engine_dir_in(dir.path(), TradingMode::Paper).join("journal");
         std::fs::create_dir_all(&journal).unwrap();
-        std::fs::write(journal.join(format!("{}.json", now_kst().date_naive())), "{}").unwrap();
+        std::fs::write(journal.join(format!("{}.json", kst(10, 0).date_naive())), "{}").unwrap();
         assert_eq!(
-            block_on(set_enabled(&shared, dir.path(), TradingMode::Paper, true, false, fake_launch(None))),
+            block_on(set_enabled(&shared, dir.path(), TradingMode::Paper, true, false, kst(10, 0), fake_launch(None))),
             Err("오늘 이미 중지된 엔진입니다. 다음 거래일부터 다시 켤 수 있습니다".to_string())
         );
         assert!(!dir.path().join("settings.json").exists(), "거절하면 켜짐을 저장하지 않는다");
@@ -389,10 +405,23 @@ mod tests {
     }
 
     #[test]
+    fn reenable_after_close_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::default();
+        let journal = engine_dir_in(dir.path(), TradingMode::Paper).join("journal");
+        std::fs::create_dir_all(&journal).unwrap();
+        std::fs::write(journal.join(format!("{}.json", kst(17, 0).date_naive())), "{}").unwrap();
+        config::save_settings(dir.path(), &config::Settings { engines: config::Engines { paper: config::EngineSettings { enabled: false, daily_budget_krw: 0 }, ..Default::default() }, ..Default::default() }).unwrap();
+        assert_eq!(block_on(set_enabled(&shared, dir.path(), TradingMode::Paper, true, false, kst(17, 0), fake_launch(None))), Ok(None), "장 마감(15:30) 뒤 켜기는 오늘 기록을 건드리지 않는다");
+        assert_eq!(shared.lock().unwrap().status(TradingMode::Paper), EngineStatus::Running);
+        assert!(config::load_settings(dir.path()).unwrap().engines.paper.enabled);
+    }
+
+    #[test]
     fn connection_failure_fails_engine_without_persisting() {
         let dir = tempfile::tempdir().unwrap();
         let shared = Shared::default();
-        let res = block_on(set_enabled(&shared, dir.path(), TradingMode::Live, true, true, failing_launch("KIS 인증 확인 실패: token HTTP 403")));
+        let res = block_on(set_enabled(&shared, dir.path(), TradingMode::Live, true, true, kst(10, 0), failing_launch("KIS 인증 확인 실패: token HTTP 403")));
         assert_eq!(res, Err("KIS 인증 확인 실패: token HTTP 403".to_string()));
         let m = shared.lock().unwrap();
         assert_eq!(m.status(TradingMode::Live), EngineStatus::Failed("KIS 인증 확인 실패: token HTTP 403".into()));

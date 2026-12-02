@@ -223,7 +223,7 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
 pub async fn set_engine_enabled(app: AppHandle, engines: State<'_, Shared>, mode: TradingMode, enabled: bool, confirmed: bool) -> Result<Option<String>, String> {
     let shared = engines.inner().clone();
     let s2 = shared.clone();
-    engine::set_enabled(&shared, &data_dir(), mode, enabled, confirmed, move |view, rx| engine::launch_kis(app, s2, mode, view, rx)).await
+    engine::set_enabled(&shared, &data_dir(), mode, enabled, confirmed, now_kst(), move |view, rx| engine::launch_kis(app, s2, mode, view, rx)).await
 }
 
 #[tauri::command]
@@ -293,12 +293,20 @@ fn validate_credentials(app_key: &str, app_secret: &str, account_no: &str) -> Re
 /// 모드별 키체인 키에만 저장한다. 값은 로그·반환에 쓰지 않는다.
 #[tauri::command]
 pub fn save_kis_credentials(mode: TradingMode, app_key: String, app_secret: String, account_no: String) -> Result<(), String> {
-    validate_credentials(&app_key, &app_secret, &account_no)?;
+    store_credentials(&Keychain, &engine_dir(mode), mode, &app_key, &app_secret, &account_no)
+}
+
+/// 키를 바꾸면 예전 키로 받은 토큰(`kis_token.json`)도 지워 연결 확인·주문이 새 키로 다시 인증하게 한다.
+fn store_credentials(store: &dyn KeyStore, edir: &Path, mode: TradingMode, app_key: &str, app_secret: &str, account_no: &str) -> Result<(), String> {
+    validate_credentials(app_key, app_secret, account_no)?;
     for (f, v) in [("app_key", app_key.trim()), ("app_secret", app_secret.trim()), ("account_no", account_no.trim())] {
         let k = key_name(mode, f);
-        Keychain.set(&k, v).map_err(|e| format!("키체인 저장 실패({k}): {e:#}"))?;
+        store.set(&k, v).map_err(|e| format!("키체인 저장 실패({k}): {e:#}"))?;
     }
-    Ok(())
+    match std::fs::remove_file(edir.join("kis_token.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("키는 저장했지만 예전 토큰을 지우지 못했습니다(kis_token.json): {e}")),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -354,6 +362,33 @@ mod tests {
         assert!(validate_times(&swapped).is_err(), "오후 계획이 판단 마감보다 이르면 거부");
         let bad = config::Times { day_close: "25:00".into(), ..ok };
         assert!(validate_times(&bad).is_err(), "읽을 수 없는 시각은 거부");
+    }
+
+    #[test]
+    fn new_credentials_clear_cached_token() {
+        struct Mem(std::cell::RefCell<std::collections::HashMap<String, String>>);
+        impl KeyStore for Mem {
+            fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+                Ok(self.0.borrow().get(key).cloned())
+            }
+            fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
+                self.0.borrow_mut().insert(key.into(), value.into());
+                Ok(())
+            }
+            fn delete(&self, key: &str) -> anyhow::Result<()> {
+                self.0.borrow_mut().remove(key);
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Mem(Default::default());
+        std::fs::write(dir.path().join("kis_token.json"), "{}").unwrap();
+        assert!(store_credentials(&store, dir.path(), TradingMode::Live, "k", "s", "1234").is_err());
+        assert!(dir.path().join("kis_token.json").exists(), "잘못된 키는 저장하지 않고 토큰도 둔다");
+        assert_eq!(store_credentials(&store, dir.path(), TradingMode::Live, "k", "s", "12345678-01"), Ok(()));
+        assert_eq!(store.get("live/app_key").unwrap().as_deref(), Some("k"));
+        assert!(!dir.path().join("kis_token.json").exists(), "예전 키로 받은 토큰을 지운다");
+        assert_eq!(store_credentials(&store, dir.path(), TradingMode::Live, "k", "s", "12345678-01"), Ok(()), "토큰이 없어도 성공");
     }
 
     #[test]
