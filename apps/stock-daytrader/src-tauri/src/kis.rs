@@ -391,7 +391,8 @@ fn parse_response(status: reqwest::StatusCode, text: &str, tr_id: &str) -> anyho
         .with_context(|| format!("{tr_id} HTTP {status}: {}", text.chars().take(200).collect::<String>()))?;
     // 한도 초과는 게이트웨이가 받지 않은 요청이라 non-2xx여도 확정 거부다. 재시도는 호출부(GET)만 한다.
     if is_rate_limited(text) {
-        return Err(check(&v).unwrap_err()).with_context(|| format!("{tr_id} HTTP {status}"));
+        let msg = format!("KIS {RATE_LIMIT_CODE} {}", v["msg1"].as_str().unwrap_or("(no msg1)").trim());
+        return Err(anyhow::Error::from(Rejected(msg))).with_context(|| format!("{tr_id} HTTP {status}"));
     }
     // 2xx가 아니면 본문이 있어도 결과를 모르는 것으로 본다. 2xx에서 rt_cd가 실패여야 확실한 거부다.
     if !status.is_success() {
@@ -604,6 +605,9 @@ mod tests {
         let s500 = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
         let err = parse_response(s500, RATE_LIMIT_BODY, "TTTC0012U").unwrap_err();
         assert!(err.downcast_ref::<Rejected>().is_some(), "{err:#}");
+        let odd = r#"{"rt_cd":"0","msg_cd":"EGW00215","msg1":"x"}"#;
+        let err = parse_response(reqwest::StatusCode::OK, odd, "TTTC0012U").unwrap_err();
+        assert!(err.downcast_ref::<Rejected>().is_some(), "rt_cd 0이어도 패닉 없이 거부: {err:#}");
         let other = r#"{"rt_cd":"1","msg_cd":"EGW00123","msg1":"x"}"#;
         let err = parse_response(s500, other, "TTTC0012U").unwrap_err();
         assert!(err.downcast_ref::<Rejected>().is_none(), "그 외 non-2xx는 결과 모름: {err:#}");
