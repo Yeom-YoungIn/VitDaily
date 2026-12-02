@@ -5,7 +5,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ContextSettings;
-use crate::journal::{to_scored, DayRecord};
+use crate::journal::{to_scored, to_scored_midday, DayRecord};
 use crate::broker::Fill;
 use crate::judgment::{Indicators, Judgment, Regime};
 use crate::risk::ExitReason;
@@ -36,6 +36,11 @@ pub struct ModelStat {
     pub total: u32,
     /// 장 유형 → (적중, 전체)
     pub by_regime: BTreeMap<Regime, (u32, u32)>,
+    /// 정오 판단 적중률(12:50 지수 대비 종가). 정오 기록이 없으면 None.
+    #[serde(default)]
+    pub midday_accuracy: Option<f64>,
+    #[serde(default)]
+    pub midday_total: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,12 +66,7 @@ pub fn build(history: &[DayRecord], s: &ContextSettings, window: usize, now: Dat
         .iter()
         .map(|d| RecentDay {
             date: d.date,
-            decision_label: match &d.plan.decision {
-                Decision::Trade { regime: Regime::Up, .. } => "상승 거래".into(),
-                Decision::Trade { regime: Regime::Down, .. } => "하락 거래".into(),
-                Decision::Trade { regime: Regime::Sideways, .. } => "횡보 거래".into(),
-                Decision::Rest { reason } => format!("쉼({reason:?})"),
-            },
+            decision_label: decision_label(&d.plan.decision),
             actual_regime: d.actual_regime,
             pnl_pct: if d.plan.budget_krw == 0 { 0.0 } else { d.realized_pnl_krw / d.plan.budget_krw as f64 * 100.0 },
             picks: d.judgments.iter().filter_map(|j| Some((j.model_id.clone(), j.regime?))).collect(),
@@ -83,6 +83,7 @@ pub fn build(history: &[DayRecord], s: &ContextSettings, window: usize, now: Dat
 
     let mut scored = to_scored(history);
     scored.sort_by_key(|d| d.date);
+    let midday = rolling_scores(&to_scored_midday(history), window);
     let model_stats = rolling_scores(&scored, window)
         .into_iter()
         .map(|m| {
@@ -94,11 +95,28 @@ pub fn build(history: &[DayRecord], s: &ContextSettings, window: usize, now: Dat
                     e.0 += u32::from(*pick == d.actual);
                 }
             }
-            ModelStat { model_id: m.model_id, accuracy: m.accuracy, total: m.total, by_regime }
+            let noon = midday.iter().find(|n| n.model_id == m.model_id);
+            ModelStat {
+                midday_accuracy: noon.map(|n| n.accuracy),
+                midday_total: noon.map_or(0, |n| n.total),
+                model_id: m.model_id,
+                accuracy: m.accuracy,
+                total: m.total,
+                by_regime,
+            }
         })
         .collect();
 
     ContextFile { schema_version: 1, generated_at: now, recent_days, history_table, model_stats }
+}
+
+pub fn decision_label(d: &Decision) -> String {
+    match d {
+        Decision::Trade { regime: Regime::Up, .. } => "상승 거래".into(),
+        Decision::Trade { regime: Regime::Down, .. } => "하락 거래".into(),
+        Decision::Trade { regime: Regime::Sideways, .. } => "횡보 거래".into(),
+        Decision::Rest { reason } => format!("쉼({reason:?})"),
+    }
 }
 
 pub fn write_latest(dir: &Path, c: &ContextFile) -> anyhow::Result<()> {

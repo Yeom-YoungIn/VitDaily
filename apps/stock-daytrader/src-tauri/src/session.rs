@@ -341,6 +341,15 @@ impl DaySession {
     pub fn fills(&self) -> &[Fill] {
         &self.fills
     }
+
+    pub fn entries(&self) -> u32 {
+        self.entries
+    }
+
+    /// 현재 전략 인스턴스의 기준가(첫 분봉 시가). 재계획하면 다시 정한다.
+    pub fn day_open(&self) -> Option<f64> {
+        self.day_open
+    }
 }
 
 #[cfg(test)]
