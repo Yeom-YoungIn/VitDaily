@@ -16,7 +16,7 @@ pub enum MigrationOutcome {
     AlreadyDone,
 }
 
-/// 루트의 엔진 항목을 `backup-<today>/`와 `paper.tmp/`에 복사하고 `paper/`로 바꾼 뒤에만 원본을 지운다.
+/// 루트의 엔진 항목을 `backup-<today>.tmp/`와 `paper.tmp/`에 복사하고, 둘 다 끝나면 이름을 바꾼 뒤에만 원본을 지운다.
 /// 실패하면 원본은 그대로다.
 pub fn run(dir: &Path, today: NaiveDate) -> anyhow::Result<MigrationOutcome> {
     let paper = dir.join("paper");
@@ -25,22 +25,25 @@ pub fn run(dir: &Path, today: NaiveDate) -> anyhow::Result<MigrationOutcome> {
         return Ok(MigrationOutcome::AlreadyDone);
     }
     let backup = dir.join(format!("backup-{today}"));
+    let backup_tmp = dir.join(format!("backup-{today}.tmp"));
     let staging = dir.join("paper.tmp");
     let copied = (|| -> anyhow::Result<()> {
         // 남아 있다면 오늘 실패한 시도의 복사본뿐이다(원본은 루트에 그대로 있다).
-        for d in [&backup, &staging] {
+        for d in [&backup, &backup_tmp, &staging] {
             if d.exists() {
                 std::fs::remove_dir_all(d)?;
             }
         }
         for n in &items {
-            copy_tree(&dir.join(n), &backup.join(n))?;
+            copy_tree(&dir.join(n), &backup_tmp.join(n))?;
             copy_tree(&dir.join(n), &staging.join(n))?;
         }
+        std::fs::rename(&backup_tmp, &backup)?;
         std::fs::rename(&staging, &paper)?;
         Ok(())
     })();
     if let Err(e) = copied {
+        let _ = std::fs::remove_dir_all(&backup_tmp);
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e.context("데이터 폴더 이전 실패(원본 유지)"));
     }
@@ -157,6 +160,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(p.join("state.json")).unwrap(), r#"{"halted":true}"#);
         assert_eq!(std::fs::read_to_string(p.join("journal/2026-12-01.json")).unwrap(), "j");
         assert!(p.join("bars/2026-12-01/kospi200.json").exists() && p.join("kis_token.json").exists());
+    }
+
+    #[test]
+    fn migrate_copy_failure_leaves_no_partial_backup() {
+        let d = legacy_root();
+        let p = d.path();
+        let bad = p.join("journal/2026-12-01.json");
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = run(p, today());
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(r.is_err());
+        for left in ["backup-2026-12-02", "backup-2026-12-02.tmp", "paper.tmp", "paper"] {
+            assert!(!p.join(left).exists(), "{left}가 남으면 안 된다");
+        }
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), "j");
     }
 
     /// `fail_read`에 든 키는 써도 읽히지 않는다(키체인 쓰기 실패 흉내).
