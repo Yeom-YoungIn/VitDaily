@@ -93,6 +93,17 @@ pub struct RuntimeView {
     pub afternoon: Option<String>,
     pub can_resume: bool,
     pub resume_block: Option<String>,
+    /// 오늘 정오 상황 파일을 쓸 자격이 있는지(다른 엔진이 작성자를 정할 때 본다)
+    pub midday_eligible: bool,
+}
+
+/// 엔진 하나만 쓰는 공유 컨텍스트 파일
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextWrite {
+    /// 15:30 context/latest.json
+    Latest,
+    /// 12:00 context/midday.json
+    Midday,
 }
 
 pub type ResumeReply = oneshot::Sender<Result<String, String>>;
@@ -205,7 +216,7 @@ fn at(date: NaiveDate, t: NaiveTime) -> DateTime<FixedOffset> {
 /// 일일 루프. 날마다 설정을 다시 읽고 `run_day`를 실제 시계로 돌린다.
 /// `dir`은 엔진 폴더(상태·일지·분봉), `shared_dir`은 설정·판단·컨텍스트 폴더다.
 #[allow(clippy::too_many_arguments)]
-/// `is_base`는 컨텍스트 파일을 쓸 때마다 지금 이 엔진이 기준 엔진인지 묻는다. 종료 요청을 마치면 돌아온다.
+/// `may_write`는 컨텍스트 파일을 쓸 때마다 지금 이 엔진이 그 파일의 작성자인지 묻는다. 종료 요청을 마치면 돌아온다.
 pub async fn run<B: Broker>(
     app: AppHandle,
     broker: B,
@@ -214,7 +225,7 @@ pub async fn run<B: Broker>(
     shared_dir: PathBuf,
     view: Arc<Mutex<RuntimeView>>,
     mut requests: mpsc::UnboundedReceiver<Request>,
-    is_base: impl Fn() -> bool + Sync,
+    may_write: impl Fn(ContextWrite) -> bool + Sync,
 ) {
     let notify = |msg: &str| crate::engine::notify(&app, mode, msg);
     loop {
@@ -249,7 +260,7 @@ pub async fn run<B: Broker>(
                     .map_err(|e| log::warn!("caffeinate spawn failed: {e}"))
                     .ok();
                 let ticks = day_ticks(now_kst().time(), plan, day_close);
-                let shut = run_day(&broker, &settings, &dir, &shared_dir, date, ticks.into_iter(), true, &mut requests, &view, &notify, &is_base).await;
+                let shut = run_day(&broker, &settings, &dir, &shared_dir, date, ticks.into_iter(), true, &mut requests, &view, &notify, &may_write).await;
                 if let Some(mut c) = caffeinate {
                     let _ = c.kill();
                     let _ = c.wait();
@@ -300,7 +311,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     requests: &mut mpsc::UnboundedReceiver<Request>,
     view: &Mutex<RuntimeView>,
     notify: &N,
-    is_base: &(dyn Fn() -> bool + Sync),
+    may_write: &(dyn Fn(ContextWrite) -> bool + Sync),
 ) -> anyhow::Result<bool> {
     let times = DayTimes::from(&settings.times)?;
     let plan_time = parse_hm(&settings.times.plan)?;
@@ -355,7 +366,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     {
         let mut v = view.lock().unwrap();
         v.plan = Some(plan.clone());
-        (v.afternoon, v.can_resume, v.resume_block) = (None, false, None);
+        (v.afternoon, v.can_resume, v.resume_block, v.midday_eligible) = (None, false, None, false);
     }
 
     let mut session = DaySession::new(plan.clone(), settings.risk.clone(), times.clone(), mode == StartupMode::ExitOnly);
@@ -372,7 +383,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         date,
         view,
         notify,
-        is_base,
+        may_write,
         times,
         judgments,
         carryover: carry.is_some(),
@@ -627,8 +638,8 @@ struct DayRun<'a, B, N> {
     date: NaiveDate,
     view: &'a Mutex<RuntimeView>,
     notify: &'a N,
-    /// 지금 이 엔진이 컨텍스트 파일을 쓰는 기준 엔진인지
-    is_base: &'a (dyn Fn() -> bool + Sync),
+    /// 지금 이 엔진이 그 컨텍스트 파일의 작성자인지
+    may_write: &'a (dyn Fn(ContextWrite) -> bool + Sync),
     times: DayTimes,
     judgments: Vec<Judgment>,
     carryover: bool,
@@ -902,16 +913,20 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
 
     /// 정오 모델이 읽을 상황 파일. 실패해도 12:50 단계는 그대로 간다.
     fn write_midday_context(&self, now: NaiveTime) {
-        if !(self.is_base)() {
-            return;
-        }
+        let path = self.shared_dir.join("context").join("midday.json");
         if let Err(why) = self.midday_check() {
             log::info!("정오 상황 파일 생략: {why}");
-            // 지난 거래일 파일이 남아 있으면 정오 모델이 그것을 오늘 상황으로 읽는다.
-            match std::fs::remove_file(self.shared_dir.join("context").join("midday.json")) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => self.error(format!("이전 정오 상황 파일 삭제 실패: {e}")),
-                _ => {}
+            // 지난 거래일 파일이 남아 있으면 정오 모델이 그것을 오늘 상황으로 읽는다. 오늘 파일은 다른 엔진이 쓴 것이라 둔다.
+            let today = storage::read_json::<serde_json::Value>(&path).ok().flatten().is_some_and(|v| v["date"] == self.date.to_string());
+            if !today {
+                match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => self.error(format!("이전 정오 상황 파일 삭제 실패: {e}")),
+                    _ => {}
+                }
             }
+            return;
+        }
+        if !(self.may_write)(ContextWrite::Midday) {
             return;
         }
         let pct = |v: Option<f64>, base: Option<f64>| v.zip(base.filter(|b| *b > 0.0)).map(|(v, b)| (v / b - 1.0) * 100.0);
@@ -1096,7 +1111,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         let plan_code = self.session.plan().instrument.as_ref().map(|i| i.code.as_str());
         let unrealized = self.unrealized_pct();
         let resume = self.resume_check(now);
+        let midday_eligible = self.midday_check().is_ok();
         let mut v = self.view.lock().unwrap();
+        v.midday_eligible = midday_eligible;
         (v.can_resume, v.resume_block) = match resume {
             Ok(ok) => (ok, None),
             Err(why) => (false, Some(why)),
@@ -1150,10 +1167,15 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         if let Some(code) = &self.feed_code {
             save_bars(&day_dir, code, &self.bars);
         }
-        if let Err(e) = journal::save_day(self.dir, &self.record()) {
+        // 같은 날 다시 켜진 엔진이 앞 실행의 체결 기록을 덮지 않게 합친다. 앞 기록을 못 읽으면 덮지 않는다.
+        let record = match journal::load_day(self.dir, self.date) {
+            Ok(prev) => prev.map_or_else(|| self.record(), |p| journal::merge_same_day(p, self.record())),
+            Err(e) => return (self.notify)(&format!("오늘 일지를 읽지 못해 덮어쓰지 않았습니다. 직접 확인하세요: {e:#}")),
+        };
+        if let Err(e) = journal::save_day(self.dir, &record) {
             return (self.notify)(&format!("일지 저장 실패: {e:#}"));
         }
-        if (self.is_base)() {
+        if (self.may_write)(ContextWrite::Latest) {
             let written = journal::load_all(self.dir).and_then(|h| {
                 context::write_latest(self.shared_dir, &context::build(&h, &self.settings.context, self.settings.vote.window_days, now))
             });
@@ -1267,7 +1289,7 @@ mod tests {
                 *self.broker.now.lock().unwrap() = Some(*n);
                 at_tick(*n);
             });
-            let base = || self.base;
+            let base = |_| self.base;
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
             rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, rx, &view, &notify, &base))
                 .unwrap()
@@ -1336,6 +1358,20 @@ mod tests {
         assert_eq!(*stuck.broker.now.lock().unwrap(), Some(t(15, 30)), "정리가 안 되면 장 마감까지 정리 중으로 남는다");
         let notes = stuck.notes.lock().unwrap();
         assert!(notes.iter().any(|n| n.contains("장 마감 후에도 122630")), "{notes:?}");
+    }
+
+    #[test]
+    fn restart_same_day_keeps_earlier_fills() {
+        let day = Day::new();
+        let (tx, _reply) = oneshot::channel();
+        assert!(day.run_with(Some((t(10, 0), Request::Shutdown(tx)))));
+        let first = day.record();
+        assert_eq!(first.fills.len(), 2);
+        day.run(); // 같은 날 다시 켜짐: 오늘 중지 기록으로 쉬는 실행
+        let r = day.record();
+        assert_eq!(r.fills, first.fills, "다시 돈 실행이 앞 체결 기록을 지우지 않는다");
+        assert_eq!(r.realized_pnl_krw, first.realized_pnl_krw);
+        assert_eq!(r.plan, first.plan, "오전 계획은 앞 기록을 유지한다");
     }
 
     #[test]

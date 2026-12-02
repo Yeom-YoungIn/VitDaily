@@ -123,6 +123,11 @@ impl KisClient {
         Self::new(mode, get("app_key")?, get("app_secret")?, get("account_no")?, data_dir, min_interval, rate_limit_retries, rate_limit_backoff)
     }
 
+    /// 엔진 시작 전 인증 확인. 캐시된 토큰이 유효하면 네트워크 호출 없이 통과한다.
+    pub async fn check_connection(&self) -> anyhow::Result<()> {
+        self.token().await.map(drop).context("KIS 인증 확인 실패")
+    }
+
     fn base(&self) -> &'static str {
         match self.mode {
             TradingMode::Paper => PAPER_URL,

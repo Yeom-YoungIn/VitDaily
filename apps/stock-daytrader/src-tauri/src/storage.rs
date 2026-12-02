@@ -9,7 +9,12 @@ pub fn data_dir() -> PathBuf {
 
 /// 엔진 전용 폴더(state·journal·bars·kis_token). 설정·판단·컨텍스트는 `data_dir()`에 둔다.
 pub fn engine_dir(mode: crate::config::TradingMode) -> PathBuf {
-    data_dir().join(match mode {
+    engine_dir_in(&data_dir(), mode)
+}
+
+/// `root` 아래 모드별 엔진 폴더
+pub fn engine_dir_in(root: &Path, mode: crate::config::TradingMode) -> PathBuf {
+    root.join(match mode {
         crate::config::TradingMode::Paper => "paper",
         crate::config::TradingMode::Live => "live",
     })

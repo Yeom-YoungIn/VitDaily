@@ -57,6 +57,34 @@ pub fn save_day(dir: &Path, r: &DayRecord) -> anyhow::Result<()> {
     write_json_atomic(&dir.join("journal").join(format!("{}.json", r.date)), r)
 }
 
+pub fn load_day(dir: &Path, date: NaiveDate) -> anyhow::Result<Option<DayRecord>> {
+    read_json(&dir.join("journal").join(format!("{date}.json")))
+}
+
+/// 같은 날 엔진이 다시 돌았을 때 앞 기록에 뒤 실행을 더한다. 오전 판단·계획·정오 기록은 앞 것을, 체결·손익은 합친다.
+pub fn merge_same_day(prev: DayRecord, next: DayRecord) -> DayRecord {
+    let mut fills = prev.fills;
+    fills.extend(next.fills);
+    let mut manual_resumes = prev.manual_resumes;
+    manual_resumes.extend(next.manual_resumes);
+    DayRecord {
+        fills,
+        manual_resumes,
+        exit_reason: prev.exit_reason.or(next.exit_reason),
+        realized_pnl_krw: prev.realized_pnl_krw + next.realized_pnl_krw,
+        carryover_pnl_krw: prev.carryover_pnl_krw + next.carryover_pnl_krw,
+        index_open: prev.index_open.or(next.index_open),
+        index_close: next.index_close.or(prev.index_close),
+        actual_regime: next.actual_regime.or(prev.actual_regime),
+        carryover: prev.carryover || next.carryover,
+        midday_judgments: if prev.midday_judgments.is_empty() { next.midday_judgments } else { prev.midday_judgments },
+        midday_outcome: prev.midday_outcome.or(next.midday_outcome),
+        midday_index: prev.midday_index.or(next.midday_index),
+        midday_actual_regime: prev.midday_actual_regime.or(next.midday_actual_regime),
+        ..prev
+    }
+}
+
 pub fn load_all(dir: &Path) -> anyhow::Result<Vec<DayRecord>> {
     let day_dir = dir.join("journal");
     let mut paths: Vec<_> = match std::fs::read_dir(&day_dir) {
