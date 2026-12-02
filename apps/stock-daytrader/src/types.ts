@@ -1,4 +1,5 @@
 export type Mode = "Paper" | "Live";
+export type TradingMode = Mode;
 export type Regime = "up" | "down" | "sideways";
 export type RestReason =
   | "NoJudgments" | "Halted" | "StoppedByUser" | "NotTradingDay" | "StartedLate" | "NoBudget" | "DataError"
@@ -7,7 +8,7 @@ export type Decision =
   | { Trade: { regime: Regime; share: number; voters: string[] } }
   | { Rest: { reason: RestReason } };
 export type Strategy = "OpenEntry" | { RangeRevert: { band_pct: number } };
-export interface Instrument { code: string; strategy: Strategy }
+export interface Instrument { code: string; name: string; strategy: Strategy }
 
 export interface TodayView {
   date: string;
@@ -30,11 +31,96 @@ export interface DashboardView {
   today: TodayView | null;
   days: DayRow[];
   last_error: string | null;
+  metrics: {
+    total_eval: number | null;
+    total_eval_delta: number | null;
+    month_return_pct: number | null;
+    month_pnl: number | null;
+    today_realized: number | null;
+    today_realized_pct: number | null;
+    cash: number | null;
+    cash_ratio: number | null;
+  };
+  daily_pnl: { date: string; pnl: number }[];
+  plan_steps: PlanStep[];
+  today_trades: TodayTradesView;
+  recent_trades: TradeRow[];
+  connection: { system_ok: boolean | null; broker_ok: boolean | null; detail: string | null };
 }
+
+export interface PlanStep {
+  key: string;
+  title: string;
+  time: string;
+  state: "Done" | "Running" | "Stopped" | "Pending";
+  judgments: {
+    decision_label: string;
+    share: number | null;
+    models: { model_id: string; regime: Regime | null; confidence: number | null; reasons: string[] }[];
+  } | null;
+}
+
+export interface TodayTradesView {
+  buy_count: number;
+  sell_count: number;
+  buy_amount: number;
+  sell_amount: number;
+  hourly: { hour: number; buy: number; sell: number }[];
+}
+
+export interface TradeRow {
+  at: string;
+  code: string;
+  name: string;
+  side: "Buy" | "Sell";
+  qty: number;
+  price: number;
+  amount: number;
+  realized_pnl: number | null;
+  status: string;
+}
+
+export interface Position {
+  code: string;
+  name: string;
+  qty: number;
+  avg_price: number;
+  current_price: number;
+  eval_krw: number;
+}
+
+export interface HoldingsView {
+  positions: Position[];
+  cash_krw: number;
+  total_eval_krw: number;
+}
+
+export type EventLevel = "INFO" | "WARN" | "ERROR";
+export interface SystemEvent {
+  at: string;
+  level: EventLevel;
+  service: string;
+  message: string;
+  detail: string | null;
+}
+export interface EventCounts { info: number; warn: number; error: number }
+export interface ServiceStatus { name: string; ok: boolean | null; detail: string | null }
+export interface SystemLogView {
+  events: SystemEvent[];
+  counts: EventCounts;
+  today_counts: EventCounts;
+  api_latency_ms: number | null;
+  services: ServiceStatus[];
+  engine_status: EngineStatus;
+}
+
+export type EngineStatus = "Off" | "Starting" | "Running" | "Stopping" | { Failed: string };
+export interface EngineInfo { mode: Mode; enabled: boolean; status: EngineStatus; has_keys: boolean }
 
 export interface EngineSettings { enabled: boolean; daily_budget_krw: number }
 export interface Settings {
   engines: { paper: EngineSettings; live: EngineSettings };
+  times: { day_close: string; [key: string]: string };
   vote: { window_days: number; top_k: number; min_share: number; use_confidence: boolean };
   risk: {
     per_trade_stop_pct: number;

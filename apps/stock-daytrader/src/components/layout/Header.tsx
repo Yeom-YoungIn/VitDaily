@@ -1,0 +1,42 @@
+import type { ReactNode } from "react";
+import type { Mode } from "../../types";
+import { Icon } from "./Icons";
+import { ModeTabs } from "./ModeTabs";
+import { pages, type Page } from "./navigation";
+
+interface Props {
+  page: Page;
+  mode: Mode;
+  onMode: (mode: Mode) => void;
+  onSettings: () => void;
+  status: { label: string; active: boolean };
+  kst: string;
+  example: boolean;
+  actions?: ReactNode;
+}
+
+export function Header({ page, mode, onMode, onSettings, status, kst, example, actions }: Props) {
+  const current = pages.find(({ id }) => id === page) ?? pages[0];
+  return (
+    <header className="page-header">
+      <div className="page-intro">
+        <p className="page-context">나의 투자</p>
+        <h1>{current.title}</h1>
+        {(current.description || page === "dashboard") && <p className="page-description">
+          {page === "dashboard" && <span className={`status-dot ${status.active ? "status-ok" : ""}`} />}
+          {current.description || status.label}
+        </p>}
+      </div>
+      <div className="header-controls">
+        <ModeTabs mode={mode} onMode={onMode} />
+        {actions && <div className="header-actions">{actions}</div>}
+        {page !== "dashboard" && <p className="header-status"><span className={`status-dot ${status.active ? "status-ok" : ""}`} />{status.label}</p>}
+      </div>
+      <button type="button" className="icon-button header-settings" aria-label="설정" onClick={onSettings}><Icon name="settings" /></button>
+      <p className="header-meta">
+        {example && <span className="example-label">예시 데이터</span>}
+        <span>{mode === "Paper" ? "DEMO" : "LIVE"} · <time>{kst} KST</time></span>
+      </p>
+    </header>
+  );
+}

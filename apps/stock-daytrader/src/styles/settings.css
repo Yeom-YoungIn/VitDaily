@@ -1,0 +1,38 @@
+.modal {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(460px, calc(100% - 24px));
+  max-block-size: calc(100dvh - 24px);
+  padding: 20px 24px 24px;
+  border: 0;
+  border-radius: var(--card-radius);
+  color: var(--text);
+  background: var(--surface);
+  overflow-y: auto;
+}
+.modal::backdrop { background: rgb(25 31 40 / 46%); }
+.modal-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-block-end: 12px; }
+.modal-heading h2 { font-size: 24px; font-weight: 750; letter-spacing: -.025em; }
+.modal-heading .icon-button { margin-inline-end: -9px; }
+.modal-actions { display: flex; gap: 9px; justify-content: end; margin-block-start: 20px; }
+.confirm-detail { color: var(--secondary); overflow-wrap: anywhere; }
+.settings-modal { width: min(610px, calc(100% - 24px)); }
+.settings-example { display: inline-block; margin-block-end: 8px; font-size: 12px; }
+.settings-content { display: grid; gap: 14px; }
+.settings-section { display: grid; gap: 10px; padding-block-end: 16px; }
+.settings-section + .settings-section { border-top: 1px solid var(--line); padding-block-start: 16px; }
+.settings-section h3 { font-size: 18px; font-weight: 750; }
+.settings-section > p { color: var(--secondary); }
+.settings-section > .button { justify-self: end; }
+.engine-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-inline-size: 0; }
+.engine-row > div:first-child { min-inline-size: 0; }
+.engine-name { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.engine-actions { display: flex; align-items: center; flex: none; gap: 5px; }
+.engine-error { color: var(--gain-text); font-size: 12px; overflow-wrap: anywhere; }
+.settings-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 12px; min-inline-size: 0; }
+.settings-fields label { display: flex; flex-direction: column; gap: 4px; min-inline-size: 0; color: var(--secondary); }
+@media (max-width: 420px) {
+  .modal { padding: 14px 16px 18px; }
+  .settings-fields { grid-template-columns: minmax(0, 1fr); }
+}

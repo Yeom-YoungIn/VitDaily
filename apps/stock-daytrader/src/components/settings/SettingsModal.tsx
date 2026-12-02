@@ -1,0 +1,250 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { api, errorText, isMock } from "../../api";
+import { kstDate, kstTime } from "../../clock";
+import type { EngineInfo, Mode, Settings } from "../../types";
+import { Badge } from "../common/Badge";
+import { Button } from "../common/Button";
+import { Modal } from "../common/Modal";
+
+const modes = ["Paper", "Live"] as const;
+const modeLabel = { Paper: "모의 투자", Live: "실전 투자" };
+const modeKey = { Paper: "paper", Live: "live" } as const;
+const blankCredentials = { key: "", secret: "", account: "" };
+const riskFields = [
+  ["per_trade_stop_pct", "거래별 손절 (%)", false],
+  ["daily_loss_pct", "일일 손실 한도 (%)", false],
+  ["monthly_loss_pct", "월 누적 손실 한도 (%)", false],
+  ["max_entries_per_day", "하루 최대 진입 횟수", true],
+] as const;
+
+type Action = { mode: Mode; enabled: boolean; detail: string };
+
+function engineLabel(engine: EngineInfo) {
+  if (!engine.has_keys) return "키 미등록";
+  if (typeof engine.status === "object") return "연결 실패";
+  return { Off: "꺼짐", Starting: "시작 중", Running: "실행 중", Stopping: "정리 중" }[engine.status];
+}
+
+function outsideSession(settings: Settings) {
+  const day = new Date(`${kstDate()}T00:00:00Z`).getUTCDay();
+  const time = kstTime();
+  return day === 0 || day === 6 || time < "09:00" || time >= settings.times.day_close;
+}
+
+export function SettingsModal({ mode, engines, onClose, onChanged }: {
+  mode: Mode;
+  engines: EngineInfo[];
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [credMode, setCredMode] = useState(mode);
+  const [credentials, setCredentials] = useState(blankCredentials);
+  const [confirm, setConfirm] = useState<Action | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api.getSettings().then(
+      (value) => { if (active) setSettings(value); },
+      (cause: unknown) => { if (active) setError(errorText(cause)); },
+    );
+    return () => { active = false; };
+  }, []);
+
+  async function setEnabled(target: Mode, enabled: boolean, confirmed = false) {
+    setBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      const warning = await api.setEngineEnabled(target, enabled, confirmed);
+      setNote(warning ?? (enabled ? `${modeLabel[target]} 엔진을 켰습니다.` : `${modeLabel[target]} 엔진을 끄고 있습니다.`));
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setConfirm(null);
+      setBusy(false);
+      onChanged();
+    }
+  }
+
+  async function requestToggle(engine: EngineInfo, enabled: boolean) {
+    if (enabled && engine.mode === "Live") {
+      setConfirm({
+        mode: engine.mode, enabled,
+        detail: "등록된 실전 계좌에 실제 주문이 나갈 수 있습니다. 앱을 다시 열면 실전 엔진이 자동으로 시작됩니다.",
+      });
+      return;
+    }
+    if (!enabled && engine.status === "Running" && settings && outsideSession(settings)) {
+      let warning: string | null = null;
+      setBusy(true);
+      setError(null);
+      try {
+        const balance = await api.getHoldings(engine.mode);
+        const held = balance.positions.filter(({ qty }) => qty > 0);
+        if (held.length > 0) {
+          warning = `보유분이 남아 있습니다. ${held.map(({ name, code, qty }) => `${name || code} ${qty}주`).join(", ")}.`;
+        }
+      } catch {
+        warning = "보유 종목을 확인할 수 없습니다.";
+      } finally {
+        setBusy(false);
+      }
+      if (warning) {
+        setConfirm({
+          mode: engine.mode, enabled,
+          detail: `${warning} 장 밖에서 끄면 다음 엔진 시작 시 이월분으로 정리합니다.`,
+        });
+        return;
+      }
+    }
+    await setEnabled(engine.mode, enabled);
+  }
+
+  async function saveSettings(event: FormEvent) {
+    event.preventDefault();
+    if (!settings) return;
+    setBusy(true);
+    setNote(null);
+    setError(null);
+    try {
+      await api.saveSettings(settings);
+      setNote("저장했습니다. 다음 거래일부터 적용됩니다.");
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+      onChanged();
+    }
+  }
+
+  async function saveCredentials(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setNote(null);
+    setError(null);
+    try {
+      await api.saveKisCredentials(credMode, credentials.key, credentials.secret, credentials.account);
+      setCredentials(blankCredentials);
+      setNote("키를 저장했습니다. 엔진을 다시 켜면 적용됩니다.");
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+      onChanged();
+    }
+  }
+
+  return (
+    <>
+      <Modal title="설정" className="settings-modal" onClose={onClose} busy={busy}>
+        {isMock && <p className="example-label settings-example">예시 데이터</p>}
+        <div className="settings-content" aria-busy={busy}>
+          {error && <p className="notice notice-error" role="alert">{error}</p>}
+          {note && <p className="notice" role="status">{note}</p>}
+          <section aria-label="엔진 설정" className="settings-section">
+            <h3>거래 엔진</h3>
+            <p>엔진 켜기·끄기는 즉시 적용됩니다. 장중에 끄면 보유분을 정리한 뒤 종료합니다.</p>
+            {modes.map((target) => {
+              const engine = engines.find(({ mode }) => mode === target);
+              const waiting = engine?.status === "Starting" || engine?.status === "Stopping";
+              const on = engine?.enabled || engine?.status === "Running";
+              const failed = typeof engine?.status === "object" ? engine.status.Failed : null;
+              return (
+                <div className="engine-row" key={target}>
+                  <div>
+                    <div className="engine-name"><b>{modeLabel[target]}</b>{engine && <Badge tone={failed ? "warning" : engine.status === "Running" ? "success" : "muted"}>{engineLabel(engine)}</Badge>}</div>
+                    {failed && <p className="engine-error">{failed}</p>}
+                  </div>
+                  <div className="engine-actions">
+                    {failed && engine?.has_keys && on && <Button disabled={busy} onClick={() => void requestToggle(engine, true)}>다시 연결</Button>}
+                    <Button
+                      disabled={busy || !engine || waiting || (!on && !engine.has_keys)}
+                      aria-label={`${modeLabel[target]} 엔진 ${on ? "끄기" : "켜기"}`}
+                      onClick={() => { if (engine) void requestToggle(engine, !on); }}
+                    >
+                      {on ? "끄기" : "켜기"}
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+          {settings ? (
+            <form onSubmit={saveSettings} className="settings-section">
+              <h3>투입금과 위험 한도</h3>
+              <p>다음 거래일부터 적용됩니다. 하루 투입금이 0원이면 신규 주문을 내지 않습니다.</p>
+              <fieldset className="settings-fields" disabled={busy}>
+                {modes.map((target) => {
+                  const key = modeKey[target];
+                  return <label key={target}>{modeLabel[target]} 하루 투입금 (원)
+                    <input className="field" type="number" min="0" step="1" required value={settings.engines[key].daily_budget_krw}
+                      onChange={(event) => setSettings({
+                        ...settings, engines: { ...settings.engines, [key]: { ...settings.engines[key], daily_budget_krw: Number(event.target.value) } },
+                      })} />
+                  </label>;
+                })}
+                {riskFields.map(([key, label, integer]) => (
+                  <label key={key}>{label}
+                    <input className="field" type="number" min={integer ? 1 : 0} step={integer ? 1 : "any"} required value={settings.risk[key]}
+                      onChange={(event) => setSettings({ ...settings, risk: { ...settings.risk, [key]: Number(event.target.value) } })} />
+                  </label>
+                ))}
+                <label>최소 득표율 (0~1)
+                  <input className="field" type="number" min="0" max="1" step="any" required value={settings.vote.min_share}
+                    onChange={(event) => setSettings({ ...settings, vote: { ...settings.vote, min_share: Number(event.target.value) } })} />
+                </label>
+              </fieldset>
+              <Button type="submit" variant="primary" disabled={busy}>거래 설정 저장</Button>
+            </form>
+          ) : !error && <p role="status" className="empty-state">거래 설정을 불러오는 중…</p>}
+          <form onSubmit={saveCredentials} className="settings-section">
+            <h3>한국투자증권 API 키</h3>
+            <p>{isMock
+              ? "예시 값을 입력해 저장 과정을 확인할 수 있습니다."
+              : "키는 이 기기의 키체인에 저장됩니다. 엔진을 다시 켜면 적용됩니다."}</p>
+            <fieldset className="settings-fields" disabled={busy}>
+              <label>저장할 엔진
+                <select className="field" value={credMode} onChange={(event) => {
+                  setCredMode(event.target.value as Mode);
+                  setCredentials(blankCredentials);
+                }}>
+                  {modes.map((target) => <option key={target} value={target}>{modeLabel[target]}</option>)}
+                </select>
+              </label>
+              <label>계좌번호
+                <input className="field" autoComplete="off" placeholder="12345678-01" pattern="[0-9]{8}-[0-9]{2}"
+                  required value={credentials.account} onChange={(event) => setCredentials({ ...credentials, account: event.target.value })} />
+              </label>
+              <label>앱 키
+                <input className="field" type="password" autoComplete="off" required value={credentials.key}
+                  onChange={(event) => setCredentials({ ...credentials, key: event.target.value })} />
+              </label>
+              <label>앱 시크릿
+                <input className="field" type="password" autoComplete="off" required value={credentials.secret}
+                  onChange={(event) => setCredentials({ ...credentials, secret: event.target.value })} />
+              </label>
+            </fieldset>
+            <Button type="submit" variant="primary" disabled={busy}>API 키 저장</Button>
+          </form>
+        </div>
+      </Modal>
+      {confirm && (
+        <Modal title={`${modeLabel[confirm.mode]} 엔진 ${confirm.enabled ? "켜기" : "끄기"}`}
+          onClose={() => setConfirm(null)} busy={busy}>
+          <p className="confirm-detail">{confirm.detail}</p>
+          <div className="modal-actions">
+            <Button disabled={busy} onClick={() => setConfirm(null)}>취소</Button>
+            <Button variant={confirm.enabled ? "primary" : "danger"} disabled={busy}
+              onClick={() => void setEnabled(confirm.mode, confirm.enabled, true)}>
+              {confirm.enabled ? "실전 엔진 켜기" : "엔진 끄기"}
+            </Button>
+          </div>
+        </Modal>
+      )}
+    </>
+  );
+}
