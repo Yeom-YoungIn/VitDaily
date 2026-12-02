@@ -54,6 +54,8 @@ pub struct DaySession {
     day_open: Option<f64>,
     /// 재계획 뒤(오후)에는 판단 틀림 감지를 끈다.
     invalidation_off: bool,
+    /// 재계획으로 바뀌기 전 계획 종목들. 뒤늦게 온 매수 체결도 실제 보유라 받는다.
+    replaced_codes: Vec<String>,
 }
 
 fn strategy_for(plan: &DayPlan) -> Option<(Regime, Box<dyn Strategy>)> {
@@ -84,6 +86,7 @@ impl DaySession {
             fills: Vec::new(),
             day_open: None,
             invalidation_off: false,
+            replaced_codes: Vec::new(),
         }
     }
 
@@ -221,7 +224,10 @@ impl DaySession {
                     true
                 }
                 // 실패 처리 뒤 늦게 온 계획 종목 매수도 실제 보유이므로 관리한다.
-                None if pending_match || self.plan.instrument.as_ref().is_some_and(|i| i.code == code) => {
+                None if pending_match
+                    || self.plan.instrument.as_ref().is_some_and(|i| i.code == code)
+                    || self.replaced_codes.iter().any(|c| c == code) =>
+                {
                     self.holding = Some((fill.code.clone(), Holding { entry_price: fill.price, qty: fill.qty }));
                     true
                 }
@@ -277,6 +283,9 @@ impl DaySession {
             return Err(ReplanRefusal::SameRegime);
         }
         self.strategy = strategy_for(&plan);
+        if let Some(i) = self.plan.instrument.take() {
+            self.replaced_codes.push(i.code);
+        }
         self.plan = plan;
         self.ended = None;
         self.invalidation_off = true;
@@ -589,6 +598,24 @@ mod tests {
         assert_eq!(s.replan(plan(Regime::Down, "252670", StrategyKind::OpenEntry), t(9, 6)), Ok(vec![]));
         s.on_fill(&fill(Side::Buy, 100, 10_000.0, t(9, 6)));
         assert_eq!(step(&mut s, t(9, 7), 5_000.0), vec![sell(100, Some(ExitReason::Replan))]);
+    }
+
+    #[test]
+    fn late_buy_of_old_plan_after_failure_and_replan_is_sold() {
+        let mut s = session(StrategyKind::OpenEntry, false);
+        let a = step(&mut s, t(9, 5), 10_000.0);
+        assert_eq!(s.replan(plan(Regime::Down, "252670", StrategyKind::OpenEntry), t(9, 6)), Ok(vec![]));
+        s.on_order_failed(&a[0]);
+        assert!(s.on_fill(&fill(Side::Buy, 100, 10_000.0, t(9, 7))), "실제 보유이므로 버리지 않는다");
+        assert_eq!(step(&mut s, t(9, 8), 5_000.0), vec![sell(100, Some(ExitReason::Replan))]);
+    }
+
+    #[test]
+    fn replan_keeps_entries_blocked() {
+        let mut s = session(StrategyKind::OpenEntry, false);
+        s.block_entries();
+        assert_eq!(s.replan(plan(Regime::Down, "252670", StrategyKind::OpenEntry), t(13, 0)), Ok(vec![]));
+        assert_eq!(step(&mut s, t(13, 1), 5_000.0), vec![]);
     }
 
     #[test]
