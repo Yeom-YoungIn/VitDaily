@@ -77,6 +77,12 @@ pub struct Settings {
     /// KIS 요청 사이 최소 간격. 모의 서버 한도가 초당 약 1회다.
     #[serde(default = "default_kis_min_interval_ms")]
     pub kis_min_interval_ms: u64,
+    /// 조회가 초당 호출 한도(EGW00215)에 걸렸을 때 재시도 횟수.
+    #[serde(default = "default_three")]
+    pub kis_rate_limit_retries: u32,
+    /// 한도 초과 재시도 전 대기.
+    #[serde(default = "default_kis_rate_limit_backoff_ms")]
+    pub kis_rate_limit_backoff_ms: u64,
     /// 주문이 이 틱 수 안에 전량 체결되지 않으면 취소하고 실패로 처리한다.
     #[serde(default = "default_three")]
     pub pending_ticks: u32,
@@ -87,6 +93,10 @@ pub struct Settings {
 
 fn default_kis_min_interval_ms() -> u64 {
     1000
+}
+
+fn default_kis_rate_limit_backoff_ms() -> u64 {
+    1500
 }
 
 fn default_three() -> u32 {
@@ -128,6 +138,8 @@ impl Default for Settings {
             },
             context: ContextSettings { recent_days: 10, history_days: 60 },
             kis_min_interval_ms: default_kis_min_interval_ms(),
+            kis_rate_limit_retries: default_three(),
+            kis_rate_limit_backoff_ms: default_kis_rate_limit_backoff_ms(),
             pending_ticks: default_three(),
             sell_fail_alert: default_three(),
         }

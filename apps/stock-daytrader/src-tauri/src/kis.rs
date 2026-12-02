@@ -42,6 +42,8 @@ pub struct KisClient {
     token: Mutex<Option<Token>>,
     token_path: PathBuf,
     min_interval: Duration,
+    rate_limit_retries: u32,
+    rate_limit_backoff: Duration,
     last_call: Mutex<Option<Instant>>,
 }
 
@@ -53,6 +55,8 @@ impl KisClient {
         account_no: String,
         data_dir: &Path,
         min_interval: Duration,
+        rate_limit_retries: u32,
+        rate_limit_backoff: Duration,
     ) -> anyhow::Result<Self> {
         let ok = account_no.split_once('-').is_some_and(|(a, b)| {
             a.len() == 8 && b.len() == 2 && a.chars().chain(b.chars()).all(|c| c.is_ascii_digit())
@@ -69,17 +73,19 @@ impl KisClient {
             token: Mutex::new(None),
             token_path: data_dir.join("kis_token.json"),
             min_interval,
+            rate_limit_retries,
+            rate_limit_backoff,
             last_call: Mutex::new(None),
         })
     }
 
-    pub fn from_keyring(mode: TradingMode, data_dir: &Path, min_interval: Duration) -> anyhow::Result<Self> {
+    pub fn from_keyring(mode: TradingMode, data_dir: &Path, min_interval: Duration, rate_limit_retries: u32, rate_limit_backoff: Duration) -> anyhow::Result<Self> {
         let get = |key: &str| {
             keyring::Entry::new(KEYRING_SERVICE, key)
                 .and_then(|e| e.get_password())
                 .with_context(|| format!("키체인 {KEYRING_SERVICE}/{key} 없음"))
         };
-        Self::new(mode, get("app_key")?, get("app_secret")?, get("account_no")?, data_dir, min_interval)
+        Self::new(mode, get("app_key")?, get("app_secret")?, get("account_no")?, data_dir, min_interval, rate_limit_retries, rate_limit_backoff)
     }
 
     fn base(&self) -> &'static str {
@@ -161,17 +167,28 @@ impl KisClient {
 
     async fn get(&self, base: &str, path: &str, tr_id: &str, query: &[(&str, String)], tr_cont: &str) -> anyhow::Result<(Value, String)> {
         let headers = self.headers(tr_id, tr_cont).await?;
-        self.throttle().await;
-        let res = self.http.get(format!("{base}{path}")).headers(headers).query(query).send().await?;
-        let next = res.headers().get("tr_cont").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-        Ok((read_body(res, tr_id).await?, next))
+        for attempt in 0.. {
+            self.throttle().await;
+            let res = self.http.get(format!("{base}{path}")).headers(headers.clone()).query(query).send().await?;
+            let status = res.status();
+            let next = res.headers().get("tr_cont").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let text = res.text().await?;
+            if attempt < self.rate_limit_retries && is_rate_limited(&text) {
+                log::warn!("{tr_id} 초당 호출 한도 초과, {}ms 후 재시도 ({}/{})", self.rate_limit_backoff.as_millis(), attempt + 1, self.rate_limit_retries);
+                tokio::time::sleep(self.rate_limit_backoff).await;
+                continue;
+            }
+            return Ok((parse_response(status, &text, tr_id)?, next));
+        }
+        unreachable!()
     }
 
     async fn post(&self, path: &str, tr_id: &str, body: Value) -> anyhow::Result<Value> {
         let headers = self.headers(tr_id, "").await?;
         self.throttle().await;
         let res = self.http.post(format!("{}{path}", self.base())).headers(headers).json(&body).send().await?;
-        read_body(res, tr_id).await
+        let status = res.status();
+        parse_response(status, &res.text().await?, tr_id)
     }
 
     /// 연속조회(tr_cont M/F → 다음 요청 N, CTX_AREA_*100 전달)를 끝까지 따라간다.
@@ -362,11 +379,20 @@ impl Broker for KisClient {
     }
 }
 
-async fn read_body(res: reqwest::Response, tr_id: &str) -> anyhow::Result<Value> {
-    let status = res.status();
-    let text = res.text().await?;
-    let v: Value = serde_json::from_str(&text)
+const RATE_LIMIT_CODE: &str = "EGW00215";
+
+/// 본문의 `msg_cd`가 초당 호출 한도 초과인지. HTTP 상태와 무관하게 본다(실측 HTTP 500).
+fn is_rate_limited(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|v| v["msg_cd"].as_str().map(str::trim) == Some(RATE_LIMIT_CODE))
+}
+
+fn parse_response(status: reqwest::StatusCode, text: &str, tr_id: &str) -> anyhow::Result<Value> {
+    let v: Value = serde_json::from_str(text)
         .with_context(|| format!("{tr_id} HTTP {status}: {}", text.chars().take(200).collect::<String>()))?;
+    // 한도 초과는 게이트웨이가 받지 않은 요청이라 non-2xx여도 확정 거부다. 재시도는 호출부(GET)만 한다.
+    if is_rate_limited(text) {
+        return Err(check(&v).unwrap_err()).with_context(|| format!("{tr_id} HTTP {status}"));
+    }
     // 2xx가 아니면 본문이 있어도 결과를 모르는 것으로 본다. 2xx에서 rt_cd가 실패여야 확실한 거부다.
     if !status.is_success() {
         bail!("{tr_id} HTTP {status}: {}", text.chars().take(200).collect::<String>());
@@ -569,6 +595,25 @@ mod tests {
 
         let tok = parse_token(&fixture("token.json"), TradingMode::Paper).unwrap();
         assert_eq!(tok.expires_at.to_string(), "2023-12-22 08:16:59");
+    }
+
+    const RATE_LIMIT_BODY: &str = r#"{"rt_cd":"1","msg_cd":"EGW00215","msg1":"원장에서 허용 가능한 초당 거래건수를 초과하였습니다."}"#;
+
+    #[test]
+    fn rate_limit_body_is_rejected_for_orders() {
+        let s500 = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
+        let err = parse_response(s500, RATE_LIMIT_BODY, "TTTC0012U").unwrap_err();
+        assert!(err.downcast_ref::<Rejected>().is_some(), "{err:#}");
+        let other = r#"{"rt_cd":"1","msg_cd":"EGW00123","msg1":"x"}"#;
+        let err = parse_response(s500, other, "TTTC0012U").unwrap_err();
+        assert!(err.downcast_ref::<Rejected>().is_none(), "그 외 non-2xx는 결과 모름: {err:#}");
+    }
+
+    #[test]
+    fn rate_limit_get_retries_then_errs() {
+        assert!(is_rate_limited(RATE_LIMIT_BODY));
+        assert!(!is_rate_limited(r#"{"rt_cd":"1","msg_cd":"EGW00123"}"#));
+        assert!(!is_rate_limited("not json"));
     }
 
     #[test]

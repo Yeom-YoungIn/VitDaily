@@ -34,7 +34,7 @@ pub fn run() {
             let dir = storage::data_dir();
             // 모드·자격증명은 시작할 때 한 번 읽는다. 바꾸면 앱을 다시 켜야 한다.
             let client = config::load_settings(&dir).and_then(|s| {
-                kis::KisClient::from_keyring(s.mode, &dir, std::time::Duration::from_millis(s.kis_min_interval_ms)).map(|k| (k, s.mode))
+                kis::KisClient::from_keyring(s.mode, &dir, std::time::Duration::from_millis(s.kis_min_interval_ms), s.kis_rate_limit_retries, std::time::Duration::from_millis(s.kis_rate_limit_backoff_ms)).map(|k| (k, s.mode))
             });
             match client {
                 Ok((kis, mode)) => {
