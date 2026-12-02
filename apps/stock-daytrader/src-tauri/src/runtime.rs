@@ -53,7 +53,16 @@ pub fn startup_mode(now: NaiveTime, has_carryover: bool, t: &DayTimes, plan_time
 }
 
 /// 정오 자동 재계획을 해도 되는 날인지(설계 4.4의 6~8항). 안 되면 사유.
-pub fn midday_eligible(ended: Option<ExitReason>, morning: &Decision, startup: StartupMode, halted: bool, stopped_by_user: bool) -> Result<(), String> {
+/// `daily_loss_krw`는 일일 손실 한도 금액(양수). 오늘 실현 손익이 이미 그 아래면 오후에도 거래할 수 없다.
+pub fn midday_eligible(
+    ended: Option<ExitReason>,
+    morning: &Decision,
+    startup: StartupMode,
+    halted: bool,
+    stopped_by_user: bool,
+    realized_pnl: f64,
+    daily_loss_krw: f64,
+) -> Result<(), String> {
     if startup == StartupMode::ExitOnly {
         return Err("늦은 시작".into());
     }
@@ -63,7 +72,7 @@ pub fn midday_eligible(ended: Option<ExitReason>, morning: &Decision, startup: S
     if stopped_by_user || ended == Some(ExitReason::UserStop) {
         return Err(exit_label(ExitReason::UserStop).into());
     }
-    if ended == Some(ExitReason::DailyLossLimit) {
+    if ended == Some(ExitReason::DailyLossLimit) || (daily_loss_krw > 0.0 && realized_pnl <= -daily_loss_krw) {
         return Err(exit_label(ExitReason::DailyLossLimit).into());
     }
     match morning {
@@ -711,7 +720,8 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
 
     fn midday_check(&self) -> Result<(), String> {
         let st = config::load_state(self.dir).map_err(|e| format!("상태 파일을 읽지 못함: {e:#}"))?;
-        midday_eligible(self.session.ended(), &self.morning.decision, self.startup, st.halted, st.stopped_on == Some(self.date))
+        let daily_loss_krw = self.settings.risk.daily_loss_pct / 100.0 * self.morning.budget_krw as f64;
+        midday_eligible(self.session.ended(), &self.morning.decision, self.startup, st.halted, st.stopped_on == Some(self.date), self.session.realized_pnl(), daily_loss_krw)
     }
 
     /// 정오 모델이 읽을 상황 파일. 실패해도 12:50 단계는 그대로 간다.
@@ -760,11 +770,12 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     }
 
     async fn midday_decide(&mut self, now: NaiveTime) -> MiddayOutcome {
+        // 건너뛰는 날도 정오 채점 기록은 남긴다.
+        self.midday_judgments = load_midday_judgments(self.dir, self.date, self.midday_deadline);
+        log::info!("정오 판단 수집: {}개 [{}]", self.midday_judgments.len(), self.midday_judgments.iter().map(|j| j.model_id.as_str()).collect::<Vec<_>>().join(", "));
         if let Err(reason) = self.midday_check() {
             return MiddayOutcome::Skipped { reason };
         }
-        self.midday_judgments = load_midday_judgments(self.dir, self.date, self.midday_deadline);
-        log::info!("정오 판단 수집: {}개 [{}]", self.midday_judgments.len(), self.midday_judgments.iter().map(|j| j.model_id.as_str()).collect::<Vec<_>>().join(", "));
         if self.midday_judgments.is_empty() {
             return MiddayOutcome::KeptMorning { reason: "유효한 정오 판단 없음".into() };
         }
@@ -793,6 +804,8 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     /// 세션을 새 계획으로 바꾸고 나온 매도를 낸다. 이후 새 종목 분봉을 받는다(옛 보유분 매도 재시도도 이 분봉으로 돈다).
     async fn apply_replan(&mut self, plan: DayPlan, now: NaiveTime) -> Result<(), ReplanRefusal> {
         let actions = self.session.replan(plan, now)?;
+        // 새 전략의 기준가는 replan 뒤 첫 분봉이다. 그 전 분봉(오전 쉼이라 안 넣었거나 조회 실패로 밀린 것)은 넣지 않는다.
+        self.fed_until = Some(self.fed_until.map_or(now, |f| f.max(now)));
         let code = self.session.plan().instrument.as_ref().map(|i| i.code.clone());
         if code.is_some() && code != self.feed_code {
             if let Some(old) = self.feed_code.take() {
@@ -1039,7 +1052,9 @@ mod tests {
         day.write_judgments("midday/", &["a", "b", "c"], Regime::Down);
         day.run_with_stop(Some(t(10, 0)));
         assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(10, 0))]);
-        assert!(matches!(day.record().midday_outcome, Some(MiddayOutcome::Skipped { .. })), "{:?}", day.record().midday_outcome);
+        let r = day.record();
+        assert!(matches!(r.midday_outcome, Some(MiddayOutcome::Skipped { .. })), "{:?}", r.midday_outcome);
+        assert_eq!(r.midday_judgments.len(), 3, "건너뛴 날도 정오 채점용으로 판단을 남긴다");
         assert!(!day.dir.path().join("context/midday.json").exists(), "적격하지 않은 날은 정오 상황 파일을 쓰지 않는다");
     }
 
@@ -1060,19 +1075,35 @@ mod tests {
     }
 
     #[test]
+    fn midday_replan_bases_on_first_bar_after_replan() {
+        let mut day = Day::new();
+        std::fs::remove_dir_all(day.dir.path().join("judgments")).unwrap(); // 오전 NoJudgments
+        day.write_judgments("midday/", &["a", "b", "c"], Regime::Sideways);
+        let mut bars = flat(9_900.0);
+        bars[0].open = 10_000.0; // 09:00 시가 기준이면 9,900은 -1%라 바로 산다
+        day.broker = FakeBroker::new(bars, flat(1000.0), 10_000_000.0);
+        day.run();
+        let r = day.record();
+        assert_eq!(r.plan.decision, Decision::Rest { reason: RestReason::NoJudgments });
+        assert!(matches!(r.midday_outcome, Some(MiddayOutcome::Applied { .. })), "{:?}", r.midday_outcome);
+        assert_eq!(day.fills(), [], "기준가는 12:50 뒤 첫 분봉 시가(9,900)다");
+    }
+
+    #[test]
     fn midday_eligibility_rules() {
         let trade = Decision::Trade { regime: Regime::Up, share: 1.0, voters: vec![] };
         let rest = |reason| Decision::Rest { reason };
-        let ok = |ended, d: &Decision| midday_eligible(ended, d, StartupMode::Normal, false, false);
+        let ok = |ended, d: &Decision| midday_eligible(ended, d, StartupMode::Normal, false, false, 0.0, 20_000.0);
         assert!(ok(None, &trade).is_ok());
         assert!(ok(Some(ExitReason::Invalidated), &trade).is_ok());
         assert!(ok(None, &rest(RestReason::LowShare { share: 0.5 })).is_ok());
         assert!(ok(None, &rest(RestReason::NoJudgments)).is_ok());
         assert!(ok(Some(ExitReason::DailyLossLimit), &trade).is_err());
         assert!(ok(None, &rest(RestReason::NotTradingDay)).is_err());
-        assert!(midday_eligible(None, &trade, StartupMode::ExitOnly, false, false).is_err());
-        assert!(midday_eligible(None, &trade, StartupMode::Normal, true, false).is_err());
-        assert!(midday_eligible(None, &trade, StartupMode::Normal, false, true).is_err());
+        assert!(midday_eligible(None, &trade, StartupMode::ExitOnly, false, false, 0.0, 20_000.0).is_err());
+        assert!(midday_eligible(None, &trade, StartupMode::Normal, true, false, 0.0, 20_000.0).is_err());
+        assert!(midday_eligible(None, &trade, StartupMode::Normal, false, true, 0.0, 20_000.0).is_err());
+        assert!(midday_eligible(None, &trade, StartupMode::Normal, false, false, -20_000.0, 20_000.0).is_err(), "실현 손익이 이미 일일 한도");
     }
 
     #[test]
