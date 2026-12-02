@@ -8,10 +8,10 @@ use crate::clock::{now_kst, parse_hm};
 use crate::config::{self, Instrument, Settings, TradingMode};
 use crate::journal::{self, DayRecord};
 use crate::judgment::{load_judgments, regime_ko};
-use crate::kis::KEYRING_SERVICE;
+use crate::kis::{key_name, KeyStore, Keychain};
 use crate::risk::{exit_ko, ExitReason};
 use crate::runtime::{Request, RuntimeHandle};
-use crate::storage::data_dir;
+use crate::storage::{data_dir, engine_dir};
 use crate::vote::{rest_ko, Decision};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -130,11 +130,12 @@ pub fn get_dashboard(handle: State<RuntimeHandle>) -> Result<DashboardView, Stri
     let dir = data_dir();
     let err = |e: anyhow::Error| format!("{e:#}");
     let settings = config::load_settings(&dir).map_err(err)?;
-    let state = config::load_state(&dir).map_err(err)?;
-    let records = journal::load_all(&dir).map_err(err)?;
+    let running_mode = handle.view.lock().unwrap().mode;
+    let edir = engine_dir(running_mode.unwrap_or(settings.mode));
+    let state = config::load_state(&edir).map_err(err)?;
+    let records = journal::load_all(&edir).map_err(err)?;
     let today = now_kst().date_naive();
     let month = today.format("%Y-%m").to_string();
-    let running_mode = handle.view.lock().unwrap().mode;
     let (total_value_krw, month_return_pct) = month_summary(&records, state.monthly_baseline.as_ref(), &month, running_mode.unwrap_or(settings.mode));
     Ok(DashboardView {
         mode: settings.mode,
@@ -181,8 +182,13 @@ pub(crate) fn resume_in(dir: &Path) -> anyhow::Result<()> {
 }
 
 #[tauri::command]
-pub fn resume_trading() -> Result<(), String> {
-    resume_in(&data_dir()).map_err(|e| format!("정지 상태를 해제하지 못했습니다: {e:#}"))
+pub fn resume_trading(handle: State<RuntimeHandle>) -> Result<(), String> {
+    let running = handle.view.lock().unwrap().mode;
+    let mode = match running {
+        Some(m) => m,
+        None => config::load_settings(&data_dir()).map_err(|e| format!("설정을 읽지 못했습니다: {e:#}"))?.mode,
+    };
+    resume_in(&engine_dir(mode)).map_err(|e| format!("정지 상태를 해제하지 못했습니다: {e:#}"))
 }
 
 #[tauri::command]
@@ -241,14 +247,13 @@ fn validate_credentials(app_key: &str, app_secret: &str, account_no: &str) -> Re
     Ok(())
 }
 
-/// 키체인에만 저장한다. 값은 로그·반환에 쓰지 않는다.
+/// 모드별 키체인 키에만 저장한다. 값은 로그·반환에 쓰지 않는다.
 #[tauri::command]
-pub fn save_kis_credentials(app_key: String, app_secret: String, account_no: String) -> Result<(), String> {
+pub fn save_kis_credentials(mode: TradingMode, app_key: String, app_secret: String, account_no: String) -> Result<(), String> {
     validate_credentials(&app_key, &app_secret, &account_no)?;
-    for (k, v) in [("app_key", app_key.trim()), ("app_secret", app_secret.trim()), ("account_no", account_no.trim())] {
-        keyring::Entry::new(KEYRING_SERVICE, k)
-            .and_then(|e| e.set_password(v))
-            .map_err(|e| format!("키체인 저장 실패({k}): {e}"))?;
+    for (f, v) in [("app_key", app_key.trim()), ("app_secret", app_secret.trim()), ("account_no", account_no.trim())] {
+        let k = key_name(mode, f);
+        Keychain.set(&k, v).map_err(|e| format!("키체인 저장 실패({k}): {e:#}"))?;
     }
     Ok(())
 }

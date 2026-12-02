@@ -7,6 +7,14 @@ pub fn data_dir() -> PathBuf {
         .join("stock-daytrader")
 }
 
+/// 엔진 전용 폴더(state·journal·bars·kis_token). 설정·판단·컨텍스트는 `data_dir()`에 둔다.
+pub fn engine_dir(mode: crate::config::TradingMode) -> PathBuf {
+    data_dir().join(match mode {
+        crate::config::TradingMode::Paper => "paper",
+        crate::config::TradingMode::Live => "live",
+    })
+}
+
 pub fn write_json_atomic<T: Serialize>(path: &Path, v: &T) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

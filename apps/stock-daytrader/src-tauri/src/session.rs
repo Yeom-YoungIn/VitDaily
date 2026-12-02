@@ -378,7 +378,7 @@ mod tests {
         let plan = DayPlan {
             date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             decision: Decision::Trade { regime: Regime::Up, share: 1.0, voters: vec!["a".into()] },
-            instrument: Some(Instrument { code: CODE.into(), strategy }),
+            instrument: Some(Instrument { code: CODE.into(), name: String::new(), strategy }),
             budget_krw: 1_000_000,
         };
         DaySession::new(plan, s.risk, DayTimes::from(&s.times).unwrap(), exit_only)
@@ -463,7 +463,7 @@ mod tests {
         let plan = DayPlan {
             date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             decision: Decision::Trade { regime: Regime::Down, share: 1.0, voters: vec!["a".into()] },
-            instrument: Some(Instrument { code: "252670".into(), strategy: StrategyKind::OpenEntry }),
+            instrument: Some(Instrument { code: "252670".into(), name: String::new(), strategy: StrategyKind::OpenEntry }),
             budget_krw: 1_000_000,
         };
         let mut s = DaySession::new(plan, s0.risk, DayTimes::from(&s0.times).unwrap(), false);
@@ -523,7 +523,7 @@ mod tests {
         DayPlan {
             date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             decision: Decision::Trade { regime, share: 1.0, voters: vec!["a".into()] },
-            instrument: Some(Instrument { code: code.into(), strategy }),
+            instrument: Some(Instrument { code: code.into(), name: String::new(), strategy }),
             budget_krw: 1_000_000,
         }
     }

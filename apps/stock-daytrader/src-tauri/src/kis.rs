@@ -23,6 +23,42 @@ const KOSPI200: &str = "2001";
 /// 연속조회가 끝나지 않으면 실패로 본다(무한 루프 방지).
 const MAX_PAGES: usize = 20;
 pub const KEYRING_SERVICE: &str = "stock-daytrader";
+pub const KEY_FIELDS: [&str; 3] = ["app_key", "app_secret", "account_no"];
+
+/// `"paper/app_key"`처럼 모드별 키체인 키 이름.
+pub fn key_name(mode: TradingMode, field: &str) -> String {
+    let m = match mode {
+        TradingMode::Paper => "paper",
+        TradingMode::Live => "live",
+    };
+    format!("{m}/{field}")
+}
+
+/// 키체인 접근. 테스트가 실제 키체인을 건드리지 않게 분리했다.
+pub trait KeyStore {
+    fn get(&self, key: &str) -> anyhow::Result<Option<String>>;
+    fn set(&self, key: &str, value: &str) -> anyhow::Result<()>;
+    fn delete(&self, key: &str) -> anyhow::Result<()>;
+}
+
+/// 서비스 `stock-daytrader`의 macOS 키체인.
+pub struct Keychain;
+
+impl KeyStore for Keychain {
+    fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+        match keyring::Entry::new(KEYRING_SERVICE, key)?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        Ok(keyring::Entry::new(KEYRING_SERVICE, key)?.set_password(value)?)
+    }
+    fn delete(&self, key: &str) -> anyhow::Result<()> {
+        Ok(keyring::Entry::new(KEYRING_SERVICE, key)?.delete_credential()?)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Token {
@@ -80,10 +116,9 @@ impl KisClient {
     }
 
     pub fn from_keyring(mode: TradingMode, data_dir: &Path, min_interval: Duration, rate_limit_retries: u32, rate_limit_backoff: Duration) -> anyhow::Result<Self> {
-        let get = |key: &str| {
-            keyring::Entry::new(KEYRING_SERVICE, key)
-                .and_then(|e| e.get_password())
-                .with_context(|| format!("키체인 {KEYRING_SERVICE}/{key} 없음"))
+        let get = |field: &str| {
+            let key = key_name(mode, field);
+            Keychain.get(&key)?.with_context(|| format!("키체인 {KEYRING_SERVICE}/{key} 없음"))
         };
         Self::new(mode, get("app_key")?, get("app_secret")?, get("account_no")?, data_dir, min_interval, rate_limit_retries, rate_limit_backoff)
     }

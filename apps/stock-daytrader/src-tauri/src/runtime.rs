@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime};
@@ -191,8 +191,9 @@ fn at(date: NaiveDate, t: NaiveTime) -> DateTime<FixedOffset> {
 }
 
 /// 일일 루프. 날마다 설정을 다시 읽고 `run_day`를 실제 시계로 돌린다.
-pub async fn run<B: Broker>(app: AppHandle, broker: B, mode: TradingMode, view: Arc<Mutex<RuntimeView>>, mut requests: mpsc::UnboundedReceiver<Request>) {
-    let dir = storage::data_dir();
+/// `dir`은 엔진 폴더(상태·일지·분봉), `shared_dir`은 설정·판단·컨텍스트 폴더다.
+#[allow(clippy::too_many_arguments)]
+pub async fn run<B: Broker>(app: AppHandle, broker: B, mode: TradingMode, dir: PathBuf, shared_dir: PathBuf, view: Arc<Mutex<RuntimeView>>, mut requests: mpsc::UnboundedReceiver<Request>) {
     let notify = |msg: &str| {
         log::warn!("notify: {msg}");
         if let Err(e) = app.notification().builder().title("Stock Daytrader").body(msg).show() {
@@ -203,7 +204,7 @@ pub async fn run<B: Broker>(app: AppHandle, broker: B, mode: TradingMode, view: 
         view.lock().unwrap().last_error = None;
         let now = now_kst();
         let mut date = now.date_naive();
-        let parsed = config::load_settings(&dir).and_then(|s| {
+        let parsed = config::load_settings(&shared_dir).and_then(|s| {
             let times = (parse_hm(&s.times.plan)?, parse_hm(&s.times.day_close)?);
             Ok((s, times))
         });
@@ -226,7 +227,7 @@ pub async fn run<B: Broker>(app: AppHandle, broker: B, mode: TradingMode, view: 
                     .map_err(|e| log::warn!("caffeinate spawn failed: {e}"))
                     .ok();
                 let ticks = day_ticks(now_kst().time(), plan, day_close);
-                if let Err(e) = run_day(&broker, &settings, &dir, date, ticks.into_iter(), true, &mut requests, &view, &notify).await {
+                if let Err(e) = run_day(&broker, &settings, &dir, &shared_dir, date, ticks.into_iter(), true, &mut requests, &view, &notify).await {
                     notify(&format!("런타임 오류: {e:#}"));
                     view.lock().unwrap().last_error = Some(format!("{e:#}"));
                 }
@@ -262,6 +263,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     broker: &B,
     settings: &Settings,
     dir: &Path,
+    shared_dir: &Path,
     date: NaiveDate,
     ticks: impl Iterator<Item = NaiveTime> + Send,
     realtime: bool,
@@ -302,7 +304,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     }
 
     let deadline = at(date, parse_hm(&settings.times.judge_deadline)?);
-    let judgments = load_judgments(dir, date, deadline);
+    let judgments = load_judgments(shared_dir, date, deadline);
     log::info!("판단 수집: {}개 [{}]", judgments.len(), judgments.iter().map(|j| j.model_id.as_str()).collect::<Vec<_>>().join(", "));
     let (decision, monthly_checked) = match &trading_day {
         Ok(false) => (Decision::Rest { reason: RestReason::NotTradingDay }, false),
@@ -332,6 +334,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         broker,
         settings,
         dir,
+        shared_dir,
         date,
         view,
         notify,
@@ -566,7 +569,10 @@ struct Pending {
 struct DayRun<'a, B, N> {
     broker: &'a B,
     settings: &'a Settings,
+    /// 엔진 폴더(상태·일지·분봉)
     dir: &'a Path,
+    /// 판단·컨텍스트 폴더
+    shared_dir: &'a Path,
     date: NaiveDate,
     view: &'a Mutex<RuntimeView>,
     notify: &'a N,
@@ -839,7 +845,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         if let Err(why) = self.midday_check() {
             log::info!("정오 상황 파일 생략: {why}");
             // 지난 거래일 파일이 남아 있으면 정오 모델이 그것을 오늘 상황으로 읽는다.
-            match std::fs::remove_file(self.dir.join("context").join("midday.json")) {
+            match std::fs::remove_file(self.shared_dir.join("context").join("midday.json")) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => self.error(format!("이전 정오 상황 파일 삭제 실패: {e}")),
                 _ => {}
             }
@@ -871,7 +877,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                 instrument_vs_open_pct: pct(last, self.bars.values().next().map(|b| b.open)),
             },
         };
-        if let Err(e) = context::write_midday(self.dir, &c) {
+        if let Err(e) = context::write_midday(self.shared_dir, &c) {
             self.error(format!("정오 상황 파일 저장 실패: {e:#}"));
             (self.notify)(&format!("정오 상황 파일 저장 실패: {e:#}"));
         }
@@ -889,7 +895,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
 
     async fn midday_decide(&mut self, now: NaiveTime) -> MiddayOutcome {
         // 건너뛰는 날도 정오 채점 기록은 남긴다.
-        self.midday_judgments = load_midday_judgments(self.dir, self.date, self.midday_deadline);
+        self.midday_judgments = load_midday_judgments(self.shared_dir, self.date, self.midday_deadline);
         log::info!("정오 판단 수집: {}개 [{}]", self.midday_judgments.len(), self.midday_judgments.iter().map(|j| j.model_id.as_str()).collect::<Vec<_>>().join(", "));
         if let Err(reason) = self.midday_check() {
             return MiddayOutcome::Skipped { reason };
@@ -986,7 +992,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             return Err("거래 중이거나 재개할 수 있는 시간이 아닙니다".into());
         }
         let history = journal::load_all(self.dir).map_err(|e| format!("일지를 읽지 못함: {e:#}"))?;
-        let midday = load_midday_judgments(self.dir, self.date, self.midday_deadline);
+        let midday = load_midday_judgments(self.shared_dir, self.date, self.midday_deadline);
         let (set, judgments, scored) = if midday.is_empty() {
             ("오전", self.judgments.clone(), journal::to_scored(&history))
         } else {
@@ -1071,7 +1077,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             return (self.notify)(&format!("일지 저장 실패: {e:#}"));
         }
         let written = journal::load_all(self.dir).and_then(|h| {
-            context::write_latest(self.dir, &context::build(&h, &self.settings.context, self.settings.vote.window_days, now))
+            context::write_latest(self.shared_dir, &context::build(&h, &self.settings.context, self.settings.vote.window_days, now))
         });
         if let Err(e) = written {
             (self.notify)(&format!("컨텍스트 파일 갱신 실패: {e:#}"));
@@ -1174,7 +1180,7 @@ mod tests {
                 }
             });
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), date(), ticks, false, &mut rx, &view, &notify))
+            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, &mut rx, &view, &notify))
                 .unwrap();
         }
 

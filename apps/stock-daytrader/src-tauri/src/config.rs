@@ -65,6 +65,8 @@ pub struct RiskSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Instrument {
     pub code: String,
+    #[serde(default)]
+    pub name: String,
     pub strategy: StrategyKind,
 }
 
@@ -79,6 +81,28 @@ pub struct Mapping {
 pub struct ContextSettings {
     pub recent_days: usize,
     pub history_days: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineSettings {
+    pub enabled: bool,
+    /// 0 = 거래 안 함
+    pub daily_budget_krw: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Engines {
+    pub paper: EngineSettings,
+    pub live: EngineSettings,
+}
+
+impl Default for Engines {
+    fn default() -> Self {
+        Self {
+            paper: EngineSettings { enabled: true, daily_budget_krw: 0 },
+            live: EngineSettings { enabled: false, daily_budget_krw: 0 },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,6 +131,16 @@ pub struct Settings {
     /// 같은 매도가 이 횟수만큼 연속 실패할 때마다 알린다.
     #[serde(default = "default_three")]
     pub sell_fail_alert: u32,
+    /// 예전 파일에 없으면 `load_settings`가 최상위 `mode`·`daily_budget_krw`로 채운다.
+    #[serde(default)]
+    pub engines: Engines,
+    /// 추정 수수료율(매수·매도 각각)
+    #[serde(default = "default_fee_rate")]
+    pub fee_rate: f64,
+}
+
+fn default_fee_rate() -> f64 {
+    0.00015
 }
 
 fn default_kis_min_interval_ms() -> u64 {
@@ -124,7 +158,7 @@ fn default_three() -> u32 {
 impl Default for Settings {
     fn default() -> Self {
         let s = |v: &str| v.to_string();
-        let open_entry = |code: &str| Instrument { code: s(code), strategy: StrategyKind::OpenEntry };
+        let open_entry = |code: &str, name: &str| Instrument { code: s(code), name: s(name), strategy: StrategyKind::OpenEntry };
         Self {
             mode: TradingMode::Paper,
             daily_budget_krw: 0,
@@ -150,10 +184,11 @@ impl Default for Settings {
                 max_entries_per_day: 3,
             },
             mapping: Mapping {
-                up: open_entry("122630"),
-                down: open_entry("252670"),
+                up: open_entry("122630", "KODEX 레버리지"),
+                down: open_entry("252670", "KODEX 200선물인버스2X"),
                 sideways: Instrument {
                     code: s("069500"),
+                    name: s("KODEX 200"),
                     strategy: StrategyKind::RangeRevert { band_pct: 0.3 },
                 },
             },
@@ -163,6 +198,8 @@ impl Default for Settings {
             kis_rate_limit_backoff_ms: default_kis_rate_limit_backoff_ms(),
             pending_ticks: default_three(),
             sell_fail_alert: default_three(),
+            engines: Engines::default(),
+            fee_rate: default_fee_rate(),
         }
     }
 }
@@ -185,7 +222,15 @@ pub struct RuntimeState {
 }
 
 pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
-    Ok(storage::read_json(&dir.join("settings.json"))?.unwrap_or_default())
+    let Some(mut v) = storage::read_json::<serde_json::Value>(&dir.join("settings.json"))? else { return Ok(Settings::default()) };
+    // 단일 엔진 시절 파일: 최상위 mode·daily_budget_krw를 engines로 옮긴다.
+    if let Some(o) = v.as_object_mut().filter(|o| !o.contains_key("engines")) {
+        let mut e = Engines::default();
+        e.paper.daily_budget_krw = o.get("daily_budget_krw").and_then(|b| b.as_u64()).unwrap_or(0);
+        e.live.enabled = o.get("mode").and_then(|m| m.as_str()) == Some("Live");
+        o.insert("engines".into(), serde_json::to_value(e)?);
+    }
+    Ok(serde_json::from_value(v)?)
 }
 
 pub fn save_settings(dir: &Path, s: &Settings) -> anyhow::Result<()> {
@@ -215,6 +260,39 @@ mod tests {
         std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
         let s = load_settings(dir.path()).unwrap();
         assert_eq!((s.times.midday_context.as_str(), s.times.midday_deadline.as_str(), s.times.midday_plan.as_str()), ("12:00", "12:45", "12:50"));
+    }
+
+    #[test]
+    fn legacy_settings_migrate_into_engines() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = |mode: TradingMode| {
+            let mut v = serde_json::to_value(Settings { mode, daily_budget_krw: 500_000, ..Settings::default() }).unwrap();
+            let o = v.as_object_mut().unwrap();
+            o.remove("engines");
+            o.remove("fee_rate");
+            v
+        };
+        std::fs::write(dir.path().join("settings.json"), legacy(TradingMode::Paper).to_string()).unwrap();
+        let s = load_settings(dir.path()).unwrap();
+        assert_eq!(s.engines.paper, EngineSettings { enabled: true, daily_budget_krw: 500_000 });
+        assert_eq!(s.engines.live, EngineSettings { enabled: false, daily_budget_krw: 0 });
+        assert_eq!(s.fee_rate, 0.00015);
+        std::fs::write(dir.path().join("settings.json"), legacy(TradingMode::Live).to_string()).unwrap();
+        assert!(load_settings(dir.path()).unwrap().engines.live.enabled);
+        let saved = Settings { daily_budget_krw: 1, ..Settings::default() };
+        save_settings(dir.path(), &saved).unwrap();
+        assert_eq!(load_settings(dir.path()).unwrap().engines.paper.daily_budget_krw, 0, "engines가 있으면 그대로 쓴다");
+    }
+
+    #[test]
+    fn instrument_names_default() {
+        let m = Settings::default().mapping;
+        assert_eq!([m.up.name.as_str(), m.down.name.as_str(), m.sideways.name.as_str()], ["KODEX 레버리지", "KODEX 200선물인버스2X", "KODEX 200"]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v["mapping"]["up"].as_object_mut().unwrap().remove("name");
+        std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
+        assert_eq!(load_settings(dir.path()).unwrap().mapping.up.name, "");
     }
 
     #[test]

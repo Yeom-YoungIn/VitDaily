@@ -30,7 +30,7 @@ export default function Settings({ onBack }: { onBack: () => void }) {
     if (s.mode === "Live" && orig.mode !== "Live" && !window.confirm("실전 모드는 실제 돈으로 주문합니다. 재시작 후 적용됩니다. 실전으로 바꿀까요?")) return;
     try {
       const credsFilled = key || secret || acct;
-      if (credsFilled) await invoke("save_kis_credentials", { appKey: key, appSecret: secret, accountNo: acct });
+      if (credsFilled) await invoke("save_kis_credentials", { mode: s.mode, appKey: key, appSecret: secret, accountNo: acct });
       await invoke("save_settings", { settings: s });
       setKey(""); setSecret(""); setAcct("");
       const restart = credsFilled || s.mode !== orig.mode; // 시작할 때만 읽는다
