@@ -1,0 +1,142 @@
+import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { errorText } from "../api";
+import { kstDate, shiftDate } from "../clock";
+
+export type DateRange = { from: string; to: string };
+
+export function todayRange(): DateRange {
+  const today = kstDate();
+  return { from: today, to: today };
+}
+
+type DataState<T> = { key: string; data?: T; error?: string };
+
+export function useScreenData<T>(key: string, load: () => Promise<T>, interval?: number) {
+  const [state, setState] = useState<DataState<T>>({ key });
+  const loadRef = useRef(load);
+  useEffect(() => { loadRef.current = load; }, [load]);
+
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    async function refresh() {
+      try {
+        const data = await loadRef.current();
+        if (active) setState({ key, data });
+      } catch (error) {
+        if (active) setState({ key, error: errorText(error) });
+      } finally {
+        if (active && interval) timer = window.setTimeout(refresh, interval);
+      }
+    }
+    void refresh();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [key, interval]);
+
+  return state.key === key ? state : { key };
+}
+
+export const number = (value: number) => value.toLocaleString("ko-KR", { maximumFractionDigits: 0 });
+export const won = (value: number) => `${number(value)}원`;
+export const signedWon = (value: number) => `${Math.round(value) > 0 ? "+" : ""}${won(value)}`;
+export const signedPct = (value: number) => `${value >= 0.005 ? "+" : ""}${value.toFixed(2)}%`;
+export const tone = (value: number) => value > 0 ? "gain" : value < 0 ? "loss" : "neutral";
+
+export function formatAt(at: string, includeDate: boolean, seconds = false) {
+  const time = at.slice(11, seconds ? 19 : 16);
+  return includeDate ? `${at.slice(0, 10).replace(/-/g, ".")} ${time}` : time;
+}
+
+export function Glyph({ name }: { name: "down" | "left" | "right" | "download" | "search" }) {
+  const paths = {
+    down: "m6 9 6 6 6-6",
+    left: "m15 6-6 6 6 6",
+    right: "m9 6 6 6-6 6",
+    download: "M12 4v15m-5-5 5 5 5-5",
+    search: "m21 21-5-5 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0",
+  };
+  return <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
+}
+
+export function RangeField({ range, onChange }: { range: DateRange; onChange: (range: DateRange) => void }) {
+  const popup = useRef<HTMLDetailsElement>(null);
+  const [draft, setDraft] = useState(range);
+  const valid = draft.from && draft.to && draft.from <= draft.to;
+
+  function apply(next: DateRange) {
+    onChange(next);
+    if (popup.current) {
+      popup.current.open = false;
+      popup.current.querySelector("summary")?.focus();
+    }
+  }
+  return (
+    <details ref={popup} className="screen-range" onKeyDown={(event) => {
+      if (event.key === "Escape" && popup.current?.open) {
+        popup.current.open = false;
+        popup.current.querySelector("summary")?.focus();
+      }
+    }}>
+      <summary className="screen-field" onClick={() => setDraft(range)}>
+        <span>{range.from.replace(/-/g, ".")} ~ {range.to.replace(/-/g, ".")}</span>
+        <Glyph name="down" />
+      </summary>
+      <div className="screen-range-popover">
+        <div className="screen-presets">
+          <button type="button" onClick={() => apply(todayRange())}>오늘</button>
+          <button type="button" onClick={() => { const to = kstDate(); apply({ from: shiftDate(to, -6), to }); }}>최근 7일</button>
+          <button type="button" onClick={() => { const to = kstDate(); apply({ from: shiftDate(to, -29), to }); }}>최근 30일</button>
+        </div>
+        <label>시작일<input type="date" className="screen-field" value={draft.from} max={draft.to || undefined} onChange={(event) => setDraft({ ...draft, from: event.target.value })} /></label>
+        <label>종료일<input type="date" className="screen-field" value={draft.to} min={draft.from || undefined} onChange={(event) => setDraft({ ...draft, to: event.target.value })} /></label>
+        <button type="button" className="screen-range-apply" disabled={!valid} onClick={() => apply(draft)}>기간 적용</button>
+      </div>
+    </details>
+  );
+}
+
+export function SearchField({ value, onChange, label }: { value: string; onChange: (value: string) => void; label: string }) {
+  return (
+    <label className="screen-search">
+      <Glyph name="search" />
+      <input type="search" className="screen-field" aria-label={label} placeholder={label} value={value} onChange={(event) => onChange(event.target.value)} />
+    </label>
+  );
+}
+
+const symbols: Record<string, [string, string]> = {
+  "005930": ["S", "#1b2997"],
+  "000660": ["SK", "#c44612"],
+  "035420": ["N", "#007d3e"],
+  "005380": ["H", "#173461"],
+};
+
+export function InstrumentLabel({ name, code }: { name: string; code: string }) {
+  const [symbol, color] = symbols[code] ?? [(name || code).slice(0, 1), "var(--primary)"];
+  return (
+    <span className="screen-instrument">
+      <span className="screen-symbol" style={{ backgroundColor: color }} aria-hidden="true">{symbol}</span>
+      <strong title={name || code}>{name || code}</strong>
+      {(name && name !== code) && <span className="screen-code">{code}</span>}
+    </span>
+  );
+}
+
+export function TableMessage({ columns, children, error }: { columns: number; children: ReactNode; error?: boolean }) {
+  return <tr><td className="screen-table-message" colSpan={columns} role={error ? "alert" : "status"}>{children}</td></tr>;
+}
+
+export function downloadText(name: string, mime: string, content: string) {
+  const url = URL.createObjectURL(new Blob([content], { type: mime }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+}
