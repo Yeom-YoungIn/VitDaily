@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { DashboardView, Decision, Instrument, RestReason } from "../types";
+import type { DashboardView, Decision, Instrument, Mode, RestReason } from "../types";
 
 const REGIME = { up: "상승", down: "하락", sideways: "횡보" } as const;
 const REST: Record<string, string> = {
@@ -20,6 +20,9 @@ function Plan({ decision }: { decision: Decision }) {
   return <p>판단: {REGIME[t.regime]} (득표 {Math.round(t.share * 100)}%) 상위: {t.voters.join("·")}</p>;
 }
 
+// 엔진 탭은 Task 5에서 붙인다. 그 전까지는 모의 엔진만 보여 준다.
+const MODE: Mode = "Paper";
+
 export default function Dashboard({ onSettings }: { onSettings: () => void }) {
   const [v, setV] = useState<DashboardView | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -27,7 +30,7 @@ export default function Dashboard({ onSettings }: { onSettings: () => void }) {
   const [actErr, setActErr] = useState<string | null>(null);
 
   const load = useCallback(() => {
-    invoke<DashboardView>("get_dashboard").then((d) => { setV(d); setErr(null); }, (e) => setErr(String(e)));
+    invoke<DashboardView>("get_dashboard", { mode: MODE }).then((d) => { setV(d); setErr(null); }, (e) => setErr(String(e)));
   }, []);
   useEffect(() => {
     load();
@@ -37,7 +40,7 @@ export default function Dashboard({ onSettings }: { onSettings: () => void }) {
 
   const act = (cmd: string) => {
     setActErr(null);
-    return invoke(cmd).then(load, (e) => setActErr(String(e)));
+    return invoke(cmd, { mode: MODE }).then(load, (e) => setActErr(String(e)));
   };
   const resume = () => {
     if (window.confirm("정지를 해제합니다. 월 손실 한도는 지금 계좌 평가액부터 다시 계산합니다. 계속할까요?")) void act("resume_trading");

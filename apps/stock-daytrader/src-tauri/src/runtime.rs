@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime};
 use serde::Serialize;
 use tauri::AppHandle;
-use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::broker::{Broker, Fill, Position, Rejected, Side};
@@ -97,6 +96,8 @@ pub struct RuntimeView {
 }
 
 pub type ResumeReply = oneshot::Sender<Result<String, String>>;
+/// 장 밖 종료면 남은 보유분 경고를, 장중이면 None(정리 후 종료)을 돌려준다.
+pub type ShutdownReply = oneshot::Sender<Option<String>>;
 
 /// 화면에서 런타임으로 보내는 요청
 pub enum Request {
@@ -104,19 +105,30 @@ pub enum Request {
     Stop,
     /// 모의 전용 거래 재개. 런타임의 처리 결과를 돌려준다.
     Resume(ResumeReply),
+    /// 엔진 끄기. 장중이면 오늘 중지처럼 정리한 뒤 끝내고, 장 밖이면 바로 끝낸다.
+    Shutdown(ShutdownReply),
 }
 
-/// Task 11이 `app.manage`로 꺼내 쓴다.
-#[derive(Clone)]
-pub struct RuntimeHandle {
-    pub view: Arc<Mutex<RuntimeView>>,
-    pub requests: mpsc::UnboundedSender<Request>,
+/// 오늘 거래가 돌지 않는 동안 온 요청. 중지는 버리고(기존 동작) 재개는 거절한다. 종료 요청이면 그 응답 채널을 돌려준다.
+fn reject(r: Request) -> Option<ShutdownReply> {
+    match r {
+        Request::Resume(reply) => {
+            let _ = reply.send(Err("지금은 자동매매가 오늘 거래를 진행하고 있지 않습니다".into()));
+            None
+        }
+        Request::Stop => None,
+        Request::Shutdown(reply) => Some(reply),
+    }
 }
 
-/// 오늘 거래가 돌지 않는 동안 온 요청. 중지는 버리고(기존 동작) 재개는 거절한다.
-fn reject(r: Request) {
-    if let Request::Resume(reply) = r {
-        let _ = reply.send(Err("지금은 자동매매가 오늘 거래를 진행하고 있지 않습니다".into()));
+/// 장 밖에서 끌 때 남은 보유분 경고. 잔고를 못 읽어도 경고한다.
+async fn holdings_warning<B: Broker>(broker: &B) -> Option<String> {
+    match broker.positions().await {
+        Ok(p) => {
+            let held: Vec<String> = p.iter().filter(|p| p.qty > 0).map(|p| format!("{} {}주", p.code, p.qty)).collect();
+            (!held.is_empty()).then(|| format!("보유분이 남아 있습니다({}). 엔진을 다시 켜면 이월분으로 정리합니다", held.join(", ")))
+        }
+        Err(e) => Some(format!("잔고를 확인하지 못했습니다. 보유분이 있는지 직접 확인하세요: {e:#}")),
     }
 }
 
@@ -193,13 +205,18 @@ fn at(date: NaiveDate, t: NaiveTime) -> DateTime<FixedOffset> {
 /// 일일 루프. 날마다 설정을 다시 읽고 `run_day`를 실제 시계로 돌린다.
 /// `dir`은 엔진 폴더(상태·일지·분봉), `shared_dir`은 설정·판단·컨텍스트 폴더다.
 #[allow(clippy::too_many_arguments)]
-pub async fn run<B: Broker>(app: AppHandle, broker: B, mode: TradingMode, dir: PathBuf, shared_dir: PathBuf, view: Arc<Mutex<RuntimeView>>, mut requests: mpsc::UnboundedReceiver<Request>) {
-    let notify = |msg: &str| {
-        log::warn!("notify: {msg}");
-        if let Err(e) = app.notification().builder().title("Stock Daytrader").body(msg).show() {
-            log::error!("notification failed: {e}");
-        }
-    };
+/// `is_base`는 컨텍스트 파일을 쓸 때마다 지금 이 엔진이 기준 엔진인지 묻는다. 종료 요청을 마치면 돌아온다.
+pub async fn run<B: Broker>(
+    app: AppHandle,
+    broker: B,
+    mode: TradingMode,
+    dir: PathBuf,
+    shared_dir: PathBuf,
+    view: Arc<Mutex<RuntimeView>>,
+    mut requests: mpsc::UnboundedReceiver<Request>,
+    is_base: impl Fn() -> bool + Sync,
+) {
+    let notify = |msg: &str| crate::engine::notify(&app, mode, msg);
     loop {
         view.lock().unwrap().last_error = None;
         let now = now_kst();
@@ -215,10 +232,15 @@ pub async fn run<B: Broker>(app: AppHandle, broker: B, mode: TradingMode, dir: P
                 view.lock().unwrap().last_error = Some(format!("{e:#}"));
             }
             Ok((settings, (plan, day_close))) if now.time() < day_close => {
-                // 주문은 시작할 때 만든 클라이언트 모드로 나가므로 기록·월 기준도 그 모드로 한다.
-                let settings = Settings { mode, ..settings };
+                // 주문은 시작할 때 만든 클라이언트 모드로 나가므로 기록·월 기준도 그 모드로 하고, 투입금은 그 엔진 설정을 쓴다.
+                let mut settings = Settings { mode, ..settings };
+                settings.daily_budget_krw = settings.engines.get_mut(mode).daily_budget_krw;
                 while let Some(r) = sleep_until(at(date, awake_from()), now_kst, WALL_STEP, Some(&mut requests)).await {
-                    reject(r); // 장 시작 전 눌린 중지는 버린다
+                    // 장 시작 전 눌린 중지는 버리고, 끄기는 바로 끝낸다
+                    if let Some(reply) = reject(r) {
+                        let _ = reply.send(holdings_warning(&broker).await);
+                        return;
+                    }
                 }
                 date = now_kst().date_naive(); // 잠자기로 날을 넘겼을 수 있다
                 let caffeinate = std::process::Command::new("caffeinate")
@@ -227,19 +249,27 @@ pub async fn run<B: Broker>(app: AppHandle, broker: B, mode: TradingMode, dir: P
                     .map_err(|e| log::warn!("caffeinate spawn failed: {e}"))
                     .ok();
                 let ticks = day_ticks(now_kst().time(), plan, day_close);
-                if let Err(e) = run_day(&broker, &settings, &dir, &shared_dir, date, ticks.into_iter(), true, &mut requests, &view, &notify).await {
-                    notify(&format!("런타임 오류: {e:#}"));
-                    view.lock().unwrap().last_error = Some(format!("{e:#}"));
-                }
+                let shut = run_day(&broker, &settings, &dir, &shared_dir, date, ticks.into_iter(), true, &mut requests, &view, &notify, &is_base).await;
                 if let Some(mut c) = caffeinate {
                     let _ = c.kill();
                     let _ = c.wait();
+                }
+                match shut {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(e) => {
+                        notify(&format!("런타임 오류: {e:#}"));
+                        view.lock().unwrap().last_error = Some(format!("{e:#}"));
+                    }
                 }
             }
             Ok(_) => {}
         }
         while let Some(r) = sleep_until(at(date.succ_opt().expect("date in range"), awake_from()), now_kst, WALL_STEP, Some(&mut requests)).await {
-            reject(r);
+            if let Some(reply) = reject(r) {
+                let _ = reply.send(holdings_warning(&broker).await);
+                return;
+            }
         }
     }
 }
@@ -270,7 +300,8 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     requests: &mut mpsc::UnboundedReceiver<Request>,
     view: &Mutex<RuntimeView>,
     notify: &N,
-) -> anyhow::Result<()> {
+    is_base: &(dyn Fn() -> bool + Sync),
+) -> anyhow::Result<bool> {
     let times = DayTimes::from(&settings.times)?;
     let plan_time = parse_hm(&settings.times.plan)?;
     let day_close = parse_hm(&settings.times.day_close)?;
@@ -278,13 +309,16 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     let midday_plan = parse_hm(&settings.times.midday_plan)?;
     let midday_deadline = at(date, parse_hm(&settings.times.midday_deadline)?);
     let mut ticks = ticks;
-    let Some(first) = ticks.next() else { return Ok(()) };
+    let Some(first) = ticks.next() else { return Ok(false) };
     while let Some(r) = wait(date, first, realtime, requests).await {
         if let Request::Stop = r {
             mark_stopped(dir, date, notify); // 계획 전에 누른 중지는 오늘 쉼으로 반영된다
             break;
         }
-        reject(r);
+        if let Some(reply) = reject(r) {
+            let _ = reply.send(holdings_warning(broker).await);
+            return Ok(true);
+        }
     }
 
     // 휴장일에는 잔고를 읽지 않는다(주말 잔고 조회 오류 알림 방지).
@@ -300,7 +334,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     // 잔고를 모르면 이월분이 있을 수 있다고 보고 정리할 기회를 남긴다.
     let mode = startup_mode(first, carry.is_some() || !positions_ok, &times, plan_time);
     if mode == StartupMode::Idle {
-        return Ok(());
+        return Ok(false);
     }
 
     let deadline = at(date, parse_hm(&settings.times.judge_deadline)?);
@@ -338,6 +372,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         date,
         view,
         notify,
+        is_base,
         times,
         judgments,
         carryover: carry.is_some(),
@@ -362,11 +397,13 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         midday_outcome: None,
         midday_index: None,
         manual_resumes: vec![],
+        shutting_down: false,
+        closed_early: false,
     };
     if matches!(trading_day, Ok(false)) {
         // 휴장일은 일지만 남기고 컨텍스트는 갱신하지 않는다.
         journal::save_day(dir, &day.record()).map_err(|e| notify(&format!("일지 저장 실패: {e:#}"))).ok();
-        return Ok(());
+        return Ok(false);
     }
     day.applied = day.fills_baseline().await;
 
@@ -375,6 +412,14 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
             let now = if realtime { now_kst().time() } else { t };
             match r {
                 Request::Stop => day.user_stop(now).await,
+                Request::Shutdown(reply) => {
+                    let _ = reply.send(None);
+                    day.shutting_down = true;
+                    day.user_stop(now).await;
+                }
+                Request::Resume(reply) if day.shutting_down => {
+                    let _ = reply.send(Err("엔진을 끄는 중입니다".into()));
+                }
                 Request::Resume(reply) => {
                     let res = day.manual_resume(now).await;
                     if let Err(why) = &res {
@@ -390,9 +435,15 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         if t >= market_open() {
             day.tick(t).await;
         }
+        if day.shutting_down && day.flat().await {
+            day.closed_early = true;
+            day.finish(at(date, t)).await;
+            return Ok(true);
+        }
     }
     day.finish(at(date, day_close)).await;
-    Ok(())
+    // 끄기 요청이 있었으면 정리를 못 마쳤어도 다음 날로 넘어가지 않는다(남은 보유분은 finish가 알렸다).
+    Ok(day.shutting_down)
 }
 
 /// 매핑 종목 중 보유분 하나를 이월로 고른다. 여럿이면 첫 종목만 정리하고 알린다.
@@ -576,6 +627,8 @@ struct DayRun<'a, B, N> {
     date: NaiveDate,
     view: &'a Mutex<RuntimeView>,
     notify: &'a N,
+    /// 지금 이 엔진이 컨텍스트 파일을 쓰는 기준 엔진인지
+    is_base: &'a (dyn Fn() -> bool + Sync),
     times: DayTimes,
     judgments: Vec<Judgment>,
     carryover: bool,
@@ -606,6 +659,10 @@ struct DayRun<'a, B, N> {
     midday_outcome: Option<journal::MiddayOutcome>,
     midday_index: Option<f64>,
     manual_resumes: Vec<NaiveTime>,
+    /// 엔진 끄기 요청을 받아 정리 중
+    shutting_down: bool,
+    /// 장 마감 전에 끝냈다. 실제 장 유형을 모르므로 지수 종가를 남기지 않는다.
+    closed_early: bool,
 }
 
 fn save_bars(day_dir: &Path, name: &str, bars: &BTreeMap<NaiveTime, Bar>) {
@@ -835,6 +892,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     }
 
     fn midday_check(&self) -> Result<(), String> {
+        if self.shutting_down {
+            return Err("엔진 끄는 중".into());
+        }
         let st = config::load_state(self.dir).map_err(|e| format!("상태 파일을 읽지 못함: {e:#}"))?;
         let daily_loss_krw = self.settings.risk.daily_loss_pct / 100.0 * self.morning.budget_krw as f64;
         midday_eligible(self.session.ended(), &self.morning.decision, self.startup, st.halted, st.stopped_on == Some(self.date), self.session.realized_pnl(), daily_loss_krw)
@@ -842,6 +902,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
 
     /// 정오 모델이 읽을 상황 파일. 실패해도 12:50 단계는 그대로 간다.
     fn write_midday_context(&self, now: NaiveTime) {
+        if !(self.is_base)() {
+            return;
+        }
         if let Err(why) = self.midday_check() {
             log::info!("정오 상황 파일 생략: {why}");
             // 지난 거래일 파일이 남아 있으면 정오 모델이 그것을 오늘 상황으로 읽는다.
@@ -953,6 +1016,20 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.update_view(now);
     }
 
+    /// 세션에 남은 보유·주문이 없고 계좌에도 매핑 종목이 없으면 정리가 끝난 것이다. 잔고를 못 읽으면 아직이다.
+    async fn flat(&mut self) -> bool {
+        if self.session.holding().is_some() || self.session.carry().is_some() || self.pending.is_some() || self.positions_unknown {
+            return false;
+        }
+        match self.broker.positions().await {
+            Ok(p) => pick_carry(p, self.settings, &|_: &str| {}).is_none(),
+            Err(e) => {
+                self.error(format!("정리 확인용 잔고 조회 실패: {e:#}"));
+                false
+            }
+        }
+    }
+
     /// 받는 분봉이 보유 종목의 것일 때만 계산한다.
     fn unrealized_pct(&self) -> Option<f64> {
         let (code, h) = self.session.holding()?;
@@ -1035,7 +1112,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
 
     fn record(&self) -> journal::DayRecord {
         let index_open = Some(self.index_open()).filter(|o| *o > 0.0);
-        let index_close = self.index.values().next_back().map(|b| b.close);
+        let index_close = self.index.values().next_back().map(|b| b.close).filter(|_| !self.closed_early);
         journal::DayRecord {
             date: self.date,
             judgments: self.judgments.clone(),
@@ -1076,11 +1153,13 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         if let Err(e) = journal::save_day(self.dir, &self.record()) {
             return (self.notify)(&format!("일지 저장 실패: {e:#}"));
         }
-        let written = journal::load_all(self.dir).and_then(|h| {
-            context::write_latest(self.shared_dir, &context::build(&h, &self.settings.context, self.settings.vote.window_days, now))
-        });
-        if let Err(e) = written {
-            (self.notify)(&format!("컨텍스트 파일 갱신 실패: {e:#}"));
+        if (self.is_base)() {
+            let written = journal::load_all(self.dir).and_then(|h| {
+                context::write_latest(self.shared_dir, &context::build(&h, &self.settings.context, self.settings.vote.window_days, now))
+            });
+            if let Err(e) = written {
+                (self.notify)(&format!("컨텍스트 파일 갱신 실패: {e:#}"));
+            }
         }
         self.update_view(now.time());
     }
@@ -1138,6 +1217,8 @@ mod tests {
         broker: FakeBroker,
         settings: Settings,
         notes: Mutex<Vec<String>>,
+        /// 컨텍스트를 쓰는 기준 엔진인지
+        base: bool,
     }
 
     impl Day {
@@ -1148,7 +1229,7 @@ mod tests {
                 write_json_atomic(&p, &judgment(date(), m, Regime::Up)).unwrap();
             }
             let settings = Settings { daily_budget_krw: 1_000_000, ..Settings::default() };
-            Day { dir, broker: FakeBroker::new(flat(10_000.0), flat(1000.0), 10_000_000.0), settings, notes: Mutex::new(vec![]) }
+            Day { dir, broker: FakeBroker::new(flat(10_000.0), flat(1000.0), 10_000_000.0), settings, notes: Mutex::new(vec![]), base: true }
         }
 
         fn run(&self) {
@@ -1167,21 +1248,29 @@ mod tests {
             rx.try_recv().expect("runtime replied")
         }
 
-        fn run_with(&self, req: Option<(NaiveTime, Request)>) {
+        /// 종료 요청을 마쳐 엔진이 끝나야 하면 true
+        fn run_with(&self, req: Option<(NaiveTime, Request)>) -> bool {
             let (tx, mut rx) = mpsc::unbounded_channel();
-            let view = Mutex::new(RuntimeView::default());
-            let notify = |m: &str| self.notes.lock().unwrap().push(m.to_string());
-            let req = Mutex::new(req);
-            let ticks = day_ticks().into_iter().inspect(|n| {
-                *self.broker.now.lock().unwrap() = Some(*n);
-                let mut req = req.lock().unwrap();
-                if req.as_ref().is_some_and(|(t, _)| t == n) {
+            let mut req = req;
+            self.run_on(&mut rx, |n| {
+                if req.as_ref().is_some_and(|(t, _)| *t == n) {
                     tx.send(req.take().unwrap().1).unwrap();
                 }
+            })
+        }
+
+        /// 틱마다 `at_tick`을 부른 뒤 그 틱을 돌린다. 요청은 `rx`로 받는다.
+        fn run_on(&self, rx: &mut mpsc::UnboundedReceiver<Request>, mut at_tick: impl FnMut(NaiveTime) + Send) -> bool {
+            let view = Mutex::new(RuntimeView::default());
+            let notify = |m: &str| self.notes.lock().unwrap().push(m.to_string());
+            let ticks = day_ticks().into_iter().inspect(|n| {
+                *self.broker.now.lock().unwrap() = Some(*n);
+                at_tick(*n);
             });
+            let base = || self.base;
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, &mut rx, &view, &notify))
-                .unwrap();
+            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, rx, &view, &notify, &base))
+                .unwrap()
         }
 
         fn record(&self) -> DayRecord {
@@ -1206,6 +1295,60 @@ mod tests {
 
     fn fill(side: Side, code: &str, time: NaiveTime) -> (Side, String, NaiveTime) {
         (side, code.to_string(), time)
+    }
+
+    #[test]
+    fn both_engines_run_independently() {
+        let (paper, live) = (Day::new(), Day::new());
+        let (ptx, mut prx) = mpsc::unbounded_channel();
+        let (ltx, mut lrx) = mpsc::unbounded_channel();
+        let mut m = crate::engine::EngineManager::default();
+        for (mode, tx) in [(TradingMode::Paper, ptx), (TradingMode::Live, ltx)] {
+            m.handles.insert(mode, crate::engine::EngineHandle { view: Default::default(), requests: tx, status: crate::engine::EngineStatus::Running });
+        }
+        paper.run_on(&mut prx, |n| {
+            if n == t(10, 0) {
+                m.send(TradingMode::Paper, Request::Stop).unwrap();
+            }
+        });
+        live.run_on(&mut lrx, |_| {});
+        assert_eq!(paper.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(10, 0))]);
+        assert_eq!(live.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(15, 15))], "모의 중지가 실전에 닿지 않는다");
+        assert_eq!(config::load_state(paper.dir.path()).unwrap().stopped_on, Some(date()));
+        assert_eq!(config::load_state(live.dir.path()).unwrap().stopped_on, None);
+    }
+
+    #[test]
+    fn disable_during_session_liquidates_then_stops() {
+        let day = Day::new();
+        day.broker.fail_next_sells.store(2, std::sync::atomic::Ordering::SeqCst);
+        let (tx, mut reply) = oneshot::channel();
+        assert!(day.run_with(Some((t(10, 0), Request::Shutdown(tx)))), "정리를 마치면 엔진이 끝난다");
+        assert_eq!(reply.try_recv(), Ok(None), "장중 끄기는 경고 없이 정리 중으로 둔다");
+        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(10, 1))], "두 번 실패한 매도를 재시도한다");
+        assert_eq!(*day.broker.now.lock().unwrap(), Some(t(10, 2)), "정리가 확인된 틱에서 끝난다");
+        assert_eq!(day.record().index_close, None, "장 마감 전에 끝난 날은 실제 장 유형을 채점하지 않는다");
+
+        let stuck = Day::new();
+        stuck.broker.fail_next_sells.store(u32::MAX, std::sync::atomic::Ordering::SeqCst);
+        let (tx, _reply) = oneshot::channel();
+        assert!(stuck.run_with(Some((t(10, 0), Request::Shutdown(tx)))));
+        assert_eq!(*stuck.broker.now.lock().unwrap(), Some(t(15, 30)), "정리가 안 되면 장 마감까지 정리 중으로 남는다");
+        let notes = stuck.notes.lock().unwrap();
+        assert!(notes.iter().any(|n| n.contains("장 마감 후에도 122630")), "{notes:?}");
+    }
+
+    #[test]
+    fn only_base_engine_writes_context() {
+        let base = Day::new();
+        base.run();
+        assert!(base.context_written() && base.dir.path().join("context/midday.json").exists());
+
+        let other = Day { base: false, ..Day::new() };
+        other.run();
+        assert!(!other.context_written(), "기준 엔진이 아니면 latest.json을 쓰지 않는다");
+        assert!(!other.dir.path().join("context/midday.json").exists(), "기준 엔진이 아니면 midday.json을 쓰지 않는다");
+        assert!(other.dir.path().join(format!("journal/{}.json", date())).exists(), "일지는 엔진마다 쓴다");
     }
 
     #[test]

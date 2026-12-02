@@ -32,9 +32,9 @@ export interface DashboardView {
   last_error: string | null;
 }
 
+export interface EngineSettings { enabled: boolean; daily_budget_krw: number }
 export interface Settings {
-  mode: Mode;
-  daily_budget_krw: number;
+  engines: { paper: EngineSettings; live: EngineSettings };
   vote: { window_days: number; top_k: number; min_share: number; use_confidence: boolean };
   risk: {
     per_trade_stop_pct: number;

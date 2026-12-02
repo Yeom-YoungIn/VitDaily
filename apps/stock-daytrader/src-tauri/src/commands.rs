@@ -2,15 +2,17 @@ use std::path::Path;
 
 use chrono::NaiveDate;
 use serde::Serialize;
-use tauri::State;
+use std::sync::Mutex;
+use tauri::{AppHandle, State};
 
 use crate::clock::{now_kst, parse_hm};
 use crate::config::{self, Instrument, Settings, TradingMode};
 use crate::journal::{self, DayRecord};
 use crate::judgment::{load_judgments, regime_ko};
-use crate::kis::{key_name, KeyStore, Keychain};
+use crate::engine::{self, EngineHandle, EngineStatus, Shared};
+use crate::kis::{key_name, KeyStore, Keychain, KEY_FIELDS};
 use crate::risk::{exit_ko, ExitReason};
-use crate::runtime::{Request, RuntimeHandle};
+use crate::runtime::{Request, RuntimeView};
 use crate::storage::{data_dir, engine_dir};
 use crate::vote::{rest_ko, Decision};
 
@@ -42,9 +44,9 @@ pub struct TodayView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardView {
-    /// settings.json의 모드(재시작 후 적용)
+    /// 요청한 엔진의 모드
     pub mode: TradingMode,
-    /// 지금 실행 중인 자동매매의 모드. 시작되지 않았으면 None.
+    /// 그 엔진이 실행 중이면 Some(mode).
     pub running_mode: Option<TradingMode>,
     pub total_value_krw: Option<f64>,
     pub month_return_pct: Option<f64>,
@@ -99,9 +101,9 @@ pub fn month_summary(records: &[DayRecord], baseline: Option<&config::MonthlyBas
     (Some(b.value_krw + pnl), Some(pnl / b.value_krw * 100.0))
 }
 
-fn build_today(dir: &Path, settings: &Settings, h: &RuntimeHandle, today: NaiveDate) -> Option<TodayView> {
+fn build_today(dir: &Path, settings: &Settings, view: &Mutex<RuntimeView>, today: NaiveDate) -> Option<TodayView> {
     let (plan, status, unrealized_pct, afternoon, can_resume, resume_block) = {
-        let v = h.view.lock().unwrap();
+        let v = view.lock().unwrap();
         // 재개는 모의 전용이라 실전·미실행이면 버튼도 사유도 내보내지 않는다.
         let paper = v.mode == Some(TradingMode::Paper);
         (v.plan.clone()?, v.status.clone(), v.unrealized_pct, v.afternoon.clone(), paper && v.can_resume, v.resume_block.clone().filter(|_| paper))
@@ -126,36 +128,42 @@ fn build_today(dir: &Path, settings: &Settings, h: &RuntimeHandle, today: NaiveD
 }
 
 #[tauri::command]
-pub fn get_dashboard(handle: State<RuntimeHandle>) -> Result<DashboardView, String> {
+pub fn get_dashboard(mode: TradingMode, engines: State<Shared>) -> Result<DashboardView, String> {
     let dir = data_dir();
     let err = |e: anyhow::Error| format!("{e:#}");
     let settings = config::load_settings(&dir).map_err(err)?;
-    let running_mode = handle.view.lock().unwrap().mode;
-    let edir = engine_dir(running_mode.unwrap_or(settings.mode));
+    let (view, status) = {
+        let m = engines.lock().unwrap();
+        (m.handle(mode).map(|h| h.view), m.status(mode))
+    };
+    let view = view.unwrap_or_default();
+    let running_mode = matches!(status, EngineStatus::Running | EngineStatus::Stopping).then_some(mode);
+    let last_error = view.lock().unwrap().last_error.clone();
+    let edir = engine_dir(mode);
     let state = config::load_state(&edir).map_err(err)?;
     let records = journal::load_all(&edir).map_err(err)?;
     let today = now_kst().date_naive();
     let month = today.format("%Y-%m").to_string();
-    let (total_value_krw, month_return_pct) = month_summary(&records, state.monthly_baseline.as_ref(), &month, running_mode.unwrap_or(settings.mode));
+    let (total_value_krw, month_return_pct) = month_summary(&records, state.monthly_baseline.as_ref(), &month, mode);
     Ok(DashboardView {
-        mode: settings.mode,
+        mode,
         running_mode,
         total_value_krw,
         month_return_pct,
         halted: state.halted,
-        today: build_today(&dir, &settings, &handle, today),
+        today: build_today(&dir, &settings, &view, today),
         days: dashboard_rows_from_journal(&records),
-        last_error: handle.view.lock().unwrap().last_error.clone(),
+        last_error,
     })
 }
 
 #[tauri::command]
-pub fn stop_today(handle: State<RuntimeHandle>) -> Result<(), String> {
-    handle.requests.send(Request::Stop).map_err(|_| "자동매매가 실행 중이 아닙니다".to_string())
+pub fn stop_today(mode: TradingMode, engines: State<Shared>) -> Result<(), String> {
+    engines.lock().unwrap().send(mode, Request::Stop)
 }
 
 /// 실전이면 런타임에 묻지 않고 거절한다. 나머지 판정은 런타임이 오늘 상태로 한다.
-pub(crate) async fn resume_now(h: &RuntimeHandle) -> Result<String, String> {
+pub(crate) async fn resume_now(h: &EngineHandle) -> Result<String, String> {
     let not_running = || "자동매매가 실행 중이 아닙니다".to_string();
     match h.view.lock().unwrap().mode {
         None => return Err(not_running()),
@@ -169,8 +177,9 @@ pub(crate) async fn resume_now(h: &RuntimeHandle) -> Result<String, String> {
 
 /// 모의 전용 거래 재개(설계 4.6)
 #[tauri::command]
-pub async fn resume_trading_now(handle: State<'_, RuntimeHandle>) -> Result<String, String> {
-    resume_now(handle.inner()).await
+pub async fn resume_trading_now(mode: TradingMode, engines: State<'_, Shared>) -> Result<String, String> {
+    let h = engines.lock().unwrap().handle(mode).ok_or("자동매매가 실행 중이 아닙니다")?;
+    resume_now(&h).await
 }
 
 /// 정지를 풀고 월 기준도 지워 다음 계획 때 그 시점 평가액으로 다시 잡는다.
@@ -182,13 +191,39 @@ pub(crate) fn resume_in(dir: &Path) -> anyhow::Result<()> {
 }
 
 #[tauri::command]
-pub fn resume_trading(handle: State<RuntimeHandle>) -> Result<(), String> {
-    let running = handle.view.lock().unwrap().mode;
-    let mode = match running {
-        Some(m) => m,
-        None => config::load_settings(&data_dir()).map_err(|e| format!("설정을 읽지 못했습니다: {e:#}"))?.mode,
-    };
+pub fn resume_trading(mode: TradingMode) -> Result<(), String> {
     resume_in(&engine_dir(mode)).map_err(|e| format!("정지 상태를 해제하지 못했습니다: {e:#}"))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineInfo {
+    pub mode: TradingMode,
+    pub enabled: bool,
+    pub status: EngineStatus,
+    pub has_keys: bool,
+}
+
+#[tauri::command]
+pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
+    let s = config::load_settings(&data_dir()).map_err(|e| format!("설정을 읽지 못했습니다: {e:#}"))?;
+    let m = engines.lock().unwrap();
+    Ok([(TradingMode::Paper, s.engines.paper.enabled), (TradingMode::Live, s.engines.live.enabled)]
+        .into_iter()
+        .map(|(mode, enabled)| EngineInfo {
+            mode,
+            enabled,
+            status: m.status(mode),
+            has_keys: KEY_FIELDS.iter().all(|f| Keychain.get(&key_name(mode, f)).ok().flatten().is_some()),
+        })
+        .collect())
+}
+
+/// 실전 켜기는 `confirmed`가 true여야 한다. 끌 때 장 밖 보유분이 있으면 경고 문구를 돌려준다.
+#[tauri::command]
+pub async fn set_engine_enabled(app: AppHandle, engines: State<'_, Shared>, mode: TradingMode, enabled: bool, confirmed: bool) -> Result<Option<String>, String> {
+    let shared = engines.inner().clone();
+    let s2 = shared.clone();
+    engine::set_enabled(&shared, &data_dir(), mode, enabled, confirmed, move |view, rx| engine::launch_kis(app, s2, mode, view, rx)).await
 }
 
 #[tauri::command]
@@ -231,7 +266,15 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
         return Err("최소 득표율은 0 초과 1 이하여야 합니다".into());
     }
     validate_times(&settings.times)?;
-    config::save_settings(&data_dir(), &settings).map_err(|e| format!("설정을 저장하지 못했습니다: {e:#}"))
+    save_keeping_enabled(&data_dir(), settings).map_err(|e| format!("설정을 저장하지 못했습니다: {e:#}"))
+}
+
+/// 엔진 켜기·끄기는 `set_engine_enabled`만 바꾼다. 화면이 들고 있던 오래된 값으로 덮지 않는다.
+fn save_keeping_enabled(dir: &Path, mut settings: Settings) -> anyhow::Result<()> {
+    let cur = config::load_settings(dir)?.engines;
+    settings.engines.paper.enabled = cur.paper.enabled;
+    settings.engines.live.enabled = cur.live.enabled;
+    config::save_settings(dir, &settings)
 }
 
 fn validate_credentials(app_key: &str, app_secret: &str, account_no: &str) -> Result<(), String> {
@@ -296,7 +339,7 @@ mod tests {
     #[test]
     fn resume_refused_in_live_mode() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let h = RuntimeHandle { view: Default::default(), requests: tx };
+        let h = EngineHandle { view: Default::default(), requests: tx, status: EngineStatus::Running };
         h.view.lock().unwrap().mode = Some(TradingMode::Live);
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         assert_eq!(rt.block_on(resume_now(&h)), Err("실전 모드에서는 사용할 수 없습니다".to_string()));

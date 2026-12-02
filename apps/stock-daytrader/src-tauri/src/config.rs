@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TradingMode {
     #[default]
     Paper,
@@ -94,6 +94,15 @@ pub struct EngineSettings {
 pub struct Engines {
     pub paper: EngineSettings,
     pub live: EngineSettings,
+}
+
+impl Engines {
+    pub fn get_mut(&mut self, mode: TradingMode) -> &mut EngineSettings {
+        match mode {
+            TradingMode::Paper => &mut self.paper,
+            TradingMode::Live => &mut self.live,
+        }
+    }
 }
 
 impl Default for Engines {
