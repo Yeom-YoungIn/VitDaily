@@ -77,6 +77,7 @@ fn exit_ko(e: ExitReason) -> &'static str {
         ExitReason::ForceClose => "강제 정리",
         ExitReason::UserStop => "사용자 중지",
         ExitReason::Carryover => "이월 정리",
+        ExitReason::Replan => "갈아타기",
     }
 }
 

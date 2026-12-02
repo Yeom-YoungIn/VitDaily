@@ -48,6 +48,8 @@ pub enum ExitReason {
     UserStop,
     /// 전날 이월 보유분 정리
     Carryover,
+    /// 장중 재계획으로 종목을 갈아탐
+    Replan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
