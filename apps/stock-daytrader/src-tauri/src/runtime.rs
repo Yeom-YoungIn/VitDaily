@@ -2,15 +2,17 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime};
 use serde::Serialize;
 use tauri::AppHandle;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::broker::{Broker, Fill, Position, Rejected, Side};
+use crate::broker::{Balance, Broker, Fill, Position, Rejected, Side};
 use crate::clock::{kst, now_kst, parse_hm};
 use crate::config::{self, Instrument, MonthlyBaseline, Settings, TradingMode};
+use crate::events::{self, Event, Level};
 use crate::journal::MiddayOutcome;
 use crate::judgment::{load_judgments, load_midday_judgments, regime_ko, Judgment, Regime};
 use crate::risk::{exit_ko, monthly_halt, DayTimes, ExitReason, Holding};
@@ -95,6 +97,11 @@ pub struct RuntimeView {
     pub resume_block: Option<String>,
     /// 오늘 정오 상황 파일을 쓸 자격이 있는지(다른 엔진이 작성자를 정할 때 본다)
     pub midday_eligible: bool,
+    pub api_latency_ms: Option<u64>,
+    pub broker_ok: Option<bool>,
+    pub market_data_ok: Option<bool>,
+    #[serde(skip)]
+    pub(crate) balance: Option<(Instant, Result<Balance, String>)>,
 }
 
 /// 엔진 하나만 쓰는 공유 컨텍스트 파일
@@ -118,17 +125,64 @@ pub enum Request {
     Resume(ResumeReply),
     /// 엔진 끄기. 장중이면 오늘 중지처럼 정리한 뒤 끝내고, 장 밖이면 바로 끝낸다.
     Shutdown(ShutdownReply),
+    Balance(oneshot::Sender<Result<Balance, String>>),
+}
+
+async fn reply_balance<B: Broker>(
+    broker: &B,
+    view: &Mutex<RuntimeView>,
+    dir: &Path,
+    reply: oneshot::Sender<Result<Balance, String>>,
+) {
+    if reply.is_closed() {
+        return;
+    }
+    let cached = view.lock().unwrap().balance.as_ref()
+        .filter(|(at, _)| at.elapsed() < Duration::from_secs(30))
+        .map(|(_, result)| result.clone());
+    if let Some(result) = cached {
+        let _ = reply.send(result);
+        return;
+    }
+    let result = broker.balance().await.map_err(|e| format!("잔고 조회 실패: {e:#}"));
+    if let Err(msg) = &result {
+        record_event(dir, Level::Error, "Broker API", msg, None);
+    }
+    {
+        let mut view = view.lock().unwrap();
+        view.api_latency_ms = broker.api_latency_ms();
+        view.broker_ok = Some(result.is_ok());
+        view.balance = Some((Instant::now(), result.clone()));
+    }
+    let _ = reply.send(result);
+}
+
+pub(crate) fn record_event(dir: &Path, level: Level, service: &str, message: &str, detail: Option<String>) {
+    events::append(dir, &Event {
+        at: now_kst(),
+        level,
+        service: service.into(),
+        message: message.into(),
+        detail,
+    });
 }
 
 /// 오늘 거래가 돌지 않는 동안 온 요청. 중지는 버리고(기존 동작) 재개는 거절한다. 종료 요청이면 그 응답 채널을 돌려준다.
-fn reject(r: Request) -> Option<ShutdownReply> {
+async fn idle_request<B: Broker>(r: Request, broker: &B, view: &Mutex<RuntimeView>, dir: &Path) -> Option<ShutdownReply> {
     match r {
         Request::Resume(reply) => {
             let _ = reply.send(Err("지금은 자동매매가 오늘 거래를 진행하고 있지 않습니다".into()));
             None
         }
         Request::Stop => None,
-        Request::Shutdown(reply) => Some(reply),
+        Request::Shutdown(reply) => {
+            record_event(dir, Level::Info, "Trading Engine", "장외 엔진 끄기 요청", None);
+            Some(reply)
+        }
+        Request::Balance(reply) => {
+            reply_balance(broker, view, dir, reply).await;
+            None
+        }
     }
 }
 
@@ -229,7 +283,11 @@ pub async fn run<B: Broker>(
 ) {
     let notify = |msg: &str| crate::engine::notify(&app, mode, msg);
     loop {
-        view.lock().unwrap().last_error = None;
+        {
+            let mut view = view.lock().unwrap();
+            view.last_error = None;
+            view.market_data_ok = None;
+        }
         let now = now_kst();
         let mut date = now.date_naive();
         let parsed = config::load_settings(&shared_dir).and_then(|s| {
@@ -240,6 +298,7 @@ pub async fn run<B: Broker>(
             Err(e) => {
                 // 설정을 못 읽으면 오늘은 거래하지 않는다.
                 notify(&format!("설정을 읽지 못해 오늘은 쉽니다: {e:#}"));
+                record_event(&dir, Level::Error, "Scheduler", "설정 조회 실패", Some(format!("{e:#}")));
                 view.lock().unwrap().last_error = Some(format!("{e:#}"));
             }
             Ok((settings, (plan, day_close))) if now.time() < day_close => {
@@ -248,7 +307,7 @@ pub async fn run<B: Broker>(
                 settings.daily_budget_krw = settings.engines.get_mut(mode).daily_budget_krw;
                 while let Some(r) = sleep_until(at(date, awake_from()), now_kst, WALL_STEP, Some(&mut requests)).await {
                     // 장 시작 전 눌린 중지는 버리고, 끄기는 바로 끝낸다
-                    if let Some(reply) = reject(r) {
+                    if let Some(reply) = idle_request(r, &broker, &view, &dir).await {
                         let _ = reply.send(holdings_warning(&broker).await);
                         return;
                     }
@@ -270,6 +329,7 @@ pub async fn run<B: Broker>(
                     Ok(false) => {}
                     Err(e) => {
                         notify(&format!("런타임 오류: {e:#}"));
+                        record_event(&dir, Level::Error, "Trading Engine", "런타임 오류", Some(format!("{e:#}")));
                         view.lock().unwrap().last_error = Some(format!("{e:#}"));
                     }
                 }
@@ -277,7 +337,7 @@ pub async fn run<B: Broker>(
             Ok(_) => {}
         }
         while let Some(r) = sleep_until(at(date.succ_opt().expect("date in range"), awake_from()), now_kst, WALL_STEP, Some(&mut requests)).await {
-            if let Some(reply) = reject(r) {
+            if let Some(reply) = idle_request(r, &broker, &view, &dir).await {
                 let _ = reply.send(holdings_warning(&broker).await);
                 return;
             }
@@ -326,7 +386,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
             mark_stopped(dir, date, notify); // 계획 전에 누른 중지는 오늘 쉼으로 반영된다
             break;
         }
-        if let Some(reply) = reject(r) {
+        if let Some(reply) = idle_request(r, broker, view, dir).await {
             let _ = reply.send(holdings_warning(broker).await);
             return Ok(true);
         }
@@ -334,6 +394,11 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
 
     // 휴장일에는 잔고를 읽지 않는다(주말 잔고 조회 오류 알림 방지).
     let trading_day = broker.is_trading_day(date).await;
+    match &trading_day {
+        Ok(true) => record_event(dir, Level::Info, "Scheduler", "거래일 확인", None),
+        Ok(false) => record_event(dir, Level::Info, "Scheduler", "휴장일 확인", None),
+        Err(e) => record_event(dir, Level::Error, "Scheduler", "거래일 확인 실패", Some(format!("{e:#}"))),
+    }
     // 잔고를 모르면 이월분을 놓치고 같은 종목을 더 살 수 있으므로 신규 진입은 쉬고, 틱마다 다시 읽는다.
     let positions = match trading_day {
         Ok(false) => Ok(vec![]),
@@ -362,7 +427,9 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         Ok(true) => plan_decision(broker, settings, dir, date, &judgments, notify).await,
     };
     let plan = plan_for(settings, date, decision);
-    notify(&plan_message(&plan));
+    let message = plan_message(&plan);
+    record_event(dir, Level::Info, "Strategy Engine", &message, None);
+    notify(&message);
     {
         let mut v = view.lock().unwrap();
         v.plan = Some(plan.clone());
@@ -387,6 +454,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         times,
         judgments,
         carryover: carry.is_some(),
+        carry_fill_costs: BTreeMap::new(),
         session,
         feed_code,
         bars: BTreeMap::new(),
@@ -413,7 +481,10 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     };
     if matches!(trading_day, Ok(false)) {
         // 휴장일은 일지만 남기고 컨텍스트는 갱신하지 않는다.
-        journal::save_day(dir, &day.record()).map_err(|e| notify(&format!("일지 저장 실패: {e:#}"))).ok();
+        match journal::save_day(dir, &day.record()) {
+            Ok(()) => {},
+            Err(e) => notify(&format!("일지 저장 실패: {e:#}")),
+        }
         return Ok(false);
     }
     day.applied = day.fills_baseline().await;
@@ -426,8 +497,10 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
                 Request::Shutdown(reply) => {
                     let _ = reply.send(None);
                     day.shutting_down = true;
+                    record_event(dir, Level::Info, "Trading Engine", "엔진 끄기 요청", None);
                     day.user_stop(now).await;
                 }
+                Request::Balance(reply) => reply_balance(broker, view, dir, reply).await,
                 Request::Resume(reply) if day.shutting_down => {
                     let _ = reply.send(Err("엔진을 끄는 중입니다".into()));
                 }
@@ -470,6 +543,7 @@ fn pick_carry<N: Fn(&str)>(positions: Vec<Position>, settings: &Settings, notify
 
 fn mark_stopped<N: Fn(&str)>(dir: &Path, date: NaiveDate, notify: &N) {
     log::warn!("user stop for {date}");
+    record_event(dir, Level::Warn, "Trading Engine", "오늘 거래 중지", None);
     let saved = config::load_state(dir).and_then(|mut st| {
         st.stopped_on = Some(date);
         config::save_state(dir, &st)
@@ -643,6 +717,7 @@ struct DayRun<'a, B, N> {
     times: DayTimes,
     judgments: Vec<Judgment>,
     carryover: bool,
+    carry_fill_costs: BTreeMap<usize, f64>,
     session: DaySession,
     feed_code: Option<String>,
     bars: BTreeMap<NaiveTime, Bar>,
@@ -698,9 +773,14 @@ fn totals(fills: &[Fill]) -> BTreeMap<(Side, String), (u64, f64, NaiveTime)> {
 }
 
 impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
-    fn error(&self, msg: String) {
+    fn error(&self, service: &str, msg: String) {
         log::error!("{msg}");
-        self.view.lock().unwrap().last_error = Some(msg);
+        record_event(self.dir, Level::Error, service, &msg, None);
+        let mut view = self.view.lock().unwrap();
+        view.last_error = Some(msg);
+        if matches!(service, "Broker API" | "Market Data") {
+            view.broker_ok = Some(false);
+        }
     }
 
     /// 시작 전에 이미 있던 오늘 체결은 세션에 넣지 않는다(재시작 대비).
@@ -708,7 +788,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         match self.broker.today_fills().await {
             Ok(f) => Some(totals(&f).into_iter().map(|(k, (q, a, _))| (k, (q, a))).collect()),
             Err(e) => {
-                self.error(format!("체결 기준 조회 실패: {e:#}"));
+                self.error("Broker API", format!("체결 기준 조회 실패: {e:#}"));
                 None
             }
         }
@@ -718,7 +798,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     async fn reconcile(&mut self) {
         let fills = match self.broker.today_fills().await {
             Ok(f) => f,
-            Err(e) => return self.error(format!("체결 조회 실패: {e:#}")),
+            Err(e) => return self.error("Broker API", format!("체결 조회 실패: {e:#}")),
         };
         let Some(applied) = self.applied.as_mut() else { return };
         for ((side, code), (q, amt, time)) in totals(&fills) {
@@ -739,7 +819,16 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                 }
             }
             log::info!("fill {fill:?}");
-            if !self.session.on_fill(&fill) {
+            let carry_cost = self.session.carry().filter(|(code, h)|
+                fill.side == Side::Sell && *code == fill.code && fill.qty <= h.qty
+            ).map(|(_, h)| h.entry_price);
+            let index = self.session.fills().len();
+            record_event(self.dir, Level::Info, "Order Worker", "주문 체결", Some(format!("{fill:?}")));
+            if self.session.on_fill(&fill) {
+                if let Some(cost) = carry_cost {
+                    self.carry_fill_costs.insert(index, cost);
+                }
+            } else {
                 (self.notify)(&format!("계획에 없는 체결을 반영하지 않았습니다. 직접 확인하세요: {:?} {} {}주", fill.side, fill.code, fill.qty));
             }
         }
@@ -784,7 +873,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
 
     /// 전송 오류·타임아웃 등으로 접수 여부를 모른다. 대기로 두고 체결 조회로 맞춘다.
     fn order_unknown(&mut self, a: Action, why: &str) {
-        self.error(format!("주문 결과 불명 {a:?}: {why}"));
+        self.error("Order Worker", format!("주문 결과 불명 {a:?}: {why}"));
         if matches!(a, Action::Buy { .. }) {
             self.session.block_entries();
             (self.notify)(&format!("매수 결과를 알 수 없어 오늘은 더 진입하지 않습니다: {why}"));
@@ -793,12 +882,13 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     }
 
     fn order_failed(&mut self, a: &Action, why: &str) {
-        self.error(format!("주문 실패 {a:?}: {why}"));
+        self.error("Order Worker", format!("주문 실패 {a:?}: {why}"));
         self.session.on_order_failed(a);
         match a {
             Action::Buy { code, qty } => (self.notify)(&format!("매수 실패 {code} {qty}주: {why}")),
             Action::Sell { code, qty, .. } => {
                 self.sell_failures += 1;
+                record_event(self.dir, Level::Warn, "Order Worker", "매도 재시도 예정", Some(format!("{code} {qty}주, 연속 실패 {}회", self.sell_failures)));
                 if self.sell_failures.is_multiple_of(self.settings.sell_fail_alert) {
                     (self.notify)(&format!("매도 {}회 연속 실패 {code} {qty}주, 계속 재시도합니다: {why}", self.sell_failures));
                 }
@@ -813,7 +903,10 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                 Action::Sell { code, qty, .. } => self.broker.market_sell(code, *qty).await,
             };
             match res {
-                Ok(order_id) => self.pending = Some(Pending { action: a, order_id: Some(order_id), filled: 0, ticks: 0 }),
+                Ok(order_id) => {
+                    record_event(self.dir, Level::Info, "Order Worker", "주문 접수", Some(format!("{a:?}, 주문번호 {order_id}")));
+                    self.pending = Some(Pending { action: a, order_id: Some(order_id), filled: 0, ticks: 0 });
+                }
                 Err(e) if e.downcast_ref::<Rejected>().is_some() => self.order_failed(&a, &format!("{e:#}")),
                 Err(e) => self.order_unknown(a, &format!("{e:#}")),
             }
@@ -829,7 +922,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     async fn retry_positions(&mut self) {
         let positions = match self.broker.positions().await {
             Ok(p) => p,
-            Err(e) => return self.error(format!("잔고 재조회 실패: {e:#}")),
+            Err(e) => return self.error("Broker API", format!("잔고 재조회 실패: {e:#}")),
         };
         self.positions_unknown = false;
         let Some(p) = pick_carry(positions, self.settings, self.notify) else { return };
@@ -852,16 +945,27 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.reconcile().await;
         self.check_pending().await;
 
-        match self.broker.index_minute_bars().await {
-            Ok(bars) => self.index.extend(bars.into_iter().map(|b| (b.time, b))),
-            Err(e) => self.error(format!("지수 분봉 조회 실패(판단 틀림 검사 생략): {e:#}")),
-        }
+        let mut market_data_ok = match self.broker.index_minute_bars().await {
+            Ok(bars) => {
+                self.index.extend(bars.into_iter().map(|b| (b.time, b)));
+                self.view.lock().unwrap().broker_ok = Some(true);
+                true
+            }
+            Err(e) => {
+                self.error("Market Data", format!("지수 분봉 조회 실패(판단 틀림 검사 생략): {e:#}"));
+                false
+            }
+        };
         if let Some(code) = self.feed_code.clone() {
             match self.broker.minute_bars(&code).await {
                 Ok(bars) => self.bars.extend(bars.into_iter().map(|b| (b.time, b))),
-                Err(e) => self.error(format!("{code} 분봉 조회 실패: {e:#}")),
+                Err(e) => {
+                    self.error("Market Data", format!("{code} 분봉 조회 실패: {e:#}"));
+                    market_data_ok = false;
+                }
             }
         }
+        self.view.lock().unwrap().market_data_ok = Some(market_data_ok);
         let from = self.fed_until.map_or(Bound::Unbounded, Bound::Excluded);
         let mut new: Vec<Bar> = self.bars.range((from, Bound::Included(now))).map(|(_, b)| b.clone()).collect();
         // 동시호가나 조회 실패로 새 봉이 없어도 강제 정리·매도 재시도는 매 틱 돌아야 한다.
@@ -920,7 +1024,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             let today = storage::read_json::<serde_json::Value>(&path).ok().flatten().is_some_and(|v| v["date"] == self.date.to_string());
             if !today {
                 match std::fs::remove_file(&path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => self.error(format!("이전 정오 상황 파일 삭제 실패: {e}")),
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => self.error("Trading Engine", format!("이전 정오 상황 파일 삭제 실패: {e}")),
                     _ => {}
                 }
             }
@@ -956,7 +1060,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             },
         };
         if let Err(e) = context::write_midday(self.shared_dir, &c) {
-            self.error(format!("정오 상황 파일 저장 실패: {e:#}"));
+            self.error("Trading Engine", format!("정오 상황 파일 저장 실패: {e:#}"));
             (self.notify)(&format!("정오 상황 파일 저장 실패: {e:#}"));
         }
     }
@@ -966,6 +1070,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.midday_index = self.index.values().next_back().map(|b| b.close).filter(|v| v.is_finite() && *v > 0.0);
         let outcome = self.midday_decide(now).await;
         let label = afternoon_label(&outcome, self.session.plan());
+        record_event(self.dir, Level::Info, "Strategy Engine", "정오 재판단", Some(label.clone()));
         (self.notify)(&format!("오후 계획: {label}"));
         self.view.lock().unwrap().afternoon = Some(label);
         self.midday_outcome = Some(outcome);
@@ -1039,7 +1144,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         match self.broker.positions().await {
             Ok(p) => pick_carry(p, self.settings, &|_: &str| {}).is_none(),
             Err(e) => {
-                self.error(format!("정리 확인용 잔고 조회 실패: {e:#}"));
+                self.error("Broker API", format!("정리 확인용 잔고 조회 실패: {e:#}"));
                 false
             }
         }
@@ -1101,6 +1206,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         })?;
         self.manual_resumes.push(now);
         let msg = format!("거래 재개({set} 판단): {label}");
+        record_event(self.dir, Level::Info, "Trading Engine", &msg, None);
         (self.notify)(&msg);
         self.view.lock().unwrap().afternoon = Some(format!("수동 재개 {} {label}", now.format("%H:%M")));
         self.update_view(now);
@@ -1113,6 +1219,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         let resume = self.resume_check(now);
         let midday_eligible = self.midday_check().is_ok();
         let mut v = self.view.lock().unwrap();
+        v.api_latency_ms = self.broker.api_latency_ms();
         v.midday_eligible = midday_eligible;
         (v.can_resume, v.resume_block) = match resume {
             Ok(ok) => (ok, None),
@@ -1142,6 +1249,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             index_close,
             actual_regime: index_open.zip(index_close).map(|(o, c)| actual_regime(o, c, self.settings.scoring.regime_threshold_pct)),
             carryover: self.carryover,
+            carry_fill_costs: self.carry_fill_costs.clone(),
             mode: self.settings.mode,
             midday_judgments: self.midday_judgments.clone(),
             midday_outcome: self.midday_outcome.clone(),
@@ -1170,11 +1278,16 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         // 같은 날 다시 켜진 엔진이 앞 실행의 체결 기록을 덮지 않게 합친다. 앞 기록을 못 읽으면 덮지 않는다.
         let record = match journal::load_day(self.dir, self.date) {
             Ok(prev) => prev.map_or_else(|| self.record(), |p| journal::merge_same_day(p, self.record())),
-            Err(e) => return (self.notify)(&format!("오늘 일지를 읽지 못해 덮어쓰지 않았습니다. 직접 확인하세요: {e:#}")),
+            Err(e) => {
+                record_event(self.dir, Level::Error, "Storage", "기존 일지 조회 실패", Some(format!("{e:#}")));
+                return (self.notify)(&format!("오늘 일지를 읽지 못해 덮어쓰지 않았습니다. 직접 확인하세요: {e:#}"));
+            }
         };
         if let Err(e) = journal::save_day(self.dir, &record) {
+            record_event(self.dir, Level::Error, "Storage", "일지 저장 실패", Some(format!("{e:#}")));
             return (self.notify)(&format!("일지 저장 실패: {e:#}"));
         }
+        record_event(self.dir, Level::Info, "Storage", "일지 저장", Some(self.date.to_string()));
         if (self.may_write)(ContextWrite::Latest) {
             let written = journal::load_all(self.dir).and_then(|h| {
                 context::write_latest(self.shared_dir, &context::build(&h, &self.settings.context, self.settings.vote.window_days, now))
@@ -1199,6 +1312,26 @@ mod tests {
     use crate::storage::{read_json, write_json_atomic};
     use crate::strategy::Bar;
     use crate::vote::{Decision, RestReason};
+
+    #[test]
+    fn balance_request_reuses_the_result_until_cache_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let view = Mutex::new(RuntimeView::default());
+        let broker = FakeBroker::new(vec![], vec![], 10_000.0);
+        broker.fail_next_positions.store(1, std::sync::atomic::Ordering::SeqCst);
+        tauri::async_runtime::block_on(async {
+            for _ in 0..2 {
+                let (send, recv) = oneshot::channel();
+                reply_balance(&broker, &view, dir.path(), send).await;
+                assert!(recv.await.unwrap().is_err());
+            }
+            view.lock().unwrap().balance.as_mut().unwrap().0 =
+                Instant::now().checked_sub(Duration::from_secs(31)).unwrap();
+            let (send, recv) = oneshot::channel();
+            reply_balance(&broker, &view, dir.path(), send).await;
+            assert_eq!(recv.await.unwrap().unwrap().cash_krw, 10_000.0);
+        });
+    }
 
     fn t(h: u32, m: u32) -> NaiveTime {
         NaiveTime::from_hms_opt(h, m, 0).unwrap()
@@ -1624,7 +1757,7 @@ mod tests {
 
     fn carry_broker() -> FakeBroker {
         let b = FakeBroker::new(flat(10_000.0), flat(1000.0), 10_000_000.0);
-        b.positions.lock().unwrap().push(crate::broker::Position { code: "122630".into(), qty: 10, avg_price: 9_000.0 });
+        b.positions.lock().unwrap().push(crate::broker::Position { code: "122630".into(), qty: 10, avg_price: 9_000.0, ..Default::default() });
         b
     }
 

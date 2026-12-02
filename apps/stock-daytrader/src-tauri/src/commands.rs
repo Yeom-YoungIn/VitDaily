@@ -9,7 +9,9 @@ use crate::clock::{now_kst, parse_hm};
 use crate::config::{self, Instrument, Settings, TradingMode};
 use crate::journal::{self, DayRecord};
 use crate::judgment::{load_judgments, regime_ko};
-use crate::engine::{self, EngineHandle, EngineStatus, Shared};
+use crate::broker::Balance;
+use crate::engine::{self, EngineHandle, EngineManager, EngineStatus, Shared};
+use crate::events::{self, Event, Level};
 use crate::kis::{key_name, KeyStore, Keychain, KEY_FIELDS};
 use crate::risk::{exit_ko, ExitReason};
 use crate::runtime::{Request, RuntimeView};
@@ -162,6 +164,127 @@ pub fn stop_today(mode: TradingMode, engines: State<Shared>) -> Result<(), Strin
     engines.lock().unwrap().send(mode, Request::Stop)
 }
 
+fn balance_handle(engines: &EngineManager, mode: TradingMode) -> Result<EngineHandle, String> {
+    engines.handle(mode).filter(|h| h.status == EngineStatus::Running).ok_or_else(|| "엔진 꺼짐".into())
+}
+
+async fn request_balance(engines: &Shared, mode: TradingMode) -> Result<Balance, String> {
+    let handle = balance_handle(&engines.lock().unwrap(), mode)?;
+    let (send, recv) = tokio::sync::oneshot::channel();
+    handle.requests.send(Request::Balance(send)).map_err(|_| "엔진 꺼짐")?;
+    let balance = recv.await.map_err(|_| "엔진 꺼짐")?;
+    let current = balance_handle(&engines.lock().unwrap(), mode)?;
+    if !std::sync::Arc::ptr_eq(&handle.view, &current.view) {
+        return Err("엔진 꺼짐".into());
+    }
+    balance
+}
+
+pub type HoldingsView = Balance;
+
+#[tauri::command]
+pub async fn get_holdings(mode: TradingMode, engines: State<'_, Shared>) -> Result<HoldingsView, String> {
+    request_balance(&engines, mode).await
+}
+
+#[tauri::command]
+pub fn get_trades(mode: TradingMode, from: NaiveDate, to: NaiveDate, engines: State<Shared>) -> Result<Vec<journal::TradeRow>, String> {
+    let dir = data_dir();
+    let settings = config::load_settings(&dir).map_err(|e| format!("{e:#}"))?;
+    let mut rows = journal::trades(&engine_dir(mode), from, to, settings.fee_rate).map_err(|e| format!("{e:#}"))?;
+    let handle = engines.lock().unwrap().handle(mode);
+    let view = handle.as_ref().map(|h| h.view.lock().unwrap());
+    let positions = view.as_ref().and_then(|v| v.balance.as_ref())
+        .and_then(|(_, value)| value.as_ref().ok()).map(|b| &b.positions);
+    let instruments = [&settings.mapping.up, &settings.mapping.down, &settings.mapping.sideways];
+    for row in &mut rows {
+        if let Some(inst) = instruments.iter().find(|i| i.code == row.code && !i.name.is_empty()) {
+            row.name.clone_from(&inst.name);
+        } else if row.name == row.code {
+            if let Some(position) = positions.and_then(|p| p.iter().find(|p| p.code == row.code && !p.name.is_empty())) {
+                row.name.clone_from(&position.name);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+#[derive(Default, Serialize)]
+struct EventCounts {
+    info: usize,
+    warn: usize,
+    error: usize,
+}
+
+impl EventCounts {
+    fn from_events(events: &[Event]) -> Self {
+        let mut counts = Self::default();
+        for event in events {
+            match event.level {
+                Level::Info => counts.info += 1,
+                Level::Warn => counts.warn += 1,
+                Level::Error => counts.error += 1,
+            }
+        }
+        counts
+    }
+}
+
+#[derive(Serialize)]
+struct ServiceStatus {
+    name: &'static str,
+    ok: Option<bool>,
+    detail: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct SystemLogView {
+    events: Vec<Event>,
+    counts: EventCounts,
+    today_counts: EventCounts,
+    api_latency_ms: Option<u64>,
+    services: Vec<ServiceStatus>,
+    engine_status: EngineStatus,
+}
+
+#[tauri::command]
+pub fn get_system_log(
+    mode: TradingMode, from: NaiveDate, to: NaiveDate, level: Option<Level>,
+    service: Option<String>, text: Option<String>, engines: State<Shared>,
+) -> SystemLogView {
+    let dir = engine_dir(mode);
+    let today = now_kst().date_naive();
+    let today_events = events::query(&dir, today, today, None, None, None);
+    let mut events = events::query(&dir, from, to, None, service, text);
+    let counts = EventCounts::from_events(&events);
+    if let Some(level) = level {
+        events.retain(|event| event.level == level);
+    }
+    let (engine_status, handle) = {
+        let engines = engines.lock().unwrap();
+        (engines.status(mode), engines.handle(mode))
+    };
+    let running = matches!(engine_status, EngineStatus::Running | EngineStatus::Stopping);
+    let (api_latency_ms, broker_ok, market_data_ok) = handle.filter(|_| running).map_or((None, None, None), |handle| {
+        let view = handle.view.lock().unwrap();
+        (view.api_latency_ms, view.broker_ok, view.market_data_ok)
+    });
+    let services = ["Order Worker", "Market Data", "Scheduler", "Storage", "Broker API"].map(|name| {
+        let latest = today_events.iter().find(|event| event.service == name);
+        let ok = match name {
+            "Broker API" if matches!(engine_status, EngineStatus::Failed(_)) => Some(false),
+            "Broker API" => broker_ok,
+            "Scheduler" => Some(running && latest.is_none_or(|event| event.level != Level::Error)),
+            "Market Data" => market_data_ok,
+            _ if running || name == "Storage" => latest.map(|event| event.level == Level::Info),
+            _ => None,
+        };
+        let detail = latest.filter(|event| ok == Some(false) && event.level == Level::Error).map(|event| event.message.clone());
+        ServiceStatus { name, ok, detail }
+    }).into_iter().collect();
+    SystemLogView { events, counts, today_counts: EventCounts::from_events(&today_events), api_latency_ms, services, engine_status }
+}
+
 /// 실전이면 런타임에 묻지 않고 거절한다. 나머지 판정은 런타임이 오늘 상태로 한다.
 pub(crate) async fn resume_now(h: &EngineHandle) -> Result<String, String> {
     let not_running = || "자동매매가 실행 중이 아닙니다".to_string();
@@ -206,13 +329,19 @@ pub struct EngineInfo {
 #[tauri::command]
 pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
     let s = config::load_settings(&data_dir()).map_err(|e| format!("설정을 읽지 못했습니다: {e:#}"))?;
-    let m = engines.lock().unwrap();
-    Ok([(TradingMode::Paper, s.engines.paper.enabled), (TradingMode::Live, s.engines.live.enabled)]
+    let modes = {
+        let m = engines.lock().unwrap();
+        [
+            (TradingMode::Paper, s.engines.paper.enabled, m.status(TradingMode::Paper)),
+            (TradingMode::Live, s.engines.live.enabled, m.status(TradingMode::Live)),
+        ]
+    };
+    Ok(modes
         .into_iter()
-        .map(|(mode, enabled)| EngineInfo {
+        .map(|(mode, enabled, status)| EngineInfo {
             mode,
             enabled,
-            status: m.status(mode),
+            status,
             has_keys: KEY_FIELDS.iter().all(|f| Keychain.get(&key_name(mode, f)).ok().flatten().is_some()),
         })
         .collect())
@@ -312,6 +441,21 @@ fn store_credentials(store: &dyn KeyStore, edir: &Path, mode: TradingMode, app_k
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balance_request_refused_when_engine_off() {
+        let mut engines = EngineManager::default();
+        assert_eq!(balance_handle(&engines, TradingMode::Paper).err().as_deref(), Some("엔진 꺼짐"));
+        let (requests, _rx) = tokio::sync::mpsc::unbounded_channel();
+        engines.handles.insert(TradingMode::Paper, EngineHandle {
+            view: Default::default(),
+            requests,
+            status: EngineStatus::Starting,
+        });
+        assert_eq!(balance_handle(&engines, TradingMode::Paper).err().as_deref(), Some("엔진 꺼짐"));
+        engines.handles.get_mut(&TradingMode::Paper).unwrap().status = EngineStatus::Running;
+        assert!(balance_handle(&engines, TradingMode::Paper).is_ok());
+    }
     use crate::journal::tests::record;
     use crate::judgment::Regime;
     use crate::vote::{Decision, RestReason};

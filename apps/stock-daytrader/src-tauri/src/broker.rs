@@ -20,11 +20,21 @@ pub struct Fill {
     pub time: NaiveTime,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Position {
     pub code: String,
+    pub name: String,
     pub qty: u64,
     pub avg_price: f64,
+    pub current_price: f64,
+    pub eval_krw: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Balance {
+    pub positions: Vec<Position>,
+    pub cash_krw: f64,
+    pub total_eval_krw: f64,
 }
 
 /// 증권사가 요청을 확실히 거부했다(응답 `rt_cd != "0"`). 그 밖의 오류(전송 실패·타임아웃·5xx·해석 불가)는 결과를 모르는 것으로 본다.
@@ -51,9 +61,17 @@ pub trait Broker: Send + Sync {
     fn market_sell(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
     /// 미체결 잔량 취소
     fn cancel_order(&self, order_id: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
-    fn positions(&self) -> impl Future<Output = anyhow::Result<Vec<Position>>> + Send;
-    /// 예수금 + 평가액
-    fn account_value_krw(&self) -> impl Future<Output = anyhow::Result<f64>> + Send;
+    fn balance(&self) -> impl Future<Output = anyhow::Result<Balance>> + Send;
+    fn positions(&self) -> impl Future<Output = anyhow::Result<Vec<Position>>> + Send {
+        async { Ok(self.balance().await?.positions) }
+    }
+    /// 증권사가 보고한 계좌 총평가금액.
+    fn account_value_krw(&self) -> impl Future<Output = anyhow::Result<f64>> + Send {
+        async { Ok(self.balance().await?.total_eval_krw) }
+    }
+    fn api_latency_ms(&self) -> Option<u64> {
+        None
+    }
     fn today_fills(&self) -> impl Future<Output = anyhow::Result<Vec<Fill>>> + Send;
 }
 
@@ -121,7 +139,9 @@ pub(crate) mod fake {
                     p.avg_price = (p.avg_price * p.qty as f64 + price * qty as f64) / (p.qty + qty) as f64;
                     p.qty += qty;
                 }
-                (Side::Buy, None) => positions.push(Position { code: code.into(), qty, avg_price: price }),
+                (Side::Buy, None) => positions.push(Position {
+                    code: code.into(), name: code.into(), qty, avg_price: price, current_price: price, eval_krw: price * qty as f64,
+                }),
                 (Side::Sell, Some(i)) if positions[i].qty >= qty => {
                     positions[i].qty -= qty;
                     if positions[i].qty == 0 {
@@ -166,16 +186,22 @@ pub(crate) mod fake {
         async fn cancel_order(&self, _order_id: &str) -> anyhow::Result<()> {
             Ok(())
         }
-        async fn positions(&self) -> anyhow::Result<Vec<Position>> {
+        async fn balance(&self) -> anyhow::Result<Balance> {
             if self.fail_next_positions.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
                 anyhow::bail!("injected positions error");
             }
-            Ok(self.positions.lock().unwrap().clone())
-        }
-        async fn account_value_krw(&self) -> anyhow::Result<f64> {
-            let held: u64 = self.positions.lock().unwrap().iter().map(|p| p.qty).sum();
-            let close = if held == 0 { 0.0 } else { self.last()?.0 };
-            Ok(*self.cash.lock().unwrap() + held as f64 * close)
+            let held = self.positions.lock().unwrap();
+            let cash_krw = *self.cash.lock().unwrap();
+            let mut positions = held.clone();
+            if !positions.is_empty() {
+                let (close, _) = self.last()?;
+                for position in &mut positions {
+                    position.current_price = close;
+                    position.eval_krw = position.qty as f64 * close;
+                }
+            }
+            let total_eval_krw = cash_krw + positions.iter().map(|p| p.eval_krw).sum::<f64>();
+            Ok(Balance { positions, cash_krw, total_eval_krw })
         }
         async fn today_fills(&self) -> anyhow::Result<Vec<Fill>> {
             Ok(self.fills.lock().unwrap().clone())

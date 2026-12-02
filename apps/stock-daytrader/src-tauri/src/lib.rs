@@ -4,6 +4,7 @@ pub mod commands;
 pub mod config;
 pub mod context;
 pub mod engine;
+pub mod events;
 pub mod journal;
 pub mod judgment;
 pub mod kis;
@@ -57,6 +58,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_dashboard,
+            commands::get_trades,
+            commands::get_holdings,
+            commands::get_system_log,
             commands::stop_today,
             commands::resume_trading,
             commands::resume_trading_now,

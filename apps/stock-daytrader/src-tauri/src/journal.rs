@@ -1,9 +1,11 @@
-use std::path::Path;
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
 
-use crate::broker::Fill;
+use crate::broker::{Fill, Side};
 use crate::config::TradingMode;
 use crate::judgment::{Judgment, Regime};
 use crate::risk::ExitReason;
@@ -27,6 +29,9 @@ pub struct DayRecord {
     pub judgments: Vec<Judgment>,
     pub plan: DayPlan,
     pub fills: Vec<Fill>,
+    /// 이월 정리 매도의 체결 인덱스별 매입 단가.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub carry_fill_costs: BTreeMap<usize, f64>,
     pub exit_reason: Option<ExitReason>,
     pub realized_pnl_krw: f64,
     /// 전날 이월 보유분 정리 손익. 오늘 실현손익과 따로 둔다.
@@ -52,6 +57,80 @@ pub struct DayRecord {
     pub manual_resumes: Vec<NaiveTime>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TradeRow {
+    pub at: NaiveDateTime,
+    pub code: String,
+    pub name: String,
+    pub side: Side,
+    pub qty: u64,
+    pub price: f64,
+    pub amount: f64,
+    pub realized_pnl: Option<f64>,
+    pub status: &'static str,
+}
+
+pub fn trades(dir: &Path, from: NaiveDate, to: NaiveDate, fee_rate: f64) -> anyhow::Result<Vec<TradeRow>> {
+    let range = from..=to;
+    let mut rows = Vec::new();
+    for path in journal_paths(dir)? {
+        let date = path.file_stem().and_then(|name| name.to_str()).and_then(|name| name.parse::<NaiveDate>().ok());
+        if date.is_some_and(|date| range.contains(&date)) {
+            if let Some(day) = read_json::<DayRecord>(&path)?.filter(|day| range.contains(&day.date)) {
+                rows.extend(trades_for_day(&day, fee_rate));
+            }
+        }
+    }
+    rows.sort_by_key(|row| Reverse(row.at));
+    Ok(rows)
+}
+
+pub fn trades_for_day(day: &DayRecord, fee_rate: f64) -> Vec<TradeRow> {
+    let mut holdings = BTreeMap::<&str, (u64, f64)>::new();
+    day.fills
+        .iter()
+        .enumerate()
+        .map(|(index, fill)| {
+            let amount = fill.qty as f64 * fill.price;
+            let entry_price = match fill.side {
+                Side::Buy => {
+                    let (qty, avg) = holdings.entry(&fill.code).or_default();
+                    let cost = *qty as f64 * *avg + amount;
+                    *qty += fill.qty;
+                    if *qty > 0 {
+                        *avg = cost / *qty as f64;
+                    }
+                    None
+                }
+                Side::Sell => day.carry_fill_costs.get(&index).copied().or_else(|| {
+                    let (qty, avg) = holdings.get_mut(fill.code.as_str())?;
+                    let price = (*qty >= fill.qty).then_some(*avg);
+                    *qty = qty.saturating_sub(fill.qty);
+                    price
+                }),
+            };
+            let name = day.plan.instrument.as_ref()
+                .filter(|i| i.code == fill.code && !i.name.is_empty())
+                .map_or_else(|| fill.code.clone(), |i| i.name.clone());
+            TradeRow {
+                at: day.date.and_time(fill.time),
+                code: fill.code.clone(),
+                name,
+                side: fill.side,
+                qty: fill.qty,
+                price: fill.price,
+                amount,
+                realized_pnl: entry_price.map(|entry| {
+                    let cost = fill.qty as f64 * entry;
+                    // 실현 손익 = 매도액 - 매입원가 - (매도액 + 매입원가) × 추정 수수료율.
+                    amount - cost - fee_rate * (amount + cost)
+                }),
+                status: "체결",
+            }
+        })
+        .collect()
+}
+
 /// 날짜당 파일 하나. 같은 날짜를 다시 저장하면 덮어쓴다.
 pub fn save_day(dir: &Path, r: &DayRecord) -> anyhow::Result<()> {
     write_json_atomic(&dir.join("journal").join(format!("{}.json", r.date)), r)
@@ -64,11 +143,15 @@ pub fn load_day(dir: &Path, date: NaiveDate) -> anyhow::Result<Option<DayRecord>
 /// 같은 날 엔진이 다시 돌았을 때 앞 기록에 뒤 실행을 더한다. 오전 판단·계획·정오 기록은 앞 것을, 체결·손익은 합친다.
 pub fn merge_same_day(prev: DayRecord, next: DayRecord) -> DayRecord {
     let mut fills = prev.fills;
+    let fill_offset = fills.len();
     fills.extend(next.fills);
+    let mut carry_fill_costs = prev.carry_fill_costs;
+    carry_fill_costs.extend(next.carry_fill_costs.into_iter().map(|(i, price)| (i + fill_offset, price)));
     let mut manual_resumes = prev.manual_resumes;
     manual_resumes.extend(next.manual_resumes);
     DayRecord {
         fills,
+        carry_fill_costs,
         manual_resumes,
         exit_reason: prev.exit_reason.or(next.exit_reason),
         realized_pnl_krw: prev.realized_pnl_krw + next.realized_pnl_krw,
@@ -85,7 +168,7 @@ pub fn merge_same_day(prev: DayRecord, next: DayRecord) -> DayRecord {
     }
 }
 
-pub fn load_all(dir: &Path) -> anyhow::Result<Vec<DayRecord>> {
+fn journal_paths(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let day_dir = dir.join("journal");
     let mut paths: Vec<_> = match std::fs::read_dir(&day_dir) {
         Ok(rd) => rd.collect::<Result<Vec<_>, _>>()?.into_iter().map(|e| e.path()).collect(),
@@ -93,8 +176,12 @@ pub fn load_all(dir: &Path) -> anyhow::Result<Vec<DayRecord>> {
         Err(e) => return Err(e.into()),
     };
     paths.retain(|p| p.extension().is_some_and(|x| x == "json"));
+    Ok(paths)
+}
+
+pub fn load_all(dir: &Path) -> anyhow::Result<Vec<DayRecord>> {
     let mut out = Vec::new();
-    for p in paths {
+    for p in journal_paths(dir)? {
         out.extend(read_json::<DayRecord>(&p)?);
     }
     out.sort_by_key(|r| r.date);
@@ -158,6 +245,7 @@ pub(crate) mod tests {
                 budget_krw: 1_000_000,
             },
             fills: vec![],
+            carry_fill_costs: BTreeMap::new(),
             exit_reason: None,
             realized_pnl_krw: 10_000.0,
             carryover_pnl_krw: 0.0,
@@ -199,5 +287,64 @@ pub(crate) mod tests {
         assert!(load_all(&dir.path().join("none")).unwrap().is_empty());
         std::fs::write(dir.path().join("journal/2026-01-02.json"), "{bad").unwrap();
         assert!(load_all(dir.path()).is_err());
+    }
+
+    #[test]
+    fn trades_realized_pnl_with_fee() {
+        let dir = tempfile::tempdir().unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let mut day = record(date, None, vec![]);
+        day.fills = vec![
+            fill(Side::Buy, 1, 10_000.0, 0),
+            fill(Side::Buy, 3, 14_000.0, 1),
+            fill(Side::Sell, 2, 15_000.0, 2),
+        ];
+        save_day(dir.path(), &day).unwrap();
+        day.date = date.pred_opt().unwrap();
+        save_day(dir.path(), &day).unwrap();
+
+        let rows = trades(dir.path(), date, date, 0.00015).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].at, date.and_hms_opt(10, 2, 0).unwrap());
+        assert_eq!(rows[0].amount, 30_000.0);
+        assert!((rows[0].realized_pnl.unwrap() - 3991.6).abs() < 1e-8);
+        assert_eq!(rows[1].realized_pnl, None);
+        std::fs::write(dir.path().join("journal/2026-01-01.json"), "{bad").unwrap();
+        assert!(trades(dir.path(), date, date, 0.00015).is_ok());
+        let earlier = date.pred_opt().unwrap();
+        assert!(trades(dir.path(), earlier, date, 0.00015).is_err());
+    }
+
+    #[test]
+    fn carry_trade_pnl_requires_recorded_entry_price() {
+        let dir = tempfile::tempdir().unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let mut day = record(date, None, vec![]);
+        day.carryover = true;
+        day.fills = vec![fill(Side::Sell, 2, 15_000.0, 0)];
+        save_day(dir.path(), &day).unwrap();
+
+        let rows = trades(dir.path(), date, date, 0.00015).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].realized_pnl, None);
+
+        let mut next = record(date, None, vec![]);
+        next.fills = vec![fill(Side::Sell, 2, 15_000.0, 1)];
+        next.carry_fill_costs.insert(0, 13_000.0);
+        save_day(dir.path(), &merge_same_day(day, next)).unwrap();
+
+        let rows = trades(dir.path(), date, date, 0.00015).unwrap();
+        assert!((rows[0].realized_pnl.unwrap() - 3991.6).abs() < 1e-8);
+        assert_eq!(rows[1].realized_pnl, None);
+    }
+
+    fn fill(side: Side, qty: u64, price: f64, minute: u32) -> Fill {
+        Fill {
+            side,
+            code: "069500".into(),
+            qty,
+            price,
+            time: NaiveTime::from_hms_opt(10, minute, 0).unwrap(),
+        }
     }
 }

@@ -9,6 +9,8 @@ use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{self, TradingMode};
+use crate::broker::Broker;
+use crate::events::Level;
 use crate::kis::KisClient;
 use crate::runtime::{self, ContextWrite, Request, RuntimeView};
 use crate::storage::{data_dir, engine_dir, engine_dir_in};
@@ -32,7 +34,10 @@ pub fn log_prefix() -> &'static str {
 
 /// 엔진 알림. 본문과 로그 모두 `[모의]`/`[실전]`으로 시작한다.
 pub fn notify(app: &AppHandle, mode: TradingMode, msg: &str) {
-    ENGINE.sync_scope(prefix(mode), || log::warn!("notify: {msg}"));
+    ENGINE.sync_scope(prefix(mode), || {
+        log::warn!("notify: {msg}");
+        runtime::record_event(&engine_dir(mode), Level::Info, "Trading Engine", "알림", Some(msg.into()));
+    });
     let body = format!("{} {msg}", prefix(mode));
     if let Err(e) = app.notification().builder().title("Stock Daytrader").body(body).show() {
         log::error!("notification failed: {e}");
@@ -238,9 +243,18 @@ pub async fn launch_kis(
         use std::time::Duration;
         KisClient::from_keyring(mode, &edir, Duration::from_millis(s.kis_min_interval_ms), s.kis_rate_limit_retries, Duration::from_millis(s.kis_rate_limit_backoff_ms))
     });
-    let fail = |e: &anyhow::Error| notify(&app, mode, &format!("자동매매가 시작되지 않았습니다(설정 또는 KIS 자격증명 확인): {e:#}"));
+    let fail = |e: &anyhow::Error| {
+        runtime::record_event(&edir, Level::Error, "Broker API", "KIS 초기 연결 실패", Some(format!("{e:#}")));
+        notify(&app, mode, &format!("자동매매가 시작되지 않았습니다(설정 또는 KIS 자격증명 확인): {e:#}"));
+    };
     let kis = built.inspect_err(fail)?;
-    kis.check_connection().await.inspect_err(fail)?;
+    ENGINE.scope(prefix(mode), kis.check_connection()).await.inspect_err(fail)?;
+    runtime::record_event(&edir, Level::Info, "Broker API", "KIS 인증 확인", None);
+    {
+        let mut view = view.lock().unwrap();
+        view.api_latency_ms = kis.api_latency_ms();
+        view.broker_ok = view.api_latency_ms.map(|_| true);
+    }
     let may_write = move |kind| shared.lock().unwrap().may_write(mode, kind);
     Ok(ENGINE.scope(prefix(mode), runtime::run(app, kis, mode, edir, dir, view, rx, may_write)))
 }

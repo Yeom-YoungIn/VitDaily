@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use crate::broker::{Broker, Fill, Position, Rejected, Side};
+use crate::broker::{Balance, Broker, Fill, Position, Rejected, Side};
 use crate::clock::{is_weekend, now_kst};
 use crate::config::TradingMode;
 use crate::strategy::Bar;
@@ -22,6 +23,7 @@ const PAPER_URL: &str = "https://openapivts.koreainvestment.com:29443";
 const KOSPI200: &str = "2001";
 /// 연속조회가 끝나지 않으면 실패로 본다(무한 루프 방지).
 const MAX_PAGES: usize = 20;
+const NO_LATENCY: u64 = u64::MAX;
 pub const KEYRING_SERVICE: &str = "stock-daytrader";
 pub const KEY_FIELDS: [&str; 3] = ["app_key", "app_secret", "account_no"];
 
@@ -81,6 +83,7 @@ pub struct KisClient {
     rate_limit_retries: u32,
     rate_limit_backoff: Duration,
     last_call: Mutex<Option<Instant>>,
+    last_latency_ms: AtomicU64,
 }
 
 impl KisClient {
@@ -112,6 +115,7 @@ impl KisClient {
             rate_limit_retries,
             rate_limit_backoff,
             last_call: Mutex::new(None),
+            last_latency_ms: AtomicU64::new(NO_LATENCY),
         })
     }
 
@@ -159,6 +163,10 @@ impl KisClient {
         *last = Some(Instant::now());
     }
 
+    fn record_api_latency(&self, start: Instant) {
+        self.last_latency_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
     /// 토큰은 발급 빈도 제한이 있어 만료 10분 전까지 파일 캐시를 재사용한다.
     async fn token(&self) -> anyhow::Result<String> {
         let mut slot = self.token.lock().await;
@@ -173,6 +181,7 @@ impl KisClient {
             return Ok(t.access_token.clone());
         }
         self.throttle().await;
+        let start = Instant::now();
         let res = self
             .http
             .post(format!("{}/oauth2/tokenP", self.base()))
@@ -182,6 +191,9 @@ impl KisClient {
         let status = res.status();
         let body: Value = serde_json::from_str(&res.text().await?).with_context(|| format!("token HTTP {status}"))?;
         let t = parse_token(&body, self.mode).with_context(|| format!("token HTTP {status}"))?;
+        if status.is_success() {
+            self.record_api_latency(start);
+        }
         write_secret_json(&self.token_path, &t)?;
         log::info!("KIS token issued, expires {}", t.expires_at);
         *slot = Some(t.clone());
@@ -209,16 +221,21 @@ impl KisClient {
         let headers = self.headers(tr_id, tr_cont).await?;
         for attempt in 0.. {
             self.throttle().await;
-            let res = self.http.get(format!("{base}{path}")).headers(headers.clone()).query(query).send().await?;
+            let start = Instant::now();
+            let res = self.http.get(format!("{base}{path}")).headers(headers.clone()).query(query).send().await
+                .map_err(reqwest::Error::without_url).with_context(|| format!("KIS {tr_id} {path}"))?;
             let status = res.status();
             let next = res.headers().get("tr_cont").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-            let text = res.text().await?;
+            let text = res.text().await.map_err(reqwest::Error::without_url)
+                .with_context(|| format!("KIS {tr_id} {path}"))?;
             if attempt < self.rate_limit_retries && is_rate_limited(&text) {
                 log::warn!("{tr_id} 초당 호출 한도 초과, {}ms 후 재시도 ({}/{})", self.rate_limit_backoff.as_millis(), attempt + 1, self.rate_limit_retries);
                 tokio::time::sleep(self.rate_limit_backoff).await;
                 continue;
             }
-            return Ok((parse_response(status, &text, tr_id)?, next));
+            let body = parse_response(status, &text, tr_id)?;
+            self.record_api_latency(start);
+            return Ok((body, next));
         }
         unreachable!()
     }
@@ -226,9 +243,12 @@ impl KisClient {
     async fn post(&self, path: &str, tr_id: &str, body: Value) -> anyhow::Result<Value> {
         let headers = self.headers(tr_id, "").await?;
         self.throttle().await;
+        let start = Instant::now();
         let res = self.http.post(format!("{}{path}", self.base())).headers(headers).json(&body).send().await?;
         let status = res.status();
-        parse_response(status, &res.text().await?, tr_id)
+        let body = parse_response(status, &res.text().await?, tr_id)?;
+        self.record_api_latency(start);
+        Ok(body)
     }
 
     /// 연속조회(tr_cont M/F → 다음 요청 N, CTX_AREA_*100 전달)를 끝까지 따라간다.
@@ -365,25 +385,13 @@ impl Broker for KisClient {
         Ok(())
     }
 
-    async fn positions(&self) -> anyhow::Result<Vec<Position>> {
-        let mut out: Vec<Position> = Vec::new();
-        for page in self.balance_pages().await? {
-            for p in parse_balance(&page)?.0 {
-                match out.iter_mut().find(|o| o.code == p.code) {
-                    Some(o) => {
-                        o.avg_price = (o.avg_price * o.qty as f64 + p.avg_price * p.qty as f64) / (o.qty + p.qty) as f64;
-                        o.qty += p.qty;
-                    }
-                    None => out.push(p),
-                }
-            }
-        }
-        Ok(out)
+    async fn balance(&self) -> anyhow::Result<Balance> {
+        parse_balance(&self.balance_pages().await?)
     }
 
-    async fn account_value_krw(&self) -> anyhow::Result<f64> {
-        let pages = self.balance_pages().await?;
-        Ok(parse_balance(pages.first().ok_or_else(|| anyhow!("empty balance"))?)?.1)
+    fn api_latency_ms(&self) -> Option<u64> {
+        let ms = self.last_latency_ms.load(Ordering::Relaxed);
+        (ms != NO_LATENCY).then_some(ms)
     }
 
     async fn today_fills(&self) -> anyhow::Result<Vec<Fill>> {
@@ -501,18 +509,43 @@ pub(crate) fn parse_token(v: &Value, mode: TradingMode) -> anyhow::Result<Token>
     })
 }
 
-/// (보유수량 > 0인 종목, 총평가금액 = 유가 평가액 + D+2 예수금)
-pub(crate) fn parse_balance(v: &Value) -> anyhow::Result<(Vec<Position>, f64)> {
-    check(v)?;
-    let mut positions = Vec::new();
-    for r in rows(v, "output1")? {
-        let q = qty(r, "hldg_qty")?;
-        if q > 0 {
-            positions.push(Position { code: str_field(r, "pdno")?.to_string(), qty: q, avg_price: num(r, "pchs_avg_pric")? });
+/// 대출일별 잔고 행은 종목별로 합산하고 계좌 합계는 첫 페이지에서 읽는다.
+fn parse_balance(pages: &[Value]) -> anyhow::Result<Balance> {
+    let first = pages.first().ok_or_else(|| anyhow!("empty balance"))?;
+    let mut positions: Vec<Position> = Vec::new();
+    for page in pages {
+        check(page)?;
+        for row in rows(page, "output1")? {
+            let qty = qty(row, "hldg_qty")?;
+            if qty == 0 {
+                continue;
+            }
+            let code = str_field(row, "pdno")?;
+            let avg_price = num(row, "pchs_avg_pric")?;
+            let eval_krw = num(row, "evlu_amt")?;
+            if let Some(position) = positions.iter_mut().find(|p| p.code == code) {
+                let cost = position.avg_price * position.qty as f64 + avg_price * qty as f64;
+                position.qty += qty;
+                position.avg_price = cost / position.qty as f64;
+                position.eval_krw += eval_krw;
+            } else {
+                positions.push(Position {
+                    code: code.to_string(),
+                    name: str_field(row, "prdt_name")?.to_string(),
+                    qty,
+                    avg_price,
+                    current_price: num(row, "prpr")?,
+                    eval_krw,
+                });
+            }
         }
     }
-    let summary = rows(v, "output2")?.first().ok_or_else(|| anyhow!("empty output2"))?;
-    Ok((positions, num(summary, "tot_evlu_amt")?))
+    let summary = rows(first, "output2")?.first().ok_or_else(|| anyhow!("empty output2"))?;
+    Ok(Balance {
+        positions,
+        cash_krw: num(summary, "dnca_tot_amt")?,
+        total_eval_krw: num(summary, "tot_evlu_amt")?,
+    })
 }
 
 pub(crate) fn parse_order(v: &Value) -> anyhow::Result<String> {
@@ -602,13 +635,25 @@ mod tests {
 
     #[test]
     fn kis_parses_balance_fixture() {
-        let (positions, total) = parse_balance(&fixture("balance.json")).unwrap();
-        assert_eq!(positions, vec![Position { code: "122630".into(), qty: 100, avg_price: 10_050.0 }]);
-        assert_eq!(total, 1_356_455.0);
+        let balance = parse_balance(&[fixture("balance.json")]).unwrap();
+        assert_eq!(balance.positions.len(), 1);
+        let position = &balance.positions[0];
+        assert_eq!((position.code.as_str(), position.qty, position.avg_price), ("122630", 100, 10_050.0));
+        assert_eq!(balance.total_eval_krw, 1_356_455.0);
 
-        let err = parse_balance(&fixture("error.json")).unwrap_err();
+        let err = parse_balance(&[fixture("error.json")]).unwrap_err();
         assert!(format!("{err:#}").contains("원장에서 허용 가능한 초당 거래건수를 초과하였습니다."), "{err:#}");
         assert!(err.downcast_ref::<Rejected>().is_some(), "rt_cd 실패는 확실한 거부다");
+    }
+
+    #[test]
+    fn parse_balance_reads_name_price_eval() {
+        let balance = parse_balance(&[fixture("balance.json")]).unwrap();
+        let position = &balance.positions[0];
+        assert_eq!(position.name, "KODEX 레버리지");
+        assert_eq!(position.current_price, 10_100.0);
+        assert_eq!(position.eval_krw, 1_010_000.0);
+        assert_eq!(balance.cash_krw, 400_000.0);
     }
 
     #[test]
