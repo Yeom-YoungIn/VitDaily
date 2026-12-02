@@ -47,8 +47,16 @@ pub struct Judgment {
 }
 
 pub fn load_judgments(dir: &Path, date: NaiveDate, deadline: DateTime<FixedOffset>) -> Vec<Judgment> {
-    let day_dir = dir.join("judgments").join(date.to_string());
-    let Ok(entries) = std::fs::read_dir(&day_dir) else {
+    load_from(&dir.join("judgments").join(date.to_string()), date, deadline)
+}
+
+/// 정오 재판단: `judgments/<date>/midday/`를 오전과 같은 규칙으로 읽는다.
+pub fn load_midday_judgments(dir: &Path, date: NaiveDate, deadline: DateTime<FixedOffset>) -> Vec<Judgment> {
+    load_from(&dir.join("judgments").join(date.to_string()).join("midday"), date, deadline)
+}
+
+fn load_from(day_dir: &Path, date: NaiveDate, deadline: DateTime<FixedOffset>) -> Vec<Judgment> {
+    let Ok(entries) = std::fs::read_dir(day_dir) else {
         return Vec::new();
     };
     let mut paths: Vec<_> = entries
@@ -121,6 +129,22 @@ mod tests {
         let v = load_judgments(root.path(), date, dl);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].regime, Some(Regime::Up));
+    }
+
+    #[test]
+    fn midday_judgments_load_from_subdir_with_deadline() {
+        let (root, d, date, _) = setup();
+        let m = d.join("midday");
+        fs::create_dir_all(&m).unwrap();
+        let dl = DateTime::parse_from_rfc3339("2026-12-02T12:45:00+09:00").unwrap();
+        fs::write(m.join("ok.json"), json("ok", "ok", r#""down""#, "2026-12-02T12:44:00+09:00")).unwrap();
+        fs::write(m.join("late.json"), json("late", "ok", r#""up""#, "2026-12-02T12:46:00+09:00")).unwrap();
+        fs::write(d.join("morning.json"), json("morning", "ok", r#""up""#, "2026-12-02T08:30:00+09:00")).unwrap();
+        let v = load_midday_judgments(root.path(), date, dl);
+        assert_eq!(v.iter().map(|j| j.model_id.as_str()).collect::<Vec<_>>(), ["ok"]);
+        // 오전 로더는 midday 디렉터리를 건너뛴다.
+        let am = load_judgments(root.path(), date, dl);
+        assert_eq!(am.iter().map(|j| j.model_id.as_str()).collect::<Vec<_>>(), ["morning"]);
     }
 
     #[test]

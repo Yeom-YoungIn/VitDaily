@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ContextSettings;
 use crate::journal::{to_scored, DayRecord};
-use crate::judgment::{Indicators, Regime};
+use crate::broker::Fill;
+use crate::judgment::{Indicators, Judgment, Regime};
+use crate::risk::ExitReason;
 use crate::scoring::rolling_scores;
 use crate::storage::write_json_atomic;
 use crate::vote::{Decision, RestReason};
@@ -103,6 +105,48 @@ pub fn write_latest(dir: &Path, c: &ContextFile) -> anyhow::Result<()> {
     write_json_atomic(&dir.join("context").join("latest.json"), c)
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MorningSummary {
+    pub decision_label: String,
+    pub judgments: Vec<Judgment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PositionView {
+    pub code: String,
+    pub qty: u64,
+    pub avg_price: f64,
+    pub unrealized_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarketNow {
+    pub index: Option<f64>,
+    pub index_vs_open_pct: Option<f64>,
+    pub instrument_code: Option<String>,
+    pub instrument_price: Option<f64>,
+    pub instrument_vs_open_pct: Option<f64>,
+}
+
+/// 정오 재판단 모델에게 주는 오전 결과와 장중 상황.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MiddayContext {
+    pub schema_version: u32,
+    pub date: NaiveDate,
+    pub generated_at: DateTime<FixedOffset>,
+    pub morning: MorningSummary,
+    pub position: Option<PositionView>,
+    pub fills: Vec<Fill>,
+    pub realized_pnl_krw: f64,
+    pub entries_used: u32,
+    pub ended: Option<ExitReason>,
+    pub market_now: MarketNow,
+}
+
+pub fn write_midday(dir: &Path, c: &MiddayContext) -> anyhow::Result<()> {
+    write_json_atomic(&dir.join("context").join("midday.json"), c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +154,26 @@ mod tests {
 
     fn now() -> DateTime<FixedOffset> {
         DateTime::parse_from_rfc3339("2026-06-01T16:00:00+09:00").unwrap()
+    }
+
+    #[test]
+    fn midday_context_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = MiddayContext {
+            schema_version: 1,
+            date: NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+            generated_at: DateTime::parse_from_rfc3339("2026-12-02T12:00:00+09:00").unwrap(),
+            morning: MorningSummary { decision_label: "상승 거래".into(), judgments: vec![] },
+            position: Some(PositionView { code: "122630".into(), qty: 10, avg_price: 1000.0, unrealized_pct: None }),
+            fills: vec![],
+            realized_pnl_krw: -1500.0,
+            entries_used: 1,
+            ended: Some(ExitReason::PerTradeStop),
+            market_now: MarketNow { index: Some(350.1), index_vs_open_pct: None, instrument_code: None, instrument_price: None, instrument_vs_open_pct: Some(-0.4) },
+        };
+        write_midday(dir.path(), &c).unwrap();
+        let back: MiddayContext = crate::storage::read_json(&dir.path().join("context/midday.json")).unwrap().unwrap();
+        assert_eq!(back, c);
     }
 
     #[test]

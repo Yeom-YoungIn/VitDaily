@@ -19,6 +19,24 @@ pub struct Times {
     pub invalidation_until: String,
     pub force_close: String,
     pub day_close: String,
+    #[serde(default = "default_midday_context")]
+    pub midday_context: String,
+    #[serde(default = "default_midday_deadline")]
+    pub midday_deadline: String,
+    #[serde(default = "default_midday_plan")]
+    pub midday_plan: String,
+}
+
+fn default_midday_context() -> String {
+    "12:00".into()
+}
+
+fn default_midday_deadline() -> String {
+    "12:45".into()
+}
+
+fn default_midday_plan() -> String {
+    "12:50".into()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +135,9 @@ impl Default for Settings {
                 invalidation_until: s("10:00"),
                 force_close: s("15:15"),
                 day_close: s("15:30"),
+                midday_context: s("12:00"),
+                midday_deadline: s("12:45"),
+                midday_plan: s("12:50"),
             },
             vote: VoteSettings { window_days: 20, top_k: 3, min_share: 0.6, use_confidence: false },
             scoring: ScoringSettings { regime_threshold_pct: 0.5 },
@@ -182,6 +203,19 @@ pub fn save_state(dir: &Path, s: &RuntimeState) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_without_midday_fields_load_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        let times = v["times"].as_object_mut().unwrap();
+        for k in ["midday_context", "midday_deadline", "midday_plan"] {
+            times.remove(k);
+        }
+        std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
+        let s = load_settings(dir.path()).unwrap();
+        assert_eq!((s.times.midday_context.as_str(), s.times.midday_deadline.as_str(), s.times.midday_plan.as_str()), ("12:00", "12:45", "12:50"));
+    }
 
     #[test]
     fn settings_roundtrip_keeps_defaults() {
