@@ -79,6 +79,8 @@ pub struct KisClient {
     http: reqwest::Client,
     token: Mutex<Option<Token>>,
     token_path: PathBuf,
+    /// 엔진 폴더. 이벤트 로그(events.jsonl)를 여기에 쓴다.
+    events_dir: PathBuf,
     min_interval: Duration,
     rate_limit_retries: u32,
     rate_limit_backoff: Duration,
@@ -111,6 +113,7 @@ impl KisClient {
             http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?,
             token: Mutex::new(None),
             token_path: data_dir.join("kis_token.json"),
+            events_dir: data_dir.to_path_buf(),
             min_interval,
             rate_limit_retries,
             rate_limit_backoff,
@@ -217,6 +220,12 @@ impl KisClient {
         Ok(h)
     }
 
+    fn note_rate_limited(&self, tr_id: &str, attempt: u32) {
+        let msg = format!("{tr_id} 초당 호출 한도 초과, {}ms 후 재시도 ({}/{})", self.rate_limit_backoff.as_millis(), attempt + 1, self.rate_limit_retries);
+        log::warn!("{msg}");
+        crate::runtime::record_event(&self.events_dir, crate::events::Level::Warn, "Broker API", &msg, None);
+    }
+
     async fn get(&self, base: &str, path: &str, tr_id: &str, query: &[(&str, String)], tr_cont: &str) -> anyhow::Result<(Value, String)> {
         let headers = self.headers(tr_id, tr_cont).await?;
         for attempt in 0.. {
@@ -229,7 +238,7 @@ impl KisClient {
             let text = res.text().await.map_err(reqwest::Error::without_url)
                 .with_context(|| format!("KIS {tr_id} {path}"))?;
             if attempt < self.rate_limit_retries && is_rate_limited(&text) {
-                log::warn!("{tr_id} 초당 호출 한도 초과, {}ms 후 재시도 ({}/{})", self.rate_limit_backoff.as_millis(), attempt + 1, self.rate_limit_retries);
+                self.note_rate_limited(tr_id, attempt);
                 tokio::time::sleep(self.rate_limit_backoff).await;
                 continue;
             }
@@ -703,6 +712,15 @@ mod tests {
         assert!(is_rate_limited(RATE_LIMIT_BODY));
         assert!(!is_rate_limited(r#"{"rt_cd":"1","msg_cd":"EGW00123"}"#));
         assert!(!is_rate_limited("not json"));
+    }
+
+    #[test]
+    fn rate_limit_retry_is_recorded_as_warn_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = KisClient::new(TradingMode::Paper, "k".into(), "s".into(), "12345678-01".into(), dir.path(), Duration::ZERO, 3, Duration::from_millis(1500)).unwrap();
+        c.note_rate_limited("VTTC8434R", 0);
+        let log = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap_or_default();
+        assert!(log.contains(r#""level":"WARN""#) && log.contains("VTTC8434R 초당 호출 한도 초과, 1500ms 후 재시도 (1/3)"), "{log}");
     }
 
     #[test]
