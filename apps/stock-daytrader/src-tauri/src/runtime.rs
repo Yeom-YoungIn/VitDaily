@@ -87,6 +87,39 @@ pub fn midday_eligible(
     }
 }
 
+/// 대시보드 분봉 그래프의 가로 기준선
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChartLine {
+    pub label: String,
+    pub price: f64,
+}
+
+/// 오늘 받고 있는 종목의 분봉·기준선·체결. updated_at이 지금과 멀면 엔진이 멈춘 것이다.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChartView {
+    pub code: String,
+    /// 계획 종목일 때만 이름, 이월분이면 빈 값
+    pub name: String,
+    pub updated_at: NaiveTime,
+    pub bars: Vec<Bar>,
+    pub lines: Vec<ChartLine>,
+    pub fills: Vec<Fill>,
+}
+
+fn chart_lines(strategy: Option<&StrategyKind>, day_open: Option<f64>, holding: Option<&Holding>, stop_pct: f64) -> Vec<ChartLine> {
+    let line = |label: &str, price: f64| ChartLine { label: label.into(), price };
+    let mut lines = Vec::new();
+    if let (Some(StrategyKind::RangeRevert { band_pct }), Some(open)) = (strategy, day_open) {
+        lines.push(line("매수 기준", open * (1.0 - band_pct / 100.0)));
+        lines.push(line("매도 기준", open));
+    }
+    if let Some(h) = holding {
+        // risk.rs의 손절 판정과 같은 식
+        lines.push(line("손절선", h.entry_price * (100.0 - stop_pct) / 100.0));
+    }
+    lines
+}
+
 /// 화면(Task 11)이 읽는 오늘 상태
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RuntimeView {
@@ -110,6 +143,7 @@ pub struct RuntimeView {
     pub api_latency_ms: Option<u64>,
     pub broker_ok: Option<bool>,
     pub market_data_ok: Option<bool>,
+    pub chart: Option<ChartView>,
     #[serde(skip)]
     pub(crate) balance: Option<(Instant, Result<Balance, String>)>,
     #[serde(skip)]
@@ -313,6 +347,7 @@ pub async fn run<B: Broker>(
             view.last_error = None;
             view.last_error_broker = false;
             view.market_data_ok = None;
+            view.chart = None;
         }
         let now = now_kst();
         let mut date = now.date_naive();
@@ -1254,13 +1289,30 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         Ok(msg)
     }
 
+    fn chart_view(&self, now: NaiveTime) -> Option<ChartView> {
+        let code = self.feed_code.clone()?;
+        let instrument = self.session.plan().instrument.as_ref().filter(|i| i.code == code);
+        let holding = self.session.holding().filter(|(c, _)| *c == code).map(|(_, h)| h);
+        Some(ChartView {
+            name: instrument.map(|i| i.name.clone()).unwrap_or_default(),
+            // 분봉이 끊기면 엔진이 돌아도 갱신 시각이 멈춰 보이게 한다
+            updated_at: self.bars.keys().next_back().copied().unwrap_or(now),
+            bars: self.bars.values().cloned().collect(),
+            lines: chart_lines(instrument.map(|i| &i.strategy), self.session.day_open(), holding, self.settings.risk.per_trade_stop_pct),
+            fills: self.session.fills().iter().filter(|f| f.code == code).cloned().collect(),
+            code,
+        })
+    }
+
     fn update_view(&self, now: NaiveTime) {
         let plan_code = self.session.plan().instrument.as_ref().map(|i| i.code.as_str());
         let unrealized = self.unrealized_pct();
         let resume = self.resume_check(now);
         let midday_eligible = self.midday_check().is_ok();
         let record = self.view_record();
+        let chart = self.chart_view(now);
         let mut v = self.view.lock().unwrap();
+        v.chart = chart;
         v.api_latency_ms = self.broker.api_latency_ms();
         v.day_record = Some(record);
         v.midday_eligible = midday_eligible;
@@ -1539,6 +1591,33 @@ mod tests {
         assert_eq!(live.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(15, 15))], "모의 중지가 실전에 닿지 않는다");
         assert_eq!(config::load_state(paper.dir.path()).unwrap().stopped_on, Some(date()));
         assert_eq!(config::load_state(live.dir.path()).unwrap().stopped_on, None);
+    }
+
+    #[test]
+    fn chart_lines_follow_strategy_and_holding() {
+        let rr = StrategyKind::RangeRevert { band_pct: 0.3 };
+        let line = |l: &str, p: f64| ChartLine { label: l.into(), price: p };
+        assert_eq!(chart_lines(Some(&rr), Some(10_000.0), None, 1.5), vec![line("매수 기준", 9_970.0), line("매도 기준", 10_000.0)]);
+        let h = Holding { entry_price: 10_000.0, qty: 1 };
+        assert_eq!(chart_lines(Some(&StrategyKind::OpenEntry), None, Some(&h), 1.5), vec![line("손절선", 9_850.0)]);
+    }
+
+    #[test]
+    fn day_view_carries_minute_chart() {
+        let day = Day::new();
+        day.run();
+        let chart = day.view.lock().unwrap().chart.clone().expect("chart");
+        assert_eq!((chart.code.as_str(), chart.name.as_str()), ("122630", "KODEX 레버리지"));
+        assert!(!chart.bars.is_empty());
+        assert_eq!(chart.fills.iter().map(|f| f.side).collect::<Vec<_>>(), [Side::Buy, Side::Sell]);
+    }
+
+    #[test]
+    fn chart_updated_at_is_last_bar_time() {
+        let day = Day::new();
+        day.broker.bars.lock().unwrap().retain(|b| b.time <= t(10, 0));
+        day.run();
+        assert_eq!(day.view.lock().unwrap().chart.as_ref().map(|c| c.updated_at), Some(t(10, 0)), "분봉이 끊기면 갱신 시각도 멈춘다");
     }
 
     #[test]

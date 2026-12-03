@@ -1,5 +1,5 @@
-import { kstDate, shiftDate } from "../clock";
-import type { DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Mode, PlanStep, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
+import { kstDate, kstTime, shiftDate } from "../clock";
+import type { ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Mode, PlanStep, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
 
 let settings: Settings = {
   mode: "Paper",
@@ -109,6 +109,21 @@ function steps(mode: Mode): PlanStep[] {
   ];
 }
 
+function chart(): ChartView {
+  const [hh, mm] = kstTime().split(":").map(Number);
+  const until = Math.min(Math.max(hh * 60 + mm, 9 * 60 + 30), 15 * 60 + 30);
+  const bars = Array.from({ length: until - 9 * 60 + 1 }, (_, i) => {
+    const close = Math.round((84_135 + Math.sin(i / 18) * 180 - i * 0.4) / 5) * 5;
+    const time = `${String(9 + Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00`;
+    return { time, open: close, high: close + 10, low: close - 10, close, volume: 1_000 };
+  });
+  return {
+    code: "069500", name: "KODEX 200", updated_at: bars[bars.length - 1].time, bars,
+    lines: [{ label: "매수 기준", price: 83_882.6 }, { label: "매도 기준", price: 84_135 }],
+    fills: [],
+  };
+}
+
 export const mockApi = {
   async getDashboard(mode: Mode): Promise<DashboardView> {
     const date = kstDate();
@@ -137,7 +152,7 @@ export const mockApi = {
     const month_pnl = daily_pnl.reduce((sum, day) => sum + day.pnl, 0);
     const month_return_pct = month_pnl / (total_eval_krw - month_pnl) * 100;
     return {
-      mode, running_mode: enabled ? mode : null, halted: false, last_error: null, days: [],
+      mode, running_mode: enabled ? mode : null, halted: false, last_error: null, days: [], chart: enabled ? chart() : null,
       total_value_krw: enabled ? total_eval_krw : null, month_return_pct,
       today: {
         date, status: stopped[mode] ? "종료(사용자 중지)" : "대기", can_resume: enabled && stopped[mode] && mode === "Paper",

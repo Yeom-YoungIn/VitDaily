@@ -1,5 +1,6 @@
 import { Card } from "../components/common/Card";
 import { DailyPnlChart } from "../components/dashboard/DailyPnlChart";
+import { MinuteChart } from "../components/dashboard/MinuteChart";
 import { MetricCards } from "../components/dashboard/MetricCards";
 import { RecentTrades } from "../components/dashboard/RecentTrades";
 import { TodayTrades } from "../components/dashboard/TodayTrades";
@@ -28,6 +29,7 @@ export default function Dashboard({ dashboard, error }: { dashboard: DashboardVi
       {detail && <p className="notice notice-error dashboard-error" role="alert">{detail}</p>}
       <MetricCards metrics={dashboard.metrics} running={dashboard.running_mode !== null} />
       <div className="dashboard-panels">
+        <MinuteChart chart={dashboard.chart} />
         <TradingPlan steps={dashboard.plan_steps} today={dashboard.today} />
         <DailyPnlChart rows={dashboard.daily_pnl} />
         <TodayTrades trades={dashboard.today_trades} />

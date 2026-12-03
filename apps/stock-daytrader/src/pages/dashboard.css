@@ -5,8 +5,18 @@
 .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
 .dashboard-panels {
   grid-template-columns: minmax(0, 0.97fr) minmax(0, 0.48fr) minmax(0, 0.97fr);
-  grid-template-areas: "pnl pnl plan" "today recent recent";
+  grid-template-areas: "minute minute minute" "pnl pnl plan" "today recent recent";
 }
+.dashboard-minute { grid-area: minute; display: flex; flex-direction: column; }
+.dashboard-minute-chart { margin-block-start: 12px; }
+.minute-price { fill: none; stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.minute-gain { stroke: var(--gain); }
+.minute-loss { stroke: var(--loss); }
+.minute-neutral { stroke: var(--secondary); }
+.minute-threshold line { stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; }
+.minute-buy line { stroke: var(--gain); }
+.minute-sell line { stroke: var(--loss); }
+.minute-stop line { stroke: var(--secondary); }
 .dashboard-plan { grid-area: plan; }
 .dashboard-pnl { grid-area: pnl; }
 .dashboard-today { grid-area: today; }
@@ -151,10 +161,10 @@
 }
 
 @media (max-width: 1050px) {
-  .dashboard-panels { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: "pnl plan" "today recent"; }
+  .dashboard-panels { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: "minute minute" "pnl plan" "today recent"; }
 }
 @media (max-width: 720px) {
-  .dashboard-panels { grid-template-columns: minmax(0, 1fr); grid-template-areas: "plan" "pnl" "today" "recent"; }
+  .dashboard-panels { grid-template-columns: minmax(0, 1fr); grid-template-areas: "minute" "plan" "pnl" "today" "recent"; }
   .dashboard-card-heading { gap: 5px; }
   .dashboard-daily-chart { margin-block-start: 22px; }
   .dashboard-daily-chart text { font-size: 17px; }

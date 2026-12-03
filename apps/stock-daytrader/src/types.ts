@@ -22,8 +22,19 @@ export interface TodayView {
   resume_block: string | null;
 }
 export interface DayRow { date: string; pnl_pct: number | null; label: string; hit: boolean | null; exit_reason: string | null }
+export interface ChartView {
+  code: string;
+  name: string;
+  /** "HH:MM:SS" */
+  updated_at: string;
+  bars: { time: string; open: number; high: number; low: number; close: number; volume: number }[];
+  lines: { label: string; price: number }[];
+  fills: { side: "Buy" | "Sell"; code: string; qty: number; price: number; time: string }[];
+}
+
 export interface DashboardView {
   mode: Mode;
+  chart: ChartView | null;
   running_mode: Mode | null;
   total_value_krw: number | null;
   month_return_pct: number | null;

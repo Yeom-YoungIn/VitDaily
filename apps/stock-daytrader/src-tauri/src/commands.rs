@@ -59,6 +59,7 @@ pub struct DashboardView {
     pub today: Option<TodayView>,
     pub days: Vec<DayRow>,
     pub last_error: Option<String>,
+    pub chart: Option<crate::runtime::ChartView>,
 }
 
 fn day_pnl_krw(r: &DayRecord) -> f64 {
@@ -144,7 +145,7 @@ pub fn get_dashboard(mode: TradingMode, engines: State<Shared>) -> Result<Dashbo
     };
     let view = handle.as_ref().map(|h| h.view.clone()).unwrap_or_default();
     let running_mode = matches!(status, EngineStatus::Running | EngineStatus::Stopping).then_some(mode);
-    let (last_error, broker_ok, live_day, balance) = {
+    let (last_error, broker_ok, live_day, balance, chart) = {
         let mut view = view.lock().unwrap();
         let balance = view.cached_balance().and_then(|value| value.as_ref().ok()).cloned();
         if let Some(handle) = handle.filter(|_| status == EngineStatus::Running) {
@@ -152,7 +153,8 @@ pub fn get_dashboard(mode: TradingMode, engines: State<Shared>) -> Result<Dashbo
                 view.balance_refresh_pending = handle.requests.send(Request::Balance(None)).is_ok();
             }
         }
-        (view.last_error.clone(), view.broker_ok, view.day_record.clone(), balance)
+        let chart = view.chart.clone().filter(|_| status == EngineStatus::Running);
+        (view.last_error.clone(), view.broker_ok, view.day_record.clone(), balance, chart)
     };
     let edir = engine_dir(mode);
     let state = config::load_state(&edir).map_err(err)?;
@@ -183,6 +185,7 @@ pub fn get_dashboard(mode: TradingMode, engines: State<Shared>) -> Result<Dashbo
         today: build_today(&dir, &settings, &view, today),
         days: dashboard_rows_from_journal(&records),
         last_error,
+        chart,
     })
 }
 
