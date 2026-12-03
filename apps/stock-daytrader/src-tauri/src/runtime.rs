@@ -96,6 +96,11 @@ pub struct RuntimeView {
     pub status: String,
     pub unrealized_pct: Option<f64>,
     pub last_error: Option<String>,
+    /// last_error가 브로커·시세 조회 오류면 true. 그런 오류 없이 틱을 마치면 지운다.
+    #[serde(skip)]
+    pub(crate) last_error_broker: bool,
+    #[serde(skip)]
+    pub(crate) broker_errors: u64,
     /// 오후 계획(정오 재판단·수동 재개) 요약
     pub afternoon: Option<String>,
     pub can_resume: bool,
@@ -306,6 +311,7 @@ pub async fn run<B: Broker>(
         {
             let mut view = view.lock().unwrap();
             view.last_error = None;
+            view.last_error_broker = false;
             view.market_data_ok = None;
         }
         let now = now_kst();
@@ -540,7 +546,13 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
             break;
         }
         if t >= market_open() {
+            let before = view.lock().unwrap().broker_errors;
             day.tick(t).await;
+            let mut v = view.lock().unwrap();
+            if v.last_error_broker && v.broker_errors == before {
+                v.last_error = None;
+                v.last_error_broker = false;
+            }
         }
         if day.shutting_down && day.flat().await {
             day.closed_early = true;
@@ -802,8 +814,10 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         record_event(self.dir, Level::Error, service, &msg, None);
         let mut view = self.view.lock().unwrap();
         view.last_error = Some(msg);
-        if matches!(service, "Broker API" | "Market Data") {
+        view.last_error_broker = matches!(service, "Broker API" | "Market Data");
+        if view.last_error_broker {
             view.broker_ok = Some(false);
+            view.broker_errors += 1;
         }
     }
 
@@ -1425,6 +1439,7 @@ mod tests {
         broker: FakeBroker,
         settings: Settings,
         notes: Mutex<Vec<String>>,
+        view: Mutex<RuntimeView>,
         /// 컨텍스트를 쓰는 기준 엔진인지
         base: bool,
     }
@@ -1437,7 +1452,7 @@ mod tests {
                 write_json_atomic(&p, &judgment(date(), m, Regime::Up)).unwrap();
             }
             let settings = Settings { daily_budget_krw: 1_000_000, ..Settings::default() };
-            Day { dir, broker: FakeBroker::new(flat(10_000.0), flat(1000.0), 10_000_000.0), settings, notes: Mutex::new(vec![]), base: true }
+            Day { dir, broker: FakeBroker::new(flat(10_000.0), flat(1000.0), 10_000_000.0), settings, notes: Mutex::new(vec![]), view: Mutex::new(RuntimeView::default()), base: true }
         }
 
         fn run(&self) {
@@ -1469,7 +1484,7 @@ mod tests {
 
         /// 틱마다 `at_tick`을 부른 뒤 그 틱을 돌린다. 요청은 `rx`로 받는다.
         fn run_on(&self, rx: &mut mpsc::UnboundedReceiver<Request>, mut at_tick: impl FnMut(NaiveTime) + Send) -> bool {
-            let view = Mutex::new(RuntimeView::default());
+            let view = &self.view;
             let notify = |m: &str| self.notes.lock().unwrap().push(m.to_string());
             let ticks = day_ticks().into_iter().inspect(|n| {
                 *self.broker.now.lock().unwrap() = Some(*n);
@@ -1477,7 +1492,7 @@ mod tests {
             });
             let base = |_| self.base;
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, rx, &view, &notify, &base))
+            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, rx, view, &notify, &base))
                 .unwrap()
         }
 
@@ -1524,6 +1539,19 @@ mod tests {
         assert_eq!(live.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(15, 15))], "모의 중지가 실전에 닿지 않는다");
         assert_eq!(config::load_state(paper.dir.path()).unwrap().stopped_on, Some(date()));
         assert_eq!(config::load_state(live.dir.path()).unwrap().stopped_on, None);
+    }
+
+    #[test]
+    fn broker_error_banner_clears_after_clean_tick() {
+        let day = Day::new();
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        day.run_on(&mut rx, |n| if n == t(10, 0) { day.broker.fail_next_fills.store(1, std::sync::atomic::Ordering::SeqCst) });
+        assert_eq!(day.view.lock().unwrap().last_error, None, "다음 틱이 성공하면 체결 조회 실패를 지운다");
+
+        let failed = Day::new();
+        failed.broker.fail_next_sells.store(1, std::sync::atomic::Ordering::SeqCst);
+        failed.run();
+        assert!(failed.view.lock().unwrap().last_error.as_deref().is_some_and(|e| e.starts_with("주문 실패")), "주문 실패는 브로커 조회가 성공해도 남긴다");
     }
 
     #[test]
