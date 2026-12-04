@@ -29,13 +29,18 @@
   --blue-3: #c3dbfe;
   /* 다크 모드 이전 라이트 색을 그대로 지키려고 둔 컴포넌트 전용 값. */
   --tab-hover: #dce1e7;
-  --pill-info-text: #1759b8;
-  --pill-info-soft: #e5f0ff;
+  --info-text: #1759b8;
+  --info-soft: #e5f0ff;
   --pill-warn-text: #89530b;
   --pill-warn-soft: #fff2d9;
   --pill-error-text: #b32536;
   --pill-error-soft: #ffedef;
   --composition-light: #b5d2fc;
+  --chip-hover: #e8ecf1;
+  --pill-success-soft: #e3f7ef;
+  --market-tab-line: #dfe3e8;
+  --example-bg: #eef1f4;
+  --example-text: #5c6876;
   --backdrop: rgb(25 31 40 / 46%);
   color-scheme: light;
   --space: 16px;
@@ -74,13 +79,18 @@
   --blue-2: #3b67ad;
   --blue-3: #2c4d82;
   --tab-hover: #2c323b;
-  --pill-info-text: #6ea8ff;
-  --pill-info-soft: #1e2f4a;
+  --info-text: #6ea8ff;
+  --info-soft: #1e2f4a;
   --pill-warn-text: #e0b25a;
   --pill-warn-soft: #3d321c;
   --pill-error-text: #ff7b86;
   --pill-error-soft: #3a2226;
   --composition-light: #3b67ad;
+  --chip-hover: #2c323b;
+  --pill-success-soft: #1c3a31;
+  --market-tab-line: #2a3038;
+  --example-bg: #2c323b;
+  --example-text: #a3acb8;
   --backdrop: rgb(0 0 0 / 60%);
   color-scheme: dark;
 }
@@ -117,13 +127,18 @@
     --blue-2: #3b67ad;
     --blue-3: #2c4d82;
     --tab-hover: #2c323b;
-    --pill-info-text: #6ea8ff;
-    --pill-info-soft: #1e2f4a;
+    --info-text: #6ea8ff;
+    --info-soft: #1e2f4a;
     --pill-warn-text: #e0b25a;
     --pill-warn-soft: #3d321c;
     --pill-error-text: #ff7b86;
     --pill-error-soft: #3a2226;
     --composition-light: #3b67ad;
+    --chip-hover: #2c323b;
+    --pill-success-soft: #1c3a31;
+    --market-tab-line: #2a3038;
+    --example-bg: #2c323b;
+    --example-text: #a3acb8;
     --backdrop: rgb(0 0 0 / 60%);
     color-scheme: dark;
   }
@@ -228,7 +243,7 @@ button:disabled { cursor: default; opacity: .55; }
 .empty-state { color: var(--secondary); text-align: center; padding: 28px 12px; overflow-wrap: anywhere; }
 .notice { padding: 10px 14px; border-radius: 10px; background: var(--primary-soft); color: var(--primary-text); overflow-wrap: anywhere; }
 .notice-error { background: var(--gain-soft); color: var(--gain-text); }
-.example-label { background: var(--hover); color: var(--tab-text); border-radius: 7px; padding: 2px 7px; font-weight: 650; }
+.example-label { background: var(--example-bg); color: var(--example-text); border-radius: 7px; padding: 2px 7px; font-weight: 650; }
 
 @media (max-width: 980px) {
   .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
