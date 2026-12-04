@@ -119,7 +119,7 @@
   .header-status { font-size: 12px; }
 }
 
-.market-tabs { display: flex; gap: 4px; margin-block-end: 14px; border-block-end: 1px solid var(--line); }
+.market-tabs { display: flex; gap: 4px; margin-block-end: 14px; border-block-end: 1px solid var(--market-tab-line); }
 .market-tabs button { padding: 8px 18px 10px; margin-block-end: -1px; border-block-end: 3px solid transparent; color: var(--tab-text); font-size: 1.05rem; font-weight: 650; }
 .market-tabs button[aria-pressed="true"] { border-block-end-color: var(--primary); color: var(--text); font-weight: 800; }
 .market-tabs button:hover:not([aria-pressed="true"]) { color: var(--text); }

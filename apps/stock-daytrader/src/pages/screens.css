@@ -318,12 +318,12 @@
 }
 
 .screen-pill-success {
-  background: var(--success-soft);
+  background: var(--pill-success-soft);
 }
 
 .screen-pill-info {
-  color: var(--pill-info-text);
-  background: var(--pill-info-soft);
+  color: var(--info-text);
+  background: var(--info-soft);
 }
 
 .screen-pill-warn {
@@ -360,7 +360,7 @@
 
 .screen-pagination span,
 .screen-pagination button:hover:not(:disabled) {
-  background: var(--primary-soft);
+  background: var(--info-soft);
 }
 
 .screen-holdings-charts {
@@ -548,8 +548,8 @@
 }
 
 .screen-levels button[aria-pressed="true"] {
-  color: var(--primary-text);
-  background: var(--primary-soft);
+  color: var(--info-text);
+  background: var(--info-soft);
 }
 
 .log-table td {

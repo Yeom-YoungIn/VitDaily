@@ -37,7 +37,7 @@
   font-size: 12px;
 }
 .chart-period button[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-text); font-weight: 700; }
-.chart-period button:hover:not([aria-pressed="true"]) { background: var(--hover); }
+.chart-period button:hover:not([aria-pressed="true"]) { background: var(--chip-hover); }
 .dashboard-chart {
   display: block;
   width: 100%;
