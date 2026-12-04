@@ -513,10 +513,32 @@ fn validate_risk(settings: &Settings) -> Result<(), String> {
 /// 엔진 켜기·끄기는 `set_engine_enabled`만 바꾼다. 화면이 들고 있던 오래된 값으로 덮지 않는다.
 fn save_keeping_enabled(dir: &Path, mut settings: Settings) -> anyhow::Result<()> {
     let cur = config::load_settings(dir)?;
-    for market in [Market::Kr, Market::Us] {
+    for (market, label) in [(Market::Kr, "국장"), (Market::Us, "미장")] {
         let (from, to) = (cur.for_market(market).engines, settings.engines_mut(market));
-        to.paper.enabled = from.paper.enabled;
-        to.live.enabled = from.live.enabled;
+        for (mode, engine, enabled) in [
+            ("모의 투자", &mut to.paper, from.paper.enabled),
+            ("실전 투자", &mut to.live, from.live.enabled),
+        ] {
+            engine.enabled = enabled;
+            for (regime, instrument) in [
+                ("상승", &mut engine.mapping.up),
+                ("하락", &mut engine.mapping.down),
+                ("횡보", &mut engine.mapping.sideways),
+            ] {
+                let code = instrument.code.trim();
+                let valid = match market {
+                    Market::Kr => code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
+                    Market::Us => !code.is_empty(),
+                };
+                if !valid {
+                    let hint = if market == Market::Kr { "6자리 숫자를 입력하세요" } else { "코드를 입력하세요" };
+                    anyhow::bail!("{label} {mode} {regime} 종목 코드가 잘못되었습니다. {hint}");
+                }
+                if code.len() != instrument.code.len() {
+                    instrument.code = code.to_owned();
+                }
+            }
+        }
     }
     config::save_settings(dir, &settings)
 }
