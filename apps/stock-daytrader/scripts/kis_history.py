@@ -3,7 +3,7 @@
 
 사용: python3 scripts/kis_history.py [--dry-run] [--force] [--min-bars N]
 """
-import argparse, datetime as dt, http.client, json, os, subprocess, sys, time, urllib.request
+import argparse, datetime as dt, hashlib, http.client, json, os, subprocess, sys, time, urllib.request
 
 KST = dt.timezone(dt.timedelta(hours=9))
 BASE = "https://openapivts.koreainvestment.com:29443"
@@ -11,6 +11,7 @@ DATA = os.path.expanduser("~/Library/Application Support/stock-daytrader")
 HISTORY = f"{DATA}/history"
 BASE_CODES = ["069500", "122630", "114800", "252670"]
 MIN_BARS = 375
+LAST_BAR_HOUR = "160000"
 MARKET_OPEN, MARKET_CLOSE = dt.time(8, 0), dt.time(15, 45)
 INDEX_START = dt.date(2025, 11, 17)
 
@@ -19,6 +20,12 @@ def in_market_hours(now):
     """평일 08:00 이상 15:45 미만(KST)이면 장중으로 본다."""
     n = now.astimezone(KST)
     return n.weekday() < 5 and MARKET_OPEN <= n.time() < MARKET_CLOSE
+
+
+def needs_bars(entry, min_bars):
+    return entry.get("resume_hour") is not None or (
+        not entry.get("settled") and entry.get("bars", 0) < min_bars
+    )
 
 
 def dates_to_fetch(manifest, now, codes=BASE_CODES, min_bars=MIN_BARS):
@@ -36,7 +43,7 @@ def dates_to_fetch(manifest, now, codes=BASE_CODES, min_bars=MIN_BARS):
         day = str(d)
         if d.weekday() < 5 and day not in non_trading:
             saved = days.get(day, {})
-            if any(saved.get(code, {}).get("bars", 0) < min_bars for code in codes):
+            if any(needs_bars(saved.get(code, {}), min_bars) for code in codes):
                 out.append(d)
         d += dt.timedelta(days=1)
     return out
@@ -87,17 +94,22 @@ class Kis:
             req = urllib.request.Request(BASE + path + query, headers={
                 "content-type": "application/json; charset=utf-8", "authorization": f"Bearer {self.token}",
                 "appkey": self.key, "appsecret": self.sec, "tr_id": tr, "custtype": "P"})
+            status = None
             try:
                 with urllib.request.urlopen(req, timeout=15) as r:
                     v = json.loads(r.read())
             except urllib.error.HTTPError as e:
+                status = e.code
                 with e:
                     body = e.read()
                 try:
-                    v = json.loads(body or b"{}")
+                    v = json.loads(body)
                 except (json.JSONDecodeError, UnicodeDecodeError):
-                    return {"msg_cd": f"HTTP {e.code}", "msg1": e.reason}
-            if v.get("msg_cd") in ("EGW00215", "EGW00201") and attempt < self.retries:
+                    v = None
+                if not isinstance(v, dict) or v.get("rt_cd") == "0":
+                    v = {"msg_cd": f"HTTP {e.code}", "msg1": e.reason}
+            retryable = status in (429, 502) or v.get("msg_cd") in ("EGW00215", "EGW00201")
+            if retryable and attempt < self.retries:
                 time.sleep(self.backoff)
                 continue
             return v
@@ -111,20 +123,21 @@ def wjson(p, obj):
     os.replace(tmp, p)
 
 
-def day_bars(kis, code, ymd, errors):
-    bars, hour = {}, "160000"
+def day_bars(kis, code, ymd, errors, hour=LAST_BAR_HOUR):
+    bars = {}
     for _ in range(8):
         try:
             v = kis.get("/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice", "FHKST03010230",
                         f"?FID_COND_MRKT_DIV_CODE=J&FID_INPUT_ISCD={code}&FID_INPUT_HOUR_1={hour}&FID_INPUT_DATE_1={ymd}&FID_PW_DATA_INCU_YN=Y&FID_FAKE_TICK_INCU_YN=")
         except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as e:
             errors.append(f"{ymd} {code} {e}")
-            return []
+            break
         if v.get("rt_cd") != "0":
             errors.append(f"{ymd} {code} {v.get('msg_cd')} {v.get('msg1')}")
-            return []
+            break
         rows = [r for r in v.get("output2") or [] if r.get("stck_bsop_date") == ymd and r.get("stck_cntg_hour")]
         if not rows:
+            hour = None
             break
         for r in rows:
             t = r["stck_cntg_hour"]
@@ -132,9 +145,10 @@ def day_bars(kis, code, ymd, errors):
                        "low": float(r["stck_lwpr"]), "close": float(r["stck_prpr"]), "volume": int(r["cntg_vol"])}
         earliest = min(r["stck_cntg_hour"] for r in rows)
         if earliest <= "090000" or earliest >= hour:
+            hour = None
             break
         hour = earliest
-    return [bars[k] for k in sorted(bars)]
+    return [bars[k] for k in sorted(bars)], hour
 
 
 def summarize(bars):
@@ -219,29 +233,47 @@ def main(argv=None):
     except Exception as e:
         errors.append(f"index {e!r}")
     for d in dates:
-        ymd, ddir = d.strftime("%Y%m%d"), f"{HISTORY}/{d}"
+        day, ymd, ddir = str(d), d.strftime("%Y%m%d"), f"{HISTORY}/{d}"
         for code in codes:
+            day_entries = manifest["days"].get(day, {})
+            entry = day_entries.get(code, {})
+            if not needs_bars(entry, args.min_bars):
+                continue
             p = f"{ddir}/{code}.json"
             saved = []
+            start = LAST_BAR_HOUR
             if os.path.exists(p):
                 with open(p) as file:
                     saved = json.load(file)
-                manifest["days"].setdefault(str(d), {})[code] = summarize(saved)
-                if len(saved) >= args.min_bars:
+                start = entry.get("resume_hour", LAST_BAR_HOUR)
+                if "resume_hour" not in entry and len(saved) >= args.min_bars:
+                    manifest["days"].setdefault(day, {})[code] = summarize(saved)
+                    wjson(mpath, manifest)
                     continue
-            error_count = len(errors)
-            bars = day_bars(kis, code, ymd, errors)
-            if not bars:
-                if code == "069500" and str(d) not in manifest["days"] and len(errors) == error_count:
-                    manifest["non_trading"].append(str(d))
-                    break
-                continue
-            if len(bars) <= len(saved):
-                continue
-            os.makedirs(ddir, exist_ok=True)
-            wjson(p, bars)
-            manifest["days"].setdefault(str(d), {})[code] = summarize(bars)
-        wjson(mpath, manifest)
+
+            bars, resume = day_bars(kis, code, ymd, errors, start)
+            if not bars and resume is None and code == BASE_CODES[0] and not day_entries and not saved:
+                manifest["non_trading"].append(day)
+                wjson(mpath, manifest)
+                break
+            by_time = {b["time"]: b for b in saved}
+            by_time.update((b["time"], b) for b in bars)
+            merged = [by_time[t] for t in sorted(by_time)]
+            if merged != saved:
+                os.makedirs(ddir, exist_ok=True)
+                wjson(p, merged)
+
+            summary = summarize(merged)
+            if resume is not None:
+                summary["resume_hour"] = resume
+            elif start == LAST_BAR_HOUR and len(merged) < args.min_bars:
+                # 오류 없이 끝난 전체 조회만 비교해 단축장과 일시적 누락을 구분한다.
+                fingerprint = hashlib.sha256(json.dumps(bars, sort_keys=True).encode()).hexdigest()
+                summary["last_clean_scan"] = fingerprint
+                if fingerprint == entry.get("last_clean_scan"):
+                    summary["settled"] = True
+            manifest["days"].setdefault(day, {})[code] = summary
+            wjson(mpath, manifest)
         print(d, {c: s["bars"] for c, s in manifest["days"].get(str(d), {}).items()}, "calls", kis.calls, flush=True)
     manifest["run_stats"] = {"calls": kis.calls, "errors": errors}
     wjson(mpath, manifest)

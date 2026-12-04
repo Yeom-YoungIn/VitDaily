@@ -147,7 +147,7 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
         });
     }
     for row in &mut recent_trades {
-        if row.name == row.code {
+        if row.at.date() == date && row.name == row.code {
             let mapping = &settings.mapping;
             let name = [&mapping.up, &mapping.down, &mapping.sideways]
                 .into_iter()
@@ -389,7 +389,7 @@ fn plan_steps(
     let midday_outcome = day.and_then(|day| day.midday_outcome.as_ref());
     let midday_panel = midday_outcome.zip(day).map(|(outcome, day)| {
         let (label, decision) = match outcome {
-            MiddayOutcome::Applied { decision } => (decision_label(decision), Some(decision)),
+            MiddayOutcome::Applied { decision, .. } => (decision_label(decision), Some(decision)),
             MiddayOutcome::KeptMorning { reason } => (format!("오전 계획 유지 ({reason})"), None),
             MiddayOutcome::Refused { reason } => (format!("재판단 적용 보류 ({reason})"), None),
             MiddayOutcome::Skipped { reason } => (format!("정오 재판단 건너뜀 ({reason})"), None),
@@ -397,7 +397,7 @@ fn plan_steps(
         judgment_panel(label, decision, &day.midday_judgments)
     });
     let effective_decision = match midday_outcome {
-        Some(MiddayOutcome::Applied { decision }) => Some(decision),
+        Some(MiddayOutcome::Applied { decision, .. }) => Some(decision),
         _ => morning_decision,
     };
     let trade_stopped = stopped
@@ -560,7 +560,7 @@ mod tests {
         assert_eq!(
             day(&|d| {
                 d.exit_reason = Some(ExitReason::Invalidated);
-                d.midday_outcome = Some(MiddayOutcome::Applied { decision: d.plan.decision.clone() });
+                d.midday_outcome = Some(MiddayOutcome::Applied { decision: d.plan.decision.clone(), instrument: None });
             })
             .as_deref(),
             Some("진입 조건 미충족")
@@ -609,6 +609,7 @@ mod tests {
             .decision_label
             .contains("오전 계획 유지"));
         record.midday_outcome = Some(MiddayOutcome::Applied {
+            instrument: None,
             decision: Decision::Trade {
                 regime: Regime::Sideways,
                 share: 0.75,

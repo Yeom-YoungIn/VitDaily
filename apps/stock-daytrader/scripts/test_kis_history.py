@@ -67,7 +67,7 @@ class DownloadTest(unittest.TestCase):
             "kis_history.urllib.request.urlopen", side_effect=lambda *_args, **_kwargs: BytesIO(body)
         ):
             errors = []
-            self.assertEqual(day_bars(kis, "122630", "20261204", errors), [])
+            self.assertEqual(day_bars(kis, "122630", "20261204", errors), ([], "160000"))
         self.assertEqual(kis.calls, 2)
         self.assertIn("EGW00201", errors[0])
 
@@ -75,14 +75,14 @@ class DownloadTest(unittest.TestCase):
         failures = [
             TimeoutError("timed out"),
             urllib.error.URLError("offline"),
-            urllib.error.HTTPError("https://example.test", 502, "Bad Gateway", None, BytesIO(b"<html>")),
+            urllib.error.HTTPError("https://example.test", 400, "Bad Request", None, BytesIO(b"<html>")),
         ]
         for failure in failures:
             with self.subTest(failure=failure), patch("kis_history.time.sleep"), patch(
                 "kis_history.urllib.request.urlopen", side_effect=failure
             ):
                 errors = []
-                self.assertEqual(day_bars(Kis("key", "secret", "token", {}), "122630", "20261204", errors), [])
+                self.assertEqual(day_bars(Kis("key", "secret", "token", {}), "122630", "20261204", errors), ([], "160000"))
                 self.assertEqual(len(errors), 1)
                 self.assertIn("20261204 122630", errors[0])
 
@@ -128,7 +128,9 @@ class DownloadTest(unittest.TestCase):
                 clock.now.return_value = now
                 self.assertEqual(main([]), 0)
             manifest = json.loads(manifest_path.read_text())
-            self.assertEqual(set(manifest["days"]["2026-12-04"]), set(BASE_CODES[1:]))
+            day_entries = manifest["days"]["2026-12-04"]
+            self.assertEqual({code for code, entry in day_entries.items() if entry["bars"]}, set(BASE_CODES[1:]))
+            self.assertEqual(day_entries["069500"]["resume_hour"], "160000")
             self.assertTrue((history / "2026-12-04" / "122630.json").is_file())
             self.assertEqual(manifest["non_trading"], ["2026-12-03"])
             self.assertEqual(len(manifest["run_stats"]["errors"]), 1)

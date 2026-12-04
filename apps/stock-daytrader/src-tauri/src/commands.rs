@@ -241,15 +241,16 @@ pub fn get_trades(market: Market, mode: TradingMode, from: NaiveDate, to: NaiveD
     // 일지 파일을 읽는 동안 엔진이 화면 상태를 못 쓰지 않게 복사해 두고 잠금을 푼다.
     let live = handle.as_ref().and_then(|h| h.view.lock().unwrap().day_record.clone()).filter(|day| day.mode == mode);
     let mut rows = journal::trades(&engine_dir(market, mode), from, to, settings.fee_rate, live.as_ref()).map_err(|e| format!("{e:#}"))?;
-    let view = handle.as_ref().map(|h| h.view.lock().unwrap());
-    let positions = view.as_ref().and_then(|v| v.balance.as_ref())
-        .and_then(|(_, value)| value.as_ref().ok()).map(|b| &b.positions);
-    let instruments = [&settings.mapping.up, &settings.mapping.down, &settings.mapping.sideways];
-    for row in &mut rows {
-        if let Some(inst) = instruments.iter().find(|i| i.code == row.code && !i.name.is_empty()) {
-            row.name.clone_from(&inst.name);
-        } else if row.name == row.code {
-            if let Some(position) = positions.and_then(|p| p.iter().find(|p| p.code == row.code && !p.name.is_empty())) {
+    let today = market.now().date_naive();
+    if (from..=to).contains(&today) {
+        let view = handle.as_ref().map(|h| h.view.lock().unwrap());
+        let positions = view.as_ref().and_then(|v| v.balance.as_ref())
+            .and_then(|(_, value)| value.as_ref().ok()).map(|b| &b.positions);
+        let instruments = [&settings.mapping.up, &settings.mapping.down, &settings.mapping.sideways];
+        for row in rows.iter_mut().filter(|row| row.at.date() == today && row.name == row.code) {
+            if let Some(inst) = instruments.iter().find(|i| i.code == row.code && !i.name.is_empty()) {
+                row.name.clone_from(&inst.name);
+            } else if let Some(position) = positions.and_then(|p| p.iter().find(|p| p.code == row.code && !p.name.is_empty())) {
                 row.name.clone_from(&position.name);
             }
         }
@@ -270,16 +271,12 @@ pub fn get_retro(market: Market, mode: TradingMode, date: NaiveDate, engines: St
         let path = dir.join("bars").join(date.to_string()).join(format!("{name}.json"));
         Ok(crate::storage::read_json(&path).map_err(|e| format!("{e:#}"))?.unwrap_or_default())
     };
-    let bars = match crate::retro::retro_plan(&record, &settings.mapping).0 {
+    let bars = match crate::retro::retro_plan(&record, &settings.mapping, &settings.times).0 {
         Some(i) => read_bars(&i.code)?,
         None => Vec::new(),
     };
     let index = read_bars(crate::runtime::index_bars_name(market))?;
-    let mut retro = crate::retro::compute(&record, &bars, &index, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate, settings.backtest_slippage_pct);
-    let m = &settings.mapping;
-    if let Some(i) = [&m.up, &m.down, &m.sideways].into_iter().find(|i| Some(&i.code) == retro.code.as_ref() && !i.name.is_empty()) {
-        retro.name.clone_from(&i.name);
-    }
+    let retro = crate::retro::compute(&record, &bars, &index, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate, settings.backtest_slippage_pct);
     Ok(Some(crate::retro::RetroView { retro, notes: crate::retro::load_notes(&data_dir(), mode, date) }))
 }
 
@@ -513,10 +510,32 @@ fn validate_risk(settings: &Settings) -> Result<(), String> {
 /// 엔진 켜기·끄기는 `set_engine_enabled`만 바꾼다. 화면이 들고 있던 오래된 값으로 덮지 않는다.
 fn save_keeping_enabled(dir: &Path, mut settings: Settings) -> anyhow::Result<()> {
     let cur = config::load_settings(dir)?;
-    for market in [Market::Kr, Market::Us] {
+    for (market, label) in [(Market::Kr, "국장"), (Market::Us, "미장")] {
         let (from, to) = (cur.for_market(market).engines, settings.engines_mut(market));
-        to.paper.enabled = from.paper.enabled;
-        to.live.enabled = from.live.enabled;
+        for (mode, engine, enabled) in [
+            ("모의 투자", &mut to.paper, from.paper.enabled),
+            ("실전 투자", &mut to.live, from.live.enabled),
+        ] {
+            engine.enabled = enabled;
+            for (regime, instrument) in [
+                ("상승", &mut engine.mapping.up),
+                ("하락", &mut engine.mapping.down),
+                ("횡보", &mut engine.mapping.sideways),
+            ] {
+                let code = instrument.code.trim();
+                let valid = match market {
+                    Market::Kr => code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
+                    Market::Us => !code.is_empty(),
+                };
+                if !valid {
+                    let hint = if market == Market::Kr { "6자리 숫자를 입력하세요" } else { "코드를 입력하세요" };
+                    anyhow::bail!("{label} {mode} {regime} 종목 코드가 잘못되었습니다. {hint}");
+                }
+                if code.len() != instrument.code.len() {
+                    instrument.code = code.to_owned();
+                }
+            }
+        }
     }
     config::save_settings(dir, &settings)
 }

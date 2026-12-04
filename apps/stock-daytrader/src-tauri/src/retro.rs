@@ -95,14 +95,33 @@ pub fn load_notes(shared_dir: &Path, mode: TradingMode, date: NaiveDate) -> Vec<
 }
 
 /// 회고 대상 종목·장 유형: 정오에 적용된 거래 계획이 있으면 그것, 없으면 오전 계획.
-pub fn retro_plan(record: &DayRecord, mapping: &Mapping) -> (Option<Instrument>, Option<Regime>) {
-    if let Some(MiddayOutcome::Applied { decision: Decision::Trade { regime, .. } }) = &record.midday_outcome {
-        let i = match regime {
-            Regime::Up => &mapping.up,
-            Regime::Down => &mapping.down,
-            Regime::Sideways => &mapping.sideways,
-        };
-        return (Some(i.clone()), Some(*regime));
+pub fn retro_plan(record: &DayRecord, mapping: &Mapping, times: &Times) -> (Option<Instrument>, Option<Regime>) {
+    if let Some(MiddayOutcome::Applied { decision: Decision::Trade { regime, .. }, instrument }) = &record.midday_outcome {
+        if let Some(instrument) = instrument {
+            return (Some(instrument.clone()), Some(*regime));
+        }
+        // 이전 일지는 정오 종목을 저장하지 않아 수동 재개 이전의 매수로만 식별한다.
+        let legacy = crate::clock::parse_hm(&times.midday_plan).ok().and_then(|start| {
+            let resume = record.manual_resumes.iter().filter(|&&t| t >= start).min().copied();
+            let mut codes = record.fills.iter()
+                .filter(|f| f.side == Side::Buy && f.time >= start && resume.is_none_or(|t| f.time < t))
+                .map(|f| &f.code);
+            let code = codes.next()?;
+            if codes.any(|other| other != code) {
+                return None;
+            }
+            let mut instrument = match regime {
+                Regime::Up => mapping.up.clone(),
+                Regime::Down => mapping.down.clone(),
+                Regime::Sideways => mapping.sideways.clone(),
+            };
+            instrument.code.clone_from(code);
+            instrument.name = record.plan.instrument.as_ref()
+                .filter(|i| &i.code == code)
+                .map(|i| i.name.clone()).unwrap_or_default();
+            Some(instrument)
+        });
+        return (legacy, Some(*regime));
     }
     match &record.plan.decision {
         Decision::Trade { regime, .. } => (record.plan.instrument.clone(), Some(*regime)),
@@ -111,7 +130,7 @@ pub fn retro_plan(record: &DayRecord, mapping: &Mapping) -> (Option<Instrument>,
 }
 
 pub fn compute(record: &DayRecord, bars: &[Bar], index: &[Bar], mapping: &Mapping, risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Retro {
-    let (instrument, regime) = retro_plan(record, mapping);
+    let (instrument, regime) = retro_plan(record, mapping, times);
     let instrument = instrument.as_ref();
     let best = best_trade(bars);
     let actual = instrument.and_then(|i| actual_trade(record, &i.code));
@@ -312,14 +331,18 @@ mod tests {
 
     #[test]
     fn midday_applied_trade_is_retro_instrument() {
-        let up = Settings::default().mapping.up;
+        let mut up = Settings::default().mapping.up;
+        up.code = "069500".into();
         let bars = [bar("13:01", 100.0, 100.0, 100.0, 100.0), bar("13:30", 104.0, 104.0, 104.0, 104.0)];
         let fills = vec![Fill { side: Side::Buy, code: up.code.clone(), qty: 10, price: 100.0, time: t("13:05") }, Fill { side: Side::Sell, code: up.code.clone(), qty: 10, price: 102.0, time: t("13:20") }];
         let mut rec = record(Decision::Rest { reason: RestReason::NoJudgments }, None, fills);
-        rec.midday_outcome = Some(MiddayOutcome::Applied { decision: trade() });
+        rec.midday_outcome = Some(serde_json::from_value(serde_json::json!({ "Applied": { "decision": trade() } })).unwrap());
         let r = run(&rec, &bars);
         assert_eq!((r.code, r.regime), (Some(up.code), Some(Regime::Up)));
         assert!(r.actual.is_some());
+
+        rec.fills.clear();
+        assert_eq!(run(&rec, &[]).code, None);
     }
 
     #[test]
