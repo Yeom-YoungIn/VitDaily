@@ -197,9 +197,6 @@ pub struct Settings {
 pub struct UsSettings {
     pub engines: Engines,
     pub times: Times,
-    /// 저장하지 않는다. 엔진별 값은 `engines.*.mapping`이다.
-    #[serde(skip)]
-    pub mapping: Mapping,
     /// 장 유형 판단에 쓰는 지수 대용 종목(KOSPI200 지수 역할)
     pub index_code: String,
     /// KIS 주문 거래소 코드. 매핑 종목과 지수 종목이 모두 이 거래소에 상장돼 있어야 한다.
@@ -211,15 +208,7 @@ pub struct UsSettings {
 impl Default for UsSettings {
     fn default() -> Self {
         let s = |v: &str| v.to_string();
-        // 국장 매핑과 같은 장 유형 전략
-        let kr = kr_mapping();
-        let inst = |code: &str, name: &str, from: &Instrument| Instrument { code: s(code), name: s(name), strategy: from.strategy.clone() };
-        let mapping = Mapping {
-            up: inst("TQQQ", "ProShares UltraPro QQQ", &kr.up),
-            down: inst("SQQQ", "ProShares UltraPro Short QQQ", &kr.down),
-            sideways: inst("QQQ", "Invesco QQQ Trust", &kr.sideways),
-        };
-        let off = EngineSettings { enabled: false, daily_budget_krw: 0, mapping: mapping.clone(), risk: default_risk() };
+        let off = EngineSettings { enabled: false, daily_budget_krw: 0, mapping: us_mapping(), risk: default_risk() };
         Self {
             engines: Engines { paper: off.clone(), live: off },
             // 진입 시작·무효화 종료는 국장의 개장 대비 간격(+5분, +60분)을 09:30 개장에 옮긴 값이다.
@@ -234,7 +223,6 @@ impl Default for UsSettings {
                 midday_deadline: s("11:25"),
                 midday_plan: s("11:30"),
             },
-            mapping,
             index_code: s("QQQ"),
             exchange: s("NASD"),
             limit_offset_pct: 0.3,
@@ -243,13 +231,12 @@ impl Default for UsSettings {
 }
 
 impl Settings {
-    /// 그 시장 엔진이 쓰는 설정. 미장이면 시각·종목 매핑·엔진(투입금)을 `us` 값으로 바꾼다.
+    /// 그 시장의 시각과 엔진 목록을 선택한다. 종목과 위험 한도는 `for_engine`에서 선택한다.
     pub fn for_market(&self, market: Market) -> Settings {
         let mut s = self.clone();
         s.market = market;
         if market == Market::Us {
             s.times = self.us.times.clone();
-            s.mapping = self.us.mapping.clone();
             s.engines = self.us.engines.clone();
         }
         s
@@ -297,6 +284,18 @@ fn default_kis_rate_limit_backoff_ms() -> u64 {
 
 fn default_three() -> u32 {
     3
+}
+
+fn us_mapping() -> Mapping {
+    let kr = kr_mapping();
+    let inst = |code: &str, name: &str, from: Instrument| Instrument {
+        code: code.into(), name: name.into(), strategy: from.strategy,
+    };
+    Mapping {
+        up: inst("TQQQ", "ProShares UltraPro QQQ", kr.up),
+        down: inst("SQQQ", "ProShares UltraPro Short QQQ", kr.down),
+        sideways: inst("QQQ", "Invesco QQQ Trust", kr.sideways),
+    }
 }
 
 fn kr_mapping() -> Mapping {
@@ -393,7 +392,7 @@ pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
         if let Some(us) = o.entry("us").or_insert_with(|| json!({})).as_object_mut() {
             let off = json!({ "enabled": false, "daily_budget_krw": 0 });
             us.entry("engines").or_insert_with(|| json!({ "paper": off, "live": off }));
-            let mapping = us.get("mapping").cloned().unwrap_or(serde_json::to_value(UsSettings::default().mapping)?);
+            let mapping = us.get("mapping").cloned().unwrap_or(serde_json::to_value(us_mapping())?);
             // 최상위 risk도 없는 새 형식 파일에서 미장 섹션만 빠졌으면 기본값을 쓴다.
             let risk = risk.unwrap_or(serde_json::to_value(default_risk())?);
             fill_engines(us.get_mut("engines"), Some(mapping), Some(risk));
@@ -456,7 +455,10 @@ mod tests {
             [&t.judge_deadline, &t.plan, &t.entry_start, &t.invalidation_until, &t.midday_context, &t.midday_deadline, &t.midday_plan, &t.force_close, &t.day_close].map(String::as_str),
             ["09:05", "09:10", "09:35", "10:30", "10:40", "11:25", "11:30", "15:45", "16:00"]
         );
-        assert_eq!([s.us.mapping.up.code.as_str(), s.us.mapping.down.code.as_str(), s.us.mapping.sideways.code.as_str()], ["TQQQ", "SQQQ", "QQQ"]);
+        for engine in [&s.us.engines.paper, &s.us.engines.live] {
+            let m = &engine.mapping;
+            assert_eq!([m.up.code.as_str(), m.down.code.as_str(), m.sideways.code.as_str()], ["TQQQ", "SQQQ", "QQQ"]);
+        }
         assert_eq!((s.us.limit_offset_pct, s.us.index_code.as_str(), s.us.exchange.as_str()), (0.3, "QQQ", "NASD"));
         assert!(!s.us.engines.paper.enabled && !s.us.engines.live.enabled, "기존 사용자에게 미장 엔진이 저절로 켜지지 않는다");
 
@@ -466,11 +468,12 @@ mod tests {
     }
 
     #[test]
-    fn for_market_projects_us_times_mapping_and_engines() {
+    fn for_market_projects_us_times_and_engines() {
         let mut s = Settings::default();
         s.us.engines.paper.daily_budget_krw = 1_000;
         let us = s.for_market(Market::Us);
-        assert_eq!((us.market, &us.times, &us.mapping, &us.engines), (Market::Us, &s.us.times, &s.us.mapping, &s.us.engines));
+        assert_eq!((us.market, &us.times, &us.engines), (Market::Us, &s.us.times, &s.us.engines));
+        assert_eq!(us.mapping, s.mapping, "종목은 엔진을 선택할 때 반영한다");
         assert_eq!(s.for_market(Market::Kr), s, "국장 설정은 그대로다");
     }
 
@@ -505,7 +508,7 @@ mod tests {
     fn legacy_without_engine_mapping_risk() -> (serde_json::Value, Mapping, Mapping, RiskSettings) {
         let mut kr = kr_mapping();
         kr.up.code = "111111".into();
-        let mut us = UsSettings::default().mapping;
+        let mut us = us_mapping();
         us.up.code = "UPRO".into();
         let risk = RiskSettings { max_entries_per_day: 7, ..default_risk() };
         let mut v = serde_json::to_value(Settings::default()).unwrap();

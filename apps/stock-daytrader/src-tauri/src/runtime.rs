@@ -1722,8 +1722,9 @@ mod tests {
         }
         let bars = |close: f64| (9 * 60..=16 * 60).map(|m| Bar { time: t(m / 60, m % 60), open: close, high: close, low: close, close, volume: 1 }).collect::<Vec<_>>();
         let broker = FakeBroker::new(bars(80.0), bars(500.0), 100_000.0);
-        let mut settings = Settings::default().for_market(Market::Us);
-        settings.daily_budget_krw = budget_usd;
+        let mut settings = Settings::default();
+        settings.us.engines.paper.daily_budget_krw = budget_usd;
+        let settings = settings.for_engine(Market::Us, TradingMode::Paper);
         let mut ticks = vec![t(9, 10)];
         ticks.extend((9 * 60 + 30..=16 * 60).map(|m| t(m / 60, m % 60)));
         let ticks = ticks.into_iter().inspect(|n| *broker.now.lock().unwrap() = Some(*n));

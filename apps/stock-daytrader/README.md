@@ -133,7 +133,7 @@ Orca 일정은 한국 시간으로 넣는다. **미국 서머타임이 바뀌는
 | `backfill_pages_per_tick` | `10` | 틱마다 빠진 종목 분봉을 거슬러 채우는 조회 최대 횟수(한 번에 30분). 주문 처리 뒤에 하며 `kis_min_interval_ms` 간격을 지킨다. 0이면 채우지 않는다. KOSPI200은 업종 분봉 API에 과거 시각 조회가 없어 채우지 않는다 |
 | `us.engines.{paper,live}` | 꺼짐, `daily_budget_krw: 0` | 미장 엔진 켜짐과 하루 투입금. 키 이름은 국장과 같지만 단위는 **달러**다 |
 | `us.times.*` | 위 미장 시각 | 미국 동부 시각. 국장과 같은 순서 검사를 거친다 |
-| `us.mapping` | TQQQ / SQQQ / QQQ | 장 유형별 종목·전략 |
+| `us.engines.{paper,live}.mapping` | TQQQ / SQQQ / QQQ | 장 유형별 종목·전략 |
 | `us.index_code` | `"QQQ"` | 장 유형 판단 지수 대용 종목 |
 | `us.exchange` | `"NASD"` | KIS 주문 거래소 코드. 매핑·지수 종목이 모두 이 거래소여야 한다(시세 조회는 `NAS`로 바꿔 쓴다) |
 | `us.limit_offset_pct` | `0.3` | 즉시 체결용 지정가 여유(%) |
