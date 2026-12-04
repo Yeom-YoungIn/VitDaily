@@ -27,6 +27,15 @@
   --blue-1: #6da5f9;
   --blue-2: #9cc4fd;
   --blue-3: #c3dbfe;
+  /* 다크 모드 이전 라이트 색을 그대로 지키려고 둔 컴포넌트 전용 값. */
+  --tab-hover: #dce1e7;
+  --pill-info-text: #1759b8;
+  --pill-info-soft: #e5f0ff;
+  --pill-warn-text: #89530b;
+  --pill-warn-soft: #fff2d9;
+  --pill-error-text: #b32536;
+  --pill-error-soft: #ffedef;
+  --composition-light: #b5d2fc;
   --backdrop: rgb(25 31 40 / 46%);
   color-scheme: light;
   --space: 16px;
@@ -64,6 +73,14 @@
   --blue-1: #4d83d6;
   --blue-2: #3b67ad;
   --blue-3: #2c4d82;
+  --tab-hover: #2c323b;
+  --pill-info-text: #6ea8ff;
+  --pill-info-soft: #1e2f4a;
+  --pill-warn-text: #e0b25a;
+  --pill-warn-soft: #3d321c;
+  --pill-error-text: #ff7b86;
+  --pill-error-soft: #3a2226;
+  --composition-light: #3b67ad;
   --backdrop: rgb(0 0 0 / 60%);
   color-scheme: dark;
 }
@@ -99,6 +116,14 @@
     --blue-1: #4d83d6;
     --blue-2: #3b67ad;
     --blue-3: #2c4d82;
+    --tab-hover: #2c323b;
+    --pill-info-text: #6ea8ff;
+    --pill-info-soft: #1e2f4a;
+    --pill-warn-text: #e0b25a;
+    --pill-warn-soft: #3d321c;
+    --pill-error-text: #ff7b86;
+    --pill-error-soft: #3a2226;
+    --composition-light: #3b67ad;
     --backdrop: rgb(0 0 0 / 60%);
     color-scheme: dark;
   }

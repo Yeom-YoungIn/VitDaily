@@ -135,15 +135,15 @@ function TradingChart({ chart, kind, axis, label }: { chart: ChartView; kind: Ki
 
   useEffect(() => {
     const c = api.current!.chart;
-    const [gain, loss] = [css("--gain"), css("--loss")];
+    // 색은 테마가 바뀔 때 시리즈를 다시 만들지 않도록 아래 데이터 effect에서 칠한다.
     const s = kind === "candle"
-      ? c.addSeries(CandlestickSeries, { upColor: gain, downColor: loss, borderVisible: false, wickUpColor: gain, wickDownColor: loss })
+      ? c.addSeries(CandlestickSeries, { borderVisible: false })
       : c.addSeries(LineSeries, { lineWidth: 2 });
     price.current = { series: s, markers: createSeriesMarkers(s, []), lines: [] };
     return () => {
       if (api.current) c.removeSeries(s);
     };
-  }, [kind, theme]);
+  }, [kind]);
 
   useEffect(() => {
     const p = price.current;
@@ -164,6 +164,7 @@ function TradingChart({ chart, kind, axis, label }: { chart: ChartView; kind: Ki
     }
     const day = chart.bars[chart.bars.length - 1].close - chart.bars[0].open;
     if (kind === "line") p.series.applyOptions({ color: day < 0 ? loss : day > 0 ? gain : muted });
+    else p.series.applyOptions({ upColor: gain, downColor: loss, wickUpColor: gain, wickDownColor: loss });
     p.lines.forEach((l) => p.series.removePriceLine(l));
     p.lines = chart.lines.map((l) => p.series.createPriceLine({
       price: l.price, title: l.label, lineStyle: LineStyle.Dashed, lineWidth: 1, axisLabelVisible: true,

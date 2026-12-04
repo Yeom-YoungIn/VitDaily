@@ -322,18 +322,18 @@
 }
 
 .screen-pill-info {
-  color: var(--primary-text);
-  background: var(--primary-soft);
+  color: var(--pill-info-text);
+  background: var(--pill-info-soft);
 }
 
 .screen-pill-warn {
-  color: var(--warning);
-  background: var(--warning-soft);
+  color: var(--pill-warn-text);
+  background: var(--pill-warn-soft);
 }
 
 .screen-pill-error {
-  color: var(--gain-text);
-  background: var(--gain-soft);
+  color: var(--pill-error-text);
+  background: var(--pill-error-soft);
 }
 
 .screen-gain { color: var(--gain-text); }
@@ -400,7 +400,7 @@
 
 .screen-composition > span + span,
 .screen-dot-light {
-  background: var(--blue-2);
+  background: var(--composition-light);
 }
 
 .screen-composition-key {
