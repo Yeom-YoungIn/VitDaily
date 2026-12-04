@@ -477,19 +477,26 @@ impl Broker for KisClient {
     }
 }
 
-const RATE_LIMIT_CODE: &str = "EGW00215";
+/// 초당 호출 한도 초과 코드. 둘 다 실측 HTTP 500으로 왔다.
+const RATE_LIMIT_CODES: [&str; 2] = ["EGW00215", "EGW00201"];
 
-/// 본문의 `msg_cd`가 초당 호출 한도 초과인지. HTTP 상태와 무관하게 본다(실측 HTTP 500).
+/// 본문의 `msg_cd`가 초당 호출 한도 초과인지. HTTP 상태와 무관하게 본다.
+fn rate_limit_code(text: &str) -> Option<String> {
+    let v = serde_json::from_str::<Value>(text).ok()?;
+    let code = v["msg_cd"].as_str()?.trim();
+    RATE_LIMIT_CODES.contains(&code).then(|| code.to_string())
+}
+
 fn is_rate_limited(text: &str) -> bool {
-    serde_json::from_str::<Value>(text).is_ok_and(|v| v["msg_cd"].as_str().map(str::trim) == Some(RATE_LIMIT_CODE))
+    rate_limit_code(text).is_some()
 }
 
 fn parse_response(status: reqwest::StatusCode, text: &str, tr_id: &str) -> anyhow::Result<Value> {
     let v: Value = serde_json::from_str(text)
         .with_context(|| format!("{tr_id} HTTP {status}: {}", text.chars().take(200).collect::<String>()))?;
     // 한도 초과는 게이트웨이가 받지 않은 요청이라 non-2xx여도 확정 거부다. 재시도는 호출부(GET)만 한다.
-    if is_rate_limited(text) {
-        let msg = format!("KIS {RATE_LIMIT_CODE} {}", v["msg1"].as_str().unwrap_or("(no msg1)").trim());
+    if let Some(code) = rate_limit_code(text) {
+        let msg = format!("KIS {code} {}", v["msg1"].as_str().unwrap_or("(no msg1)").trim());
         return Err(anyhow::Error::from(Rejected(msg))).with_context(|| format!("{tr_id} HTTP {status}"));
     }
     // 2xx가 아니면 본문이 있어도 결과를 모르는 것으로 본다. 2xx에서 rt_cd가 실패여야 확실한 거부다.
@@ -758,6 +765,8 @@ mod tests {
     #[test]
     fn rate_limit_get_retries_then_errs() {
         assert!(is_rate_limited(RATE_LIMIT_BODY));
+        // 2026-12-04 모의 잔고 조회에서 실측한 다른 한도 초과 코드
+        assert!(is_rate_limited(r#"{"rt_cd":"1","msg_cd":"EGW00201","msg1":"초당 거래건수를 초과하였습니다."}"#));
         assert!(!is_rate_limited(r#"{"rt_cd":"1","msg_cd":"EGW00123"}"#));
         assert!(!is_rate_limited("not json"));
     }
