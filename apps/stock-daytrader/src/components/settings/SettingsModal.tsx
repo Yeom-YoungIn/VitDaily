@@ -159,6 +159,7 @@ export function SettingsModal({ mode, engines, onClose, onChanged }: {
           {error && <p className="notice notice-error" role="alert">{error}</p>}
           {note && <p className="notice" role="status">{note}</p>}
           <ThemeSection />
+          <AutostartSection />
           <section aria-label="엔진 설정" className="settings-section">
             <h3>거래 엔진</h3>
             <p>엔진 켜기·끄기는 즉시 적용됩니다. 장중에 끄면 보유분을 정리한 뒤 종료합니다.</p>
@@ -277,6 +278,38 @@ function ThemeSection() {
           <button key={value} type="button" aria-pressed={theme === value} onClick={() => { setTheme(value); saveTheme(value); }}>{label}</button>
         ))}
       </div>
+    </section>
+  );
+}
+
+function AutostartSection() {
+  const [on, setOn] = useState<boolean | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    api.getAutostart().then(
+      (value) => { if (active) setOn(value); },
+      (cause: unknown) => { if (active) setError(errorText(cause)); },
+    );
+    return () => { active = false; };
+  }, []);
+  async function toggle(next: boolean) {
+    setError(null);
+    try {
+      await api.setAutostart(next);
+      setOn(await api.getAutostart());
+    } catch (cause) {
+      setError(errorText(cause));
+    }
+  }
+  return (
+    <section aria-label="자동 실행" className="settings-section">
+      <h3>자동 실행</h3>
+      <p>켜면 macOS에 로그인할 때 앱이 자동으로 열립니다. 처음에는 꺼져 있습니다.</p>
+      {error && <p className="notice notice-error" role="alert">{error}</p>}
+      <label>
+        <input type="checkbox" role="switch" checked={on ?? false} disabled={on === null} onChange={(event) => void toggle(event.target.checked)} /> 로그인할 때 자동 실행
+      </label>
     </section>
   );
 }

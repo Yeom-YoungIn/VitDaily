@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { mockApi } from "./mocks";
 import type { AccuracyReport, DashboardView, EngineInfo, EventLevel, HoldingsView, Market, Mode, RetroView, Settings, SystemLogView, TradeRow } from "./types";
 
@@ -27,6 +28,8 @@ export const api = {
   getSystemLog: (market: Market, mode: Mode, from: string, to: string, level?: EventLevel, service?: string, text?: string) => isMock
     ? mockApi.getSystemLog(market, mode, from, to, level, service, text)
     : invoke<SystemLogView>("get_system_log", { market, mode, from, to, level, service, text }),
+  getAutostart: () => isMock ? mockApi.getAutostart() : isEnabled(),
+  setAutostart: (on: boolean) => isMock ? mockApi.setAutostart(on) : on ? enable() : disable(),
 };
 
 export function errorText(error: unknown) {

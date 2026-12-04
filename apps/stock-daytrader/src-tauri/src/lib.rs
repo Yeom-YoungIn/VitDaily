@@ -39,6 +39,8 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_notification::init())
+        // 로그인 시 자동 실행은 macOS LaunchAgent로 등록한다.
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .setup(|app| {
             use tauri::Manager;
             let shared = engine::Shared::default();

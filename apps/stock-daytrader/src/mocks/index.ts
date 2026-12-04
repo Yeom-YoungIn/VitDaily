@@ -1,6 +1,7 @@
 import { kstDate, kstTime, marketDate, marketTime, shiftDate, shiftHm } from "../clock";
 import type { AccuracyReport, ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Market, Mode, PlanStep, RetroView, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
 
+let autostart = false;
 let settings: Settings = {
   mode: "Paper",
   daily_budget_krw: 0,
@@ -394,6 +395,8 @@ export const mockApi = {
     getConfig(mode, market).enabled = enabled;
     return null;
   },
+  async getAutostart() { return autostart; },
+  async setAutostart(on: boolean) { autostart = on; },
   async getSettings() { return structuredClone(settings); },
   async saveSettings(next: Settings) {
     const kr = { paper: settings.engines.paper.enabled, live: settings.engines.live.enabled };
