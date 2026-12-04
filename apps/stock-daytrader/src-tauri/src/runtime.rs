@@ -1577,7 +1577,10 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             Ok(Some(prev)) => journal::merge_same_day(prev.clone(), current),
             Ok(None) => current,
             Err(e) => {
-                if !self.journal_read_error_reported {
+                if at_close {
+                    record_event(self.dir, Level::Error, "Storage", "마감 일지 저장 실패", Some(format!("{e:#}")));
+                    (self.notify)(&format!("마감 일지에 체결을 저장하지 못했습니다. 기존 일지 파일을 확인하세요: {e:#}"));
+                } else if !self.journal_read_error_reported {
                     self.journal_read_error_reported = true;
                     record_event(self.dir, Level::Error, "Storage", "기존 일지 조회 실패", Some(format!("{e:#}")));
                     (self.notify)(&format!("오늘 일지를 읽지 못했습니다. 다음 저장 때 다시 읽습니다: {e:#}"));
@@ -2185,7 +2188,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_journal_notifies_once_and_preserves_file() {
+    fn unreadable_journal_notifies_on_first_failure_and_at_close() {
         let day = Day { broker: carry_broker(), ..Day::new() };
         let path = day.dir.path().join(format!("journal/{}.json", date()));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2198,6 +2201,7 @@ mod tests {
         assert_eq!(errors.len(), 1);
         let notes = day.notes.lock().unwrap();
         assert_eq!(notes.iter().filter(|n| n.starts_with("오늘 일지를 읽지 못")).count(), 1);
+        assert_eq!(notes.iter().filter(|n| n.starts_with("마감 일지에 체결을 저장하지 못")).count(), 1);
     }
 
     #[test]
