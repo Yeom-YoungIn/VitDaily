@@ -31,12 +31,14 @@ export function useThemeVersion() {
   const [version, setVersion] = useState(0);
   useEffect(() => {
     const bump = () => setVersion((v) => v + 1);
+    // 라이트·다크를 직접 고른 상태면 OS 외관이 바뀌어도 색이 그대로다.
+    const bumpIfSystem = () => { if (!document.documentElement.dataset.theme) bump(); };
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     window.addEventListener(changeEvent, bump);
-    media.addEventListener("change", bump);
+    media.addEventListener("change", bumpIfSystem);
     return () => {
       window.removeEventListener(changeEvent, bump);
-      media.removeEventListener("change", bump);
+      media.removeEventListener("change", bumpIfSystem);
     };
   }, []);
   return version;
