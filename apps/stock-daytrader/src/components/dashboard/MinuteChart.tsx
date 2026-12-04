@@ -1,23 +1,41 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  CandlestickSeries, createChart, createSeriesMarkers, HistogramSeries, LineSeries, LineStyle,
+  type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type Time, type UTCTimestamp,
+} from "lightweight-charts";
 import type { ChartView } from "../../types";
 import { number, signedPct, tone, won } from "../../pages/screenControls";
 import { Card } from "../common/Card";
-import { tickStep } from "./chartScale";
 
-const left = 48;
-const right = 540;
-const top = 12;
-const bottom = 173;
-const open = 9 * 60;
-const close = 15 * 60 + 30;
-const minutes = (time: string) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
-const x = (time: string) => left + (Math.min(Math.max(minutes(time), open), close) - open) / (close - open) * (right - left);
-const hours = [9, 11, 13, 15];
+type Kind = "candle" | "line";
+const kindStorageKey = "autotrade.minute-chart-kind";
+const open = 9 * 3600;
+const close = 15 * 3600 + 30 * 60;
+
+function initialKind(): Kind {
+  try {
+    return localStorage.getItem(kindStorageKey) === "line" ? "line" : "candle";
+  } catch {
+    return "candle";
+  }
+}
+
+// 하루 안의 초를 UTC 시각으로 넘기면 차트가 KST 벽시계 그대로 보여 준다.
+const seconds = (time: string) => Number(time.slice(0, 2)) * 3600 + Number(time.slice(3, 5)) * 60 + Number(time.slice(6, 8) || 0);
+const minuteOf = (time: string) => (Math.floor(seconds(time) / 60) * 60) as UTCTimestamp;
+const hhmm = (time: Time) => {
+  const s = time as number;
+  return `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor(s / 60) % 60).padStart(2, "0")}`;
+};
+const css = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
 export function MinuteChart({ chart }: { chart: ChartView | null }) {
+  const [kind, setKind] = useState(initialKind);
   const bars = chart?.bars ?? [];
+  const title = chart ? (chart.name ? `${chart.name} (${chart.code})` : chart.code) : "오늘";
   const heading = (
     <div className="dashboard-card-heading">
-      <h2 className="card-heading">{chart ? `${chart.name || chart.code} 분봉` : "오늘 분봉"}</h2>
+      <h2 className="card-heading">{title} 분봉</h2>
       {chart && <span className="dashboard-caption">마지막 갱신 {chart.updated_at.slice(0, 5)}</span>}
     </div>
   );
@@ -30,44 +48,97 @@ export function MinuteChart({ chart }: { chart: ChartView | null }) {
     );
   }
 
-  const first = bars[0].open;
   const last = bars[bars.length - 1].close;
-  const change = (last / first - 1) * 100;
-  const prices = [...bars.map((b) => b.close), ...chart.lines.map((l) => l.price), ...chart.fills.map((f) => f.price)];
-  const lowest = Math.min(...prices);
-  const highest = Math.max(...prices);
-  const step = tickStep(Math.max(highest - lowest, 1) / 3);
-  const min = Math.floor(lowest / step) * step;
-  const max = Math.max(min + step, Math.ceil(highest / step) * step);
-  const ticks = Array.from({ length: Math.round((max - min) / step) + 1 }, (_, i) => min + i * step);
-  const y = (price: number) => bottom - (price - min) / (max - min) * (bottom - top);
-  const path = bars.map((b) => `${x(b.time).toFixed(1)},${y(b.close).toFixed(1)}`).join(" ");
+  const change = (last / bars[0].open - 1) * 100;
+  const choose = (next: Kind) => {
+    setKind(next);
+    try { localStorage.setItem(kindStorageKey, next); } catch { /* 저장소가 막혀도 이번 화면은 바뀐다. */ }
+  };
 
   return (
     <Card className="dashboard-minute">
       {heading}
-      <p className="dashboard-caption">{chart.code} · 현재가</p>
-      <strong className="dashboard-pnl-total">{won(last)}</strong>
-      <span className={`dashboard-caption tone-${tone(change)}`}>시가 대비 {signedPct(change)}</span>
-      <svg className="dashboard-chart dashboard-minute-chart" viewBox="0 0 600 196" role="img"
-        aria-label={`${chart.code} 오늘 분봉, 현재가 ${won(last)}, 시가 대비 ${signedPct(change)}`}>
-        {ticks.map((tick) => <g key={tick}>
-          <line x1={left} x2={right} y1={y(tick)} y2={y(tick)} className="chart-line" />
-          <text x={left - 6} y={y(tick) + 4} textAnchor="end">{number(tick)}</text>
-        </g>)}
-        {chart.lines.map((l) => <g key={l.label} className={`minute-threshold minute-${l.label === "매수 기준" ? "buy" : l.label === "매도 기준" ? "sell" : "stop"}`}>
-          <line x1={left} x2={right} y1={y(l.price)} y2={y(l.price)} />
-          <text x={right + 4} y={y(l.price) + 4}>{l.label}</text>
-          <title>{l.label} {won(l.price)}</title>
-        </g>)}
-        <polyline points={path} className={`minute-price minute-${tone(change)}`} />
-        {chart.fills.map((f) => (
-          <circle key={`${f.side}${f.time}`} cx={x(f.time)} cy={y(f.price)} r={5} className={f.side === "Buy" ? "chart-gain" : "chart-loss"}>
-            <title>{f.side === "Buy" ? "매수" : "매도"} {f.time.slice(0, 5)} · {won(f.price)} × {number(f.qty)}주</title>
-          </circle>
-        ))}
-        {hours.map((h) => <text key={h} x={x(`${String(h).padStart(2, "0")}:00`)} y={193} textAnchor="middle">{h}시</text>)}
-      </svg>
+      <div className="minute-summary">
+        <div>
+          <p className="dashboard-caption">현재가</p>
+          <strong className="dashboard-pnl-total">{won(last)}</strong>
+          <span className={`dashboard-caption tone-${tone(change)}`}>시가 대비 {signedPct(change)}</span>
+        </div>
+        <div className="chart-period" role="group" aria-label="그래프 형태">
+          <button type="button" aria-pressed={kind === "candle"} onClick={() => choose("candle")}>캔들</button>
+          <button type="button" aria-pressed={kind === "line"} onClick={() => choose("line")}>선</button>
+        </div>
+      </div>
+      <TradingChart chart={chart} kind={kind}
+        label={`${title} 오늘 분봉, 현재가 ${won(last)}, 시가 대비 ${signedPct(change)}`} />
     </Card>
   );
+}
+
+function TradingChart({ chart, kind, label }: { chart: ChartView; kind: Kind; label: string }) {
+  const box = useRef<HTMLDivElement>(null);
+  const api = useRef<{ chart: IChartApi; volume: ISeriesApi<"Histogram">; fitted: boolean }>(null);
+  const price = useRef<{ series: ISeriesApi<"Candlestick" | "Line">; markers: ISeriesMarkersPluginApi<Time>; lines: IPriceLine[] }>(null);
+
+  useEffect(() => {
+    const c = createChart(box.current!, {
+      autoSize: true,
+      layout: { background: { color: "transparent" }, textColor: css("--secondary"), fontFamily: "inherit", fontSize: 11 },
+      grid: { vertLines: { color: css("--line") }, horzLines: { color: css("--line") } },
+      rightPriceScale: { borderColor: css("--line"), scaleMargins: { top: 0.1, bottom: 0.25 } },
+      timeScale: { borderColor: css("--line"), timeVisible: true, rightOffset: 0, fixLeftEdge: true, tickMarkFormatter: hhmm },
+      localization: { locale: "ko-KR", priceFormatter: number, timeFormatter: hhmm },
+    });
+    const volume = c.addSeries(HistogramSeries, { priceScaleId: "volume", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false });
+    c.priceScale("volume").applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
+    api.current = { chart: c, volume, fitted: false };
+    return () => {
+      api.current = null;
+      price.current = null;
+      c.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    const c = api.current!.chart;
+    const [gain, loss] = [css("--gain"), css("--loss")];
+    const s = kind === "candle"
+      ? c.addSeries(CandlestickSeries, { upColor: gain, downColor: loss, borderVisible: false, wickUpColor: gain, wickDownColor: loss })
+      : c.addSeries(LineSeries, { lineWidth: 2 });
+    price.current = { series: s, markers: createSeriesMarkers(s, []), lines: [] };
+    return () => {
+      if (api.current) c.removeSeries(s);
+    };
+  }, [kind]);
+
+  useEffect(() => {
+    const p = price.current;
+    if (!api.current || !p) return;
+    const [gain, loss, muted] = [css("--gain"), css("--loss"), css("--secondary")];
+    // 장 전체 분 칸을 먼저 깔아 갱신마다 가로 위치가 같게 한다. 그래야 확대·스크롤이 유지된다.
+    const slots = new Map<number, ChartView["bars"][number] | null>();
+    for (let t = open; t <= close; t += 60) slots.set(t, null);
+    for (const b of chart.bars) slots.set(minuteOf(b.time), b);
+    const rows = [...slots].sort(([a], [b]) => a - b).map(([t, b]) => ({ time: t as UTCTimestamp, b }));
+    p.series.setData(rows.map(({ time, b }) => !b ? { time } : kind === "candle" ? { time, open: b.open, high: b.high, low: b.low, close: b.close } : { time, value: b.close }));
+    api.current.volume.setData(rows.map(({ time, b }) => b
+      ? { time, value: b.volume, color: `${b.close >= b.open ? gain : loss}73` }
+      : { time }));
+    if (!api.current.fitted) {
+      api.current.chart.timeScale().fitContent();
+      api.current.fitted = true;
+    }
+    const day = chart.bars[chart.bars.length - 1].close - chart.bars[0].open;
+    if (kind === "line") p.series.applyOptions({ color: day < 0 ? loss : day > 0 ? gain : muted });
+    p.lines.forEach((l) => p.series.removePriceLine(l));
+    p.lines = chart.lines.map((l) => p.series.createPriceLine({
+      price: l.price, title: l.label, lineStyle: LineStyle.Dashed, lineWidth: 1, axisLabelVisible: true,
+      color: l.label === "매수 기준" ? gain : l.label === "매도 기준" ? loss : muted,
+    }));
+    p.markers.setMarkers(chart.fills.map((f) => f.side === "Buy"
+      ? { time: minuteOf(f.time), position: "belowBar", shape: "arrowUp", color: gain, text: `매수 ${number(f.qty)}` }
+      : { time: minuteOf(f.time), position: "aboveBar", shape: "arrowDown", color: loss, text: `매도 ${number(f.qty)}` }));
+  }, [chart, kind]);
+
+  return <div ref={box} className="minute-canvas" role="img" aria-label={label} />;
 }

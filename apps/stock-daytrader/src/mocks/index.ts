@@ -112,15 +112,18 @@ function steps(mode: Mode): PlanStep[] {
 function chart(): ChartView {
   const [hh, mm] = kstTime().split(":").map(Number);
   const until = Math.min(Math.max(hh * 60 + mm, 9 * 60 + 30), 15 * 60 + 30);
+  const price = (i: number) => Math.round((84_135 + Math.sin(i / 18) * 180 - i * 0.4) / 5) * 5;
+  const at = (i: number) => `${String(9 + Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00`;
   const bars = Array.from({ length: until - 9 * 60 + 1 }, (_, i) => {
-    const close = Math.round((84_135 + Math.sin(i / 18) * 180 - i * 0.4) / 5) * 5;
-    const time = `${String(9 + Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00`;
-    return { time, open: close, high: close + 10, low: close - 10, close, volume: 1_000 };
+    const open = i ? price(i - 1) : 84_135;
+    const close = price(i);
+    return { time: at(i), open, high: Math.max(open, close) + 10, low: Math.min(open, close) - 10, close, volume: 800 + (i * 37) % 900 };
   });
+  const fill = (side: "Buy" | "Sell", i: number) => ({ side, code: "069500", qty: 12, price: price(i), time: at(i) });
   return {
     code: "069500", name: "KODEX 200", updated_at: bars[bars.length - 1].time, bars,
-    lines: [{ label: "매수 기준", price: 83_882.6 }, { label: "매도 기준", price: 84_135 }],
-    fills: [],
+    lines: [{ label: "매수 기준", price: 83_882.6 }, { label: "매도 기준", price: 84_135 }, { label: "손절선", price: 83_700 }],
+    fills: [fill("Buy", 25), fill("Sell", 55)].filter((f) => f.time <= bars[bars.length - 1].time),
   };
 }
 
