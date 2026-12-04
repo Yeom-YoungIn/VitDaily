@@ -1,0 +1,12 @@
+{
+  "rt_cd": "0",
+  "msg_cd": "KIOK0510",
+  "msg1": "조회가 완료되었습니다",
+  "output1": [
+    { "prdt_name": "PROSHARES ULTRAPRO QQQ", "cblc_qty13": "10.00000000", "thdt_buy_ccld_qty1": "10.00000000", "thdt_sll_ccld_qty1": "0.00000000", "ccld_qty_smtl1": "10.00000000", "ord_psbl_qty1": "10.00000000", "frcr_pchs_amt": "800.000000", "frcr_evlu_amt2": "810.000000", "evlu_pfls_amt2": "10.000000", "evlu_pfls_rt1": "1.25", "pdno": "TQQQ", "bass_exrt": "1385.2000", "buy_crcy_cd": "USD", "ovrs_now_pric1": "81.00000000", "avg_unpr3": "80.0000", "tr_mket_name": "나스닥", "natn_kor_name": "미국", "ovrs_excg_cd": "NASD", "crcy_cd": "USD" }
+  ],
+  "output2": [
+    { "crcy_cd": "USD", "crcy_cd_name": "미국 달러", "frcr_buy_amt_smtl": "800.000000", "frcr_sll_amt_smtl": "0.000000", "frcr_dncl_amt_2": "1190.000000", "frst_bltn_exrt": "1385.20000000", "frcr_buy_mgn_amt": "0.000000", "frcr_drwg_psbl_amt_1": "1190.000000" }
+  ],
+  "output3": { "pchs_amt_smtl": "1108160", "evlu_amt_smtl": "1122012", "evlu_pfls_amt_smtl": "13852", "tot_asst_amt": "2770400" }
+}

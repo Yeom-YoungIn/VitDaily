@@ -17,13 +17,16 @@ use crate::clock::{is_weekend, now_kst};
 use crate::config::TradingMode;
 use crate::strategy::Bar;
 
-const REAL_URL: &str = "https://openapi.koreainvestment.com:9443";
+pub(crate) const REAL_URL: &str = "https://openapi.koreainvestment.com:9443";
 const PAPER_URL: &str = "https://openapivts.koreainvestment.com:29443";
 /// 업종코드 2001 = 코스피200
 const KOSPI200: &str = "2001";
 /// 연속조회가 끝나지 않으면 실패로 본다(무한 루프 방지).
 const MAX_PAGES: usize = 20;
 const NO_LATENCY: u64 = u64::MAX;
+/// 연속조회 키 (요청 FK, 요청 NK, 응답 fk, 응답 nk). 국내는 100, 해외는 200자리다.
+pub(crate) type CtxKeys = [&'static str; 4];
+const CTX100: CtxKeys = ["CTX_AREA_FK100", "CTX_AREA_NK100", "ctx_area_fk100", "ctx_area_nk100"];
 pub const KEYRING_SERVICE: &str = "stock-daytrader";
 pub const KEY_FIELDS: [&str; 3] = ["app_key", "app_secret", "account_no"];
 
@@ -135,21 +138,25 @@ impl KisClient {
         self.token().await.map(drop).context("KIS 인증 확인 실패")
     }
 
-    fn base(&self) -> &'static str {
+    pub(crate) fn base(&self) -> &'static str {
         match self.mode {
             TradingMode::Paper => PAPER_URL,
             TradingMode::Live => REAL_URL,
         }
     }
 
-    fn tr(&self, live: &'static str, paper: &'static str) -> &'static str {
+    pub(crate) fn tr(&self, live: &'static str, paper: &'static str) -> &'static str {
         match self.mode {
             TradingMode::Paper => paper,
             TradingMode::Live => live,
         }
     }
 
-    fn account(&self) -> (String, String) {
+    pub(crate) fn mode(&self) -> TradingMode {
+        self.mode
+    }
+
+    pub(crate) fn account(&self) -> (String, String) {
         let (cano, prdt) = self.account_no.split_once('-').expect("validated in new");
         (cano.to_string(), prdt.to_string())
     }
@@ -220,13 +227,14 @@ impl KisClient {
         Ok(h)
     }
 
-    fn note_rate_limited(&self, tr_id: &str, attempt: u32) {
+    fn note_rate_limited(&self, events_dir: &Path, tr_id: &str, attempt: u32) {
         let msg = format!("{tr_id} 초당 호출 한도 초과, {}ms 후 재시도 ({}/{})", self.rate_limit_backoff.as_millis(), attempt + 1, self.rate_limit_retries);
         log::warn!("{msg}");
-        crate::runtime::record_event(&self.events_dir, crate::events::Level::Warn, "Broker API", &msg, None);
+        crate::runtime::record_event(events_dir, crate::events::Level::Warn, "Broker API", &msg, None);
     }
 
-    async fn get(&self, base: &str, path: &str, tr_id: &str, query: &[(&str, String)], tr_cont: &str) -> anyhow::Result<(Value, String)> {
+    /// 조회. 한도 초과 재시도 이벤트는 호출한 엔진 폴더(`events_dir`)에 남긴다(클라이언트를 국장·미장이 같이 쓴다).
+    pub(crate) async fn get(&self, events_dir: &Path, base: &str, path: &str, tr_id: &str, query: &[(&str, String)], tr_cont: &str) -> anyhow::Result<(Value, String)> {
         let headers = self.headers(tr_id, tr_cont).await?;
         for attempt in 0.. {
             self.throttle().await;
@@ -238,7 +246,7 @@ impl KisClient {
             let text = res.text().await.map_err(reqwest::Error::without_url)
                 .with_context(|| format!("KIS {tr_id} {path}"))?;
             if attempt < self.rate_limit_retries && is_rate_limited(&text) {
-                self.note_rate_limited(tr_id, attempt);
+                self.note_rate_limited(events_dir, tr_id, attempt);
                 tokio::time::sleep(self.rate_limit_backoff).await;
                 continue;
             }
@@ -249,7 +257,7 @@ impl KisClient {
         unreachable!()
     }
 
-    async fn post(&self, path: &str, tr_id: &str, body: Value) -> anyhow::Result<Value> {
+    pub(crate) async fn post(&self, path: &str, tr_id: &str, body: Value) -> anyhow::Result<Value> {
         let headers = self.headers(tr_id, "").await?;
         self.throttle().await;
         let start = Instant::now();
@@ -261,16 +269,16 @@ impl KisClient {
     }
 
     /// 연속조회(tr_cont M/F → 다음 요청 N, CTX_AREA_*100 전달)를 끝까지 따라간다.
-    async fn get_pages(&self, path: &str, tr_id: &str, query: Vec<(&str, String)>) -> anyhow::Result<Vec<Value>> {
+    pub(crate) async fn get_pages(&self, events_dir: &Path, path: &str, tr_id: &str, query: Vec<(&str, String)>, ctx: CtxKeys) -> anyhow::Result<Vec<Value>> {
         let (mut fk, mut nk, mut cont) = (String::new(), String::new(), String::new());
         let mut pages = Vec::new();
         for _ in 0..MAX_PAGES {
             let mut q = query.clone();
-            q.push(("CTX_AREA_FK100", fk.clone()));
-            q.push(("CTX_AREA_NK100", nk.clone()));
-            let (v, next) = self.get(self.base(), path, tr_id, &q, &cont).await?;
-            fk = v["ctx_area_fk100"].as_str().unwrap_or("").to_string();
-            nk = v["ctx_area_nk100"].as_str().unwrap_or("").to_string();
+            q.push((ctx[0], fk.clone()));
+            q.push((ctx[1], nk.clone()));
+            let (v, next) = self.get(events_dir, self.base(), path, tr_id, &q, &cont).await?;
+            fk = v[ctx[2]].as_str().unwrap_or("").to_string();
+            nk = v[ctx[3]].as_str().unwrap_or("").to_string();
             pages.push(v);
             if !matches!(next.as_str(), "M" | "F") {
                 return Ok(pages);
@@ -284,6 +292,7 @@ impl KisClient {
         let (cano, prdt) = self.account();
         let s = |v: &str| v.to_string();
         self.get_pages(
+            &self.events_dir,
             "/uapi/domestic-stock/v1/trading/inquire-balance",
             self.tr("TTTC8434R", "VTTC8434R"),
             vec![
@@ -297,6 +306,7 @@ impl KisClient {
                 ("FNCG_AMT_AUTO_RDPT_YN", s("N")),
                 ("PRCS_DVSN", s("01")),
             ],
+            CTX100,
         )
         .await
     }
@@ -327,7 +337,7 @@ impl Broker for KisClient {
         }
         let ymd = date.format("%Y%m%d").to_string();
         let q = [("BASS_DT", ymd), ("CTX_AREA_NK", String::new()), ("CTX_AREA_FK", String::new())];
-        let (v, _) = self.get(REAL_URL, "/uapi/domestic-stock/v1/quotations/chk-holiday", "CTCA0903R", &q, "").await?;
+        let (v, _) = self.get(&self.events_dir, REAL_URL, "/uapi/domestic-stock/v1/quotations/chk-holiday", "CTCA0903R", &q, "").await?;
         parse_holiday(&v, date)
     }
 
@@ -341,7 +351,7 @@ impl Broker for KisClient {
             ("FID_ETC_CLS_CODE", String::new()),
         ];
         let path = "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice";
-        let (v, _) = self.get(self.base(), path, "FHKST03010200", &q, "").await?;
+        let (v, _) = self.get(&self.events_dir, self.base(), path, "FHKST03010200", &q, "").await?;
         parse_minute_bars(&v, now.date_naive(), STOCK_KEYS)
     }
 
@@ -358,7 +368,7 @@ impl Broker for KisClient {
                 ("FID_PERIOD_DIV_CODE", "D".to_string()),
             ];
             let path = "/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice";
-            let (v, _) = self.get(PAPER_URL, path, "FHKUP03500100", &q, "").await?;
+            let (v, _) = self.get(&self.events_dir, PAPER_URL, path, "FHKUP03500100", &q, "").await?;
             return Ok(vec![parse_index_daily(&v, today)?]);
         }
         let q = [
@@ -369,7 +379,7 @@ impl Broker for KisClient {
             ("FID_PW_DATA_INCU_YN", "N".to_string()),
         ];
         let path = "/uapi/domestic-stock/v1/quotations/inquire-time-indexchartprice";
-        let (v, _) = self.get(REAL_URL, path, "FHKUP03500200", &q, "").await?;
+        let (v, _) = self.get(&self.events_dir, REAL_URL, path, "FHKUP03500200", &q, "").await?;
         parse_minute_bars(&v, today, INDEX_KEYS)
     }
 
@@ -409,6 +419,7 @@ impl Broker for KisClient {
         let s = |v: &str| v.to_string();
         let pages = self
             .get_pages(
+                &self.events_dir,
                 "/uapi/domestic-stock/v1/trading/inquire-daily-ccld",
                 self.tr("TTTC0081R", "VTTC0081R"),
                 vec![
@@ -426,6 +437,7 @@ impl Broker for KisClient {
                     ("INQR_DVSN_3", s("00")),
                     ("EXCG_ID_DVSN_CD", s("KRX")),
                 ],
+                CTX100,
             )
             .await?;
         let mut out = Vec::new();
@@ -472,11 +484,11 @@ fn write_secret_json<T: Serialize>(path: &Path, v: &T) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn str_field<'a>(v: &'a Value, k: &str) -> anyhow::Result<&'a str> {
+pub(crate) fn str_field<'a>(v: &'a Value, k: &str) -> anyhow::Result<&'a str> {
     v[k].as_str().map(str::trim).ok_or_else(|| anyhow!("missing field {k}"))
 }
 
-fn num(v: &Value, k: &str) -> anyhow::Result<f64> {
+pub(crate) fn num(v: &Value, k: &str) -> anyhow::Result<f64> {
     let s = str_field(v, k)?;
     s.parse::<f64>().with_context(|| format!("{k}={s:?}"))
 }
@@ -486,12 +498,12 @@ fn qty(v: &Value, k: &str) -> anyhow::Result<u64> {
     s.parse::<u64>().with_context(|| format!("{k}={s:?}"))
 }
 
-fn hms(v: &Value, k: &str) -> anyhow::Result<NaiveTime> {
+pub(crate) fn hms(v: &Value, k: &str) -> anyhow::Result<NaiveTime> {
     let s = str_field(v, k)?;
     NaiveTime::parse_from_str(s, "%H%M%S").with_context(|| format!("{k}={s:?}"))
 }
 
-fn rows<'a>(v: &'a Value, k: &str) -> anyhow::Result<&'a Vec<Value>> {
+pub(crate) fn rows<'a>(v: &'a Value, k: &str) -> anyhow::Result<&'a Vec<Value>> {
     v[k].as_array().ok_or_else(|| anyhow!("missing array {k}"))
 }
 
@@ -554,6 +566,7 @@ fn parse_balance(pages: &[Value]) -> anyhow::Result<Balance> {
         positions,
         cash_krw: num(summary, "dnca_tot_amt")?,
         total_eval_krw: num(summary, "tot_evlu_amt")?,
+        fx_krw: None,
     })
 }
 
@@ -599,7 +612,7 @@ pub(crate) fn parse_index_daily(v: &Value, date: NaiveDate) -> anyhow::Result<Ba
         .ok_or_else(|| anyhow!("no index daily row for {date}"))?;
     let [o, h, l, c] = INDEX_KEYS;
     Ok(Bar {
-        time: crate::runtime::market_open(),
+        time: crate::config::Market::Kr.open(),
         open: num(r, o)?,
         high: num(r, h)?,
         low: num(r, l)?,
@@ -718,7 +731,7 @@ mod tests {
     fn rate_limit_retry_is_recorded_as_warn_event() {
         let dir = tempfile::tempdir().unwrap();
         let c = KisClient::new(TradingMode::Paper, "k".into(), "s".into(), "12345678-01".into(), dir.path(), Duration::ZERO, 3, Duration::from_millis(1500)).unwrap();
-        c.note_rate_limited("VTTC8434R", 0);
+        c.note_rate_limited(dir.path(), "VTTC8434R", 0);
         let log = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap_or_default();
         assert!(log.contains(r#""level":"WARN""#) && log.contains("VTTC8434R 초당 호출 한도 초과, 1500ms 후 재시도 (1/3)"), "{log}");
     }
