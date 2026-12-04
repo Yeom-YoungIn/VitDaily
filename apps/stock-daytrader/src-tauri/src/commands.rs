@@ -221,8 +221,10 @@ pub async fn get_holdings(mode: TradingMode, engines: State<'_, Shared>) -> Resu
 pub fn get_trades(mode: TradingMode, from: NaiveDate, to: NaiveDate, engines: State<Shared>) -> Result<Vec<journal::TradeRow>, String> {
     let dir = data_dir();
     let settings = config::load_settings(&dir).map_err(|e| format!("{e:#}"))?;
-    let mut rows = journal::trades(&engine_dir(mode), from, to, settings.fee_rate).map_err(|e| format!("{e:#}"))?;
     let handle = engines.lock().unwrap().handle(mode);
+    // 일지 파일을 읽는 동안 엔진이 화면 상태를 못 쓰지 않게 복사해 두고 잠금을 푼다.
+    let live = handle.as_ref().and_then(|h| h.view.lock().unwrap().day_record.clone()).filter(|day| day.mode == mode);
+    let mut rows = journal::trades(&engine_dir(mode), from, to, settings.fee_rate, live.as_ref()).map_err(|e| format!("{e:#}"))?;
     let view = handle.as_ref().map(|h| h.view.lock().unwrap());
     let positions = view.as_ref().and_then(|v| v.balance.as_ref())
         .and_then(|(_, value)| value.as_ref().ok()).map(|b| &b.positions);

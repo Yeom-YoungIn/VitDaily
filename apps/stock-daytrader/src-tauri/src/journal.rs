@@ -70,16 +70,27 @@ pub struct TradeRow {
     pub status: &'static str,
 }
 
-pub fn trades(dir: &Path, from: NaiveDate, to: NaiveDate, fee_rate: f64) -> anyhow::Result<Vec<TradeRow>> {
+/// `live`는 엔진 메모리의 오늘 기록이다. 일지는 장 마감에 저장되므로 그 전에는 이것으로 오늘 체결을 보인다.
+pub fn trades(dir: &Path, from: NaiveDate, to: NaiveDate, fee_rate: f64, live: Option<&DayRecord>) -> anyhow::Result<Vec<TradeRow>> {
     let range = from..=to;
+    let mut live = live.filter(|day| range.contains(&day.date));
     let mut rows = Vec::new();
     for path in journal_paths(dir)? {
         let date = path.file_stem().and_then(|name| name.to_str()).and_then(|name| name.parse::<NaiveDate>().ok());
         if date.is_some_and(|date| range.contains(&date)) {
             if let Some(day) = read_json::<DayRecord>(&path)?.filter(|day| range.contains(&day.date)) {
+                // 대시보드와 같은 규칙: 같은 날이면 메모리 기록을 쓰되, 저장본 체결이 더 많으면 저장본을 쓴다.
+                match live {
+                    Some(l) if l.date == day.date && l.fills.len() >= day.fills.len() => continue,
+                    Some(l) if l.date == day.date => live = None,
+                    _ => {}
+                }
                 rows.extend(trades_for_day(&day, fee_rate));
             }
         }
+    }
+    if let Some(day) = live {
+        rows.extend(trades_for_day(day, fee_rate));
     }
     rows.sort_by_key(|row| Reverse(row.at));
     Ok(rows)
@@ -303,16 +314,31 @@ pub(crate) mod tests {
         day.date = date.pred_opt().unwrap();
         save_day(dir.path(), &day).unwrap();
 
-        let rows = trades(dir.path(), date, date, 0.00015).unwrap();
+        let rows = trades(dir.path(), date, date, 0.00015, None).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].at, date.and_hms_opt(10, 2, 0).unwrap());
         assert_eq!(rows[0].amount, 30_000.0);
         assert!((rows[0].realized_pnl.unwrap() - 3991.6).abs() < 1e-8);
         assert_eq!(rows[1].realized_pnl, None);
         std::fs::write(dir.path().join("journal/2026-01-01.json"), "{bad").unwrap();
-        assert!(trades(dir.path(), date, date, 0.00015).is_ok());
+        assert!(trades(dir.path(), date, date, 0.00015, None).is_ok());
         let earlier = date.pred_opt().unwrap();
-        assert!(trades(dir.path(), earlier, date, 0.00015).is_err());
+        assert!(trades(dir.path(), earlier, date, 0.00015, None).is_err());
+    }
+
+    #[test]
+    fn trades_include_live_day_before_journal_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let mut live = record(date, None, vec![]);
+        live.fills = vec![fill(Side::Buy, 1, 10_000.0, 0)];
+        assert_eq!(trades(dir.path(), date, date, 0.00015, Some(&live)).unwrap().len(), 1, "일지 저장 전 오늘 체결을 보인다");
+
+        // 저장 직전 스냅샷이면 저장본에 체결이 더 있다. 그때는 저장본만 쓴다(중복 없음).
+        let mut saved = live.clone();
+        saved.fills.push(fill(Side::Sell, 1, 10_500.0, 1));
+        save_day(dir.path(), &saved).unwrap();
+        assert_eq!(trades(dir.path(), date, date, 0.00015, Some(&live)).unwrap().len(), 2);
     }
 
     #[test]
@@ -324,7 +350,7 @@ pub(crate) mod tests {
         day.fills = vec![fill(Side::Sell, 2, 15_000.0, 0)];
         save_day(dir.path(), &day).unwrap();
 
-        let rows = trades(dir.path(), date, date, 0.00015).unwrap();
+        let rows = trades(dir.path(), date, date, 0.00015, None).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].realized_pnl, None);
 
@@ -333,7 +359,7 @@ pub(crate) mod tests {
         next.carry_fill_costs.insert(0, 13_000.0);
         save_day(dir.path(), &merge_same_day(day, next)).unwrap();
 
-        let rows = trades(dir.path(), date, date, 0.00015).unwrap();
+        let rows = trades(dir.path(), date, date, 0.00015, None).unwrap();
         assert!((rows[0].realized_pnl.unwrap() - 3991.6).abs() < 1e-8);
         assert_eq!(rows[1].realized_pnl, None);
     }
