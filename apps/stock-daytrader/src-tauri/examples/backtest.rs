@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use chrono::NaiveDate;
 use serde::Deserialize;
 use stock_daytrader_lib::backtest::{simulate_day, DayInput};
-use stock_daytrader_lib::config::{load_settings, Instrument, RiskSettings};
+use stock_daytrader_lib::config::{load_settings, Instrument, Market, RiskSettings, TradingMode};
 use stock_daytrader_lib::judgment::Regime;
 use stock_daytrader_lib::scoring::actual_regime;
 use stock_daytrader_lib::storage::data_dir;
@@ -63,7 +63,8 @@ fn group(assumed: Regime, actual: Regime) -> &'static str {
 fn main() -> anyhow::Result<()> {
     let dir = data_dir();
     let history = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| dir.join("history"));
-    let settings = load_settings(&dir)?;
+    // 백테스트는 국장 모의 엔진의 종목·위험 설정을 기준으로 한다.
+    let settings = load_settings(&dir)?.for_engine(Market::Kr, TradingMode::Paper);
     let index_days: BTreeMap<NaiveDate, IndexDay> = std::fs::read_to_string(history.join("kospi200_daily.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<Vec<IndexDay>>(&t).ok())

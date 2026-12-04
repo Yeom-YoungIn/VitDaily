@@ -501,7 +501,11 @@ mod tests {
         let journal = engine_dir_in(dir.path(), Market::Kr, TradingMode::Paper).join("journal");
         std::fs::create_dir_all(&journal).unwrap();
         std::fs::write(journal.join(format!("{}.json", kst(17, 0).date_naive())), "{}").unwrap();
-        config::save_settings(dir.path(), &config::Settings { engines: config::Engines { paper: config::EngineSettings { enabled: false, daily_budget_krw: 0 }, ..Default::default() }, ..Default::default() }).unwrap();
+        config::save_settings(dir.path(), &config::Settings { engines: {
+            let mut e = config::Engines::default();
+            e.paper.enabled = false;
+            e
+        }, ..Default::default() }).unwrap();
         assert_eq!(block_on(set_enabled(&shared, dir.path(), (Market::Kr, TradingMode::Paper), true, false, kst(17, 0), fake_launch(None))), Ok(None), "장 마감(15:30) 뒤 켜기는 오늘 기록을 건드리지 않는다");
         assert_eq!(shared.lock().unwrap().status((Market::Kr, TradingMode::Paper)), EngineStatus::Running);
         assert!(config::load_settings(dir.path()).unwrap().engines.paper.enabled);

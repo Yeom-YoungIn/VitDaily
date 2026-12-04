@@ -144,7 +144,7 @@ pub fn get_dashboard(market: Market, mode: TradingMode, engines: State<Shared>) 
     let root = data_dir();
     let dir = market_dir_in(&root, market);
     let err = |e: anyhow::Error| format!("{e:#}");
-    let settings = config::load_settings(&root).map_err(err)?.for_market(market);
+    let settings = config::load_settings(&root).map_err(err)?.for_engine(market, mode);
     let snapshot = market.now();
     let key = (market, mode);
     let (handle, status) = {
@@ -236,7 +236,7 @@ pub async fn get_holdings(market: Market, mode: TradingMode, engines: State<'_, 
 
 #[tauri::command]
 pub fn get_trades(market: Market, mode: TradingMode, from: NaiveDate, to: NaiveDate, engines: State<Shared>) -> Result<Vec<journal::TradeRow>, String> {
-    let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_market(market);
+    let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_engine(market, mode);
     let handle = engines.lock().unwrap().handle((market, mode));
     // 일지 파일을 읽는 동안 엔진이 화면 상태를 못 쓰지 않게 복사해 두고 잠금을 푼다.
     let live = handle.as_ref().and_then(|h| h.view.lock().unwrap().day_record.clone()).filter(|day| day.mode == mode);
@@ -259,7 +259,7 @@ pub fn get_trades(market: Market, mode: TradingMode, from: NaiveDate, to: NaiveD
 
 #[tauri::command]
 pub fn get_retro(market: Market, mode: TradingMode, date: NaiveDate, engines: State<Shared>) -> Result<Option<crate::retro::RetroView>, String> {
-    let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_market(market);
+    let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_engine(market, mode);
     let dir = engine_dir(market, mode);
     let live = engines.lock().unwrap().handle((market, mode)).and_then(|h| h.view.lock().unwrap().day_record.clone());
     let live = live.filter(|day| day.mode == mode && day.date == date);
@@ -475,11 +475,7 @@ fn validate_times(t: &config::Times) -> Result<(), String> {
 
 #[tauri::command]
 pub fn save_settings(settings: Settings) -> Result<(), String> {
-    let r = &settings.risk;
-    let pcts = [r.per_trade_stop_pct, r.daily_loss_pct, r.invalidation_move_pct, r.sideways_invalidation_pct, r.monthly_loss_pct];
-    if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 || settings.pending_ticks == 0 || settings.sell_fail_alert == 0 {
-        return Err("위험 한도는 0보다 커야 합니다".into());
-    }
+    validate_risk(&settings)?;
     if settings.bars_save_interval_min == 0 {
         return Err("분봉 저장 간격은 1분 이상이어야 합니다".into());
     }
@@ -492,6 +488,21 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
         return Err("미장 지정가 여유는 0 초과 100 미만이어야 합니다".into());
     }
     save_keeping_enabled(&data_dir(), settings).map_err(|e| format!("설정을 저장하지 못했습니다: {e:#}"))
+}
+
+/// 위험 한도는 네 엔진(국장·미장 × 모의·실전) 모두 본다.
+fn validate_risk(settings: &Settings) -> Result<(), String> {
+    let (kr, us) = (&settings.engines, &settings.us.engines);
+    for (name, r) in [("국장 모의", &kr.paper.risk), ("국장 실전", &kr.live.risk), ("미장 모의", &us.paper.risk), ("미장 실전", &us.live.risk)] {
+        let pcts = [r.per_trade_stop_pct, r.daily_loss_pct, r.invalidation_move_pct, r.sideways_invalidation_pct, r.monthly_loss_pct];
+        if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 {
+            return Err(format!("{name} 위험 한도는 0보다 커야 합니다"));
+        }
+    }
+    if settings.pending_ticks == 0 || settings.sell_fail_alert == 0 {
+        return Err("위험 한도는 0보다 커야 합니다".into());
+    }
+    Ok(())
 }
 
 /// 엔진 켜기·끄기는 `set_engine_enabled`만 바꾼다. 화면이 들고 있던 오래된 값으로 덮지 않는다.
@@ -593,6 +604,17 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         assert_eq!(rt.block_on(resume_now(&h)), Err("실전 모드에서는 사용할 수 없습니다".to_string()));
         assert!(rx.try_recv().is_err(), "실전이면 런타임에 요청을 보내지 않는다");
+    }
+
+    #[test]
+    fn risk_validation_covers_every_engine() {
+        assert_eq!(validate_risk(&Settings::default()), Ok(()));
+        let mut s = Settings::default();
+        s.us.engines.live.risk.max_entries_per_day = 0;
+        assert!(validate_risk(&s).is_err(), "미장 실전 엔진의 위험 한도도 검증한다");
+        let mut s = Settings::default();
+        s.engines.paper.risk.daily_loss_pct = 0.0;
+        assert!(validate_risk(&s).is_err(), "국장 모의 엔진의 위험 한도도 검증한다");
     }
 
     #[test]

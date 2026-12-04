@@ -197,7 +197,7 @@ impl Broker for KisUs {
     }
 
     async fn minute_bars(&self, code: &str) -> anyhow::Result<MinuteBars> {
-        // 미장 종목명은 설정 매핑(us.mapping)의 name 을 쓴다.
+        // 미장 종목명은 그 엔진 설정 매핑(us.engines.*.mapping)의 name 을 쓴다.
         Ok(MinuteBars { name: String::new(), bars: self.bars(code).await? })
     }
 

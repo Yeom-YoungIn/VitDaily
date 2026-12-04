@@ -347,7 +347,7 @@ pub async fn run<B: Broker>(
         }
         let now = market.now();
         let mut date = now.date_naive();
-        let parsed = config::load_settings(&settings_dir).map(|s| s.for_market(market)).and_then(|s| {
+        let parsed = config::load_settings(&settings_dir).map(|s| s.for_engine(market, mode)).and_then(|s| {
             let times = (parse_hm(&s.times.plan)?, parse_hm(&s.times.day_close)?);
             Ok((s, times))
         });

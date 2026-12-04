@@ -2,6 +2,7 @@ use crate::storage;
 use crate::strategy::StrategyKind;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -110,6 +111,8 @@ pub struct EngineSettings {
     pub enabled: bool,
     /// 0 = 거래 안 함. 시장 통화 단위(국장 원, 미장 달러)다.
     pub daily_budget_krw: u64,
+    pub mapping: Mapping,
+    pub risk: RiskSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -130,8 +133,8 @@ impl Engines {
 impl Default for Engines {
     fn default() -> Self {
         Self {
-            paper: EngineSettings { enabled: true, daily_budget_krw: 0 },
-            live: EngineSettings { enabled: false, daily_budget_krw: 0 },
+            paper: EngineSettings { enabled: true, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk() },
+            live: EngineSettings { enabled: false, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk() },
         }
     }
 }
@@ -144,7 +147,11 @@ pub struct Settings {
     pub times: Times,
     pub vote: VoteSettings,
     pub scoring: ScoringSettings,
+    /// 실행용 값. 저장하지 않고 `for_engine`이 그 엔진 값으로 채운다.
+    #[serde(skip, default = "default_risk")]
     pub risk: RiskSettings,
+    /// 실행용 값. 저장하지 않고 `for_engine`이 그 엔진 값으로 채운다.
+    #[serde(skip, default = "kr_mapping")]
     pub mapping: Mapping,
     pub context: ContextSettings,
     /// KIS 요청 사이 최소 간격. 모의 서버 한도가 초당 약 1회다.
@@ -187,6 +194,8 @@ pub struct Settings {
 pub struct UsSettings {
     pub engines: Engines,
     pub times: Times,
+    /// 저장하지 않는다. 엔진별 값은 `engines.*.mapping`이다.
+    #[serde(skip)]
     pub mapping: Mapping,
     /// 장 유형 판단에 쓰는 지수 대용 종목(KOSPI200 지수 역할)
     pub index_code: String,
@@ -202,7 +211,12 @@ impl Default for UsSettings {
         // 국장 매핑과 같은 장 유형 전략
         let kr = kr_mapping();
         let inst = |code: &str, name: &str, from: &Instrument| Instrument { code: s(code), name: s(name), strategy: from.strategy.clone() };
-        let off = EngineSettings { enabled: false, daily_budget_krw: 0 };
+        let mapping = Mapping {
+            up: inst("TQQQ", "ProShares UltraPro QQQ", &kr.up),
+            down: inst("SQQQ", "ProShares UltraPro Short QQQ", &kr.down),
+            sideways: inst("QQQ", "Invesco QQQ Trust", &kr.sideways),
+        };
+        let off = EngineSettings { enabled: false, daily_budget_krw: 0, mapping: mapping.clone(), risk: default_risk() };
         Self {
             engines: Engines { paper: off.clone(), live: off },
             // 진입 시작·무효화 종료는 국장의 개장 대비 간격(+5분, +60분)을 09:30 개장에 옮긴 값이다.
@@ -217,11 +231,7 @@ impl Default for UsSettings {
                 midday_deadline: s("11:25"),
                 midday_plan: s("11:30"),
             },
-            mapping: Mapping {
-                up: inst("TQQQ", "ProShares UltraPro QQQ", &kr.up),
-                down: inst("SQQQ", "ProShares UltraPro Short QQQ", &kr.down),
-                sideways: inst("QQQ", "Invesco QQQ Trust", &kr.sideways),
-            },
+            mapping,
             index_code: s("QQQ"),
             exchange: s("NASD"),
             limit_offset_pct: 0.3,
@@ -239,6 +249,14 @@ impl Settings {
             s.mapping = self.us.mapping.clone();
             s.engines = self.us.engines.clone();
         }
+        s
+    }
+
+    /// 그 엔진이 쓰는 설정. `for_market` 결과의 종목 매핑·위험 한도를 그 엔진 값으로 바꾼다.
+    pub fn for_engine(&self, market: Market, mode: TradingMode) -> Settings {
+        let mut s = self.for_market(market);
+        let e = s.engines.get_mut(mode).clone();
+        (s.mapping, s.risk) = (e.mapping, e.risk);
         s
     }
 
@@ -284,6 +302,19 @@ fn kr_mapping() -> Mapping {
     }
 }
 
+fn default_risk() -> RiskSettings {
+    RiskSettings {
+        per_trade_stop_pct: 1.5,
+        daily_loss_pct: 2.0,
+        invalidation_move_pct: 0.7,
+        sideways_invalidation_pct: 1.0,
+        monthly_loss_pct: 8.0,
+        max_entries_per_day: 3,
+        trailing_start_pct: default_trailing_start_pct(),
+        trailing_pct: default_trailing_pct(),
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         let s = |v: &str| v.to_string();
@@ -303,16 +334,7 @@ impl Default for Settings {
             },
             vote: VoteSettings { window_days: 20, top_k: 3, min_share: 0.6, use_confidence: false },
             scoring: ScoringSettings { regime_threshold_pct: 0.5 },
-            risk: RiskSettings {
-                per_trade_stop_pct: 1.5,
-                daily_loss_pct: 2.0,
-                invalidation_move_pct: 0.7,
-                sideways_invalidation_pct: 1.0,
-                monthly_loss_pct: 8.0,
-                max_entries_per_day: 3,
-                trailing_start_pct: default_trailing_start_pct(),
-                trailing_pct: default_trailing_pct(),
-            },
+            risk: default_risk(),
             mapping: kr_mapping(),
             context: ContextSettings { recent_days: 10, history_days: 60 },
             kis_min_interval_ms: default_kis_min_interval_ms(),
@@ -349,14 +371,39 @@ pub struct RuntimeState {
 
 pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
     let Some(mut v) = storage::read_json::<serde_json::Value>(&dir.join("settings.json"))? else { return Ok(Settings::default()) };
-    // 단일 엔진 시절 파일: 최상위 mode·daily_budget_krw를 engines로 옮긴다.
-    if let Some(o) = v.as_object_mut().filter(|o| !o.contains_key("engines")) {
-        let mut e = Engines::default();
-        e.paper.daily_budget_krw = o.get("daily_budget_krw").and_then(|b| b.as_u64()).unwrap_or(0);
-        e.live.enabled = o.get("mode").and_then(|m| m.as_str()) == Some("Live");
-        o.insert("engines".into(), serde_json::to_value(e)?);
+    if let Some(o) = v.as_object_mut() {
+        // 단일 엔진 시절 파일: 최상위 mode·daily_budget_krw를 engines로 옮긴다.
+        if !o.contains_key("engines") {
+            let budget = o.get("daily_budget_krw").and_then(|b| b.as_u64()).unwrap_or(0);
+            let live = o.get("mode").and_then(|m| m.as_str()) == Some("Live");
+            o.insert("engines".into(), json!({ "paper": { "enabled": true, "daily_budget_krw": budget }, "live": { "enabled": live, "daily_budget_krw": 0 } }));
+        }
+        // 엔진별 mapping·risk가 없던 파일: 국장은 최상위 mapping, 미장은 us.mapping, 위험 한도는 둘 다 최상위 risk를 복사한다.
+        let risk = o.get("risk").cloned();
+        let kr = o.get("mapping").cloned();
+        fill_engines(o.get_mut("engines"), kr, risk.clone());
+        if let Some(us) = o.entry("us").or_insert_with(|| json!({})).as_object_mut() {
+            let off = json!({ "enabled": false, "daily_budget_krw": 0 });
+            us.entry("engines").or_insert_with(|| json!({ "paper": off, "live": off }));
+            let mapping = us.get("mapping").cloned().unwrap_or(serde_json::to_value(UsSettings::default().mapping)?);
+            // 최상위 risk도 없는 새 형식 파일에서 미장 섹션만 빠졌으면 기본값을 쓴다.
+            let risk = risk.unwrap_or(serde_json::to_value(default_risk())?);
+            fill_engines(us.get_mut("engines"), Some(mapping), Some(risk));
+        }
     }
     Ok(serde_json::from_value(v)?)
+}
+
+fn fill_engines(engines: Option<&mut serde_json::Value>, mapping: Option<serde_json::Value>, risk: Option<serde_json::Value>) {
+    let Some(engines) = engines else { return };
+    for mode in ["paper", "live"] {
+        let Some(e) = engines.get_mut(mode).and_then(|e| e.as_object_mut()) else { continue };
+        for (k, v) in [("mapping", &mapping), ("risk", &risk)] {
+            if let (false, Some(v)) = (e.contains_key(k), v) {
+                e.insert(k.into(), v.clone());
+            }
+        }
+    }
 }
 
 pub fn save_settings(dir: &Path, s: &Settings) -> anyhow::Result<()> {
@@ -427,18 +474,102 @@ mod tests {
             let o = v.as_object_mut().unwrap();
             o.remove("engines");
             o.remove("fee_rate");
+            let mut m = kr_mapping();
+            m.up.code = "444444".into();
+            o.insert("mapping".into(), serde_json::to_value(m).unwrap());
+            o.insert("risk".into(), serde_json::to_value(default_risk()).unwrap());
             v
         };
         std::fs::write(dir.path().join("settings.json"), legacy(TradingMode::Paper).to_string()).unwrap();
         let s = load_settings(dir.path()).unwrap();
-        assert_eq!(s.engines.paper, EngineSettings { enabled: true, daily_budget_krw: 500_000 });
-        assert_eq!(s.engines.live, EngineSettings { enabled: false, daily_budget_krw: 0 });
+        assert_eq!((s.engines.paper.enabled, s.engines.paper.daily_budget_krw), (true, 500_000));
+        assert_eq!((s.engines.live.enabled, s.engines.live.daily_budget_krw), (false, 0));
         assert_eq!(s.fee_rate, 0.00015);
+        assert_eq!((s.engines.paper.mapping.up.code.as_str(), s.engines.live.mapping.up.code.as_str()), ("444444", "444444"), "단일 엔진 시절 매핑도 두 엔진에 옮긴다");
         std::fs::write(dir.path().join("settings.json"), legacy(TradingMode::Live).to_string()).unwrap();
         assert!(load_settings(dir.path()).unwrap().engines.live.enabled);
         let saved = Settings { daily_budget_krw: 1, ..Settings::default() };
         save_settings(dir.path(), &saved).unwrap();
         assert_eq!(load_settings(dir.path()).unwrap().engines.paper.daily_budget_krw, 0, "engines가 있으면 그대로 쓴다");
+    }
+
+    /// 엔진 항목에 mapping·risk가 없는 예전 파일
+    fn legacy_without_engine_mapping_risk() -> (serde_json::Value, Mapping, Mapping, RiskSettings) {
+        let mut kr = kr_mapping();
+        kr.up.code = "111111".into();
+        let mut us = UsSettings::default().mapping;
+        us.up.code = "UPRO".into();
+        let risk = RiskSettings { max_entries_per_day: 7, ..default_risk() };
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v["mapping"] = serde_json::to_value(&kr).unwrap();
+        v["risk"] = serde_json::to_value(&risk).unwrap();
+        v["us"]["mapping"] = serde_json::to_value(&us).unwrap();
+        for e in ["paper", "live"] {
+            for k in ["mapping", "risk"] {
+                v["engines"][e].as_object_mut().unwrap().remove(k);
+                v["us"]["engines"][e].as_object_mut().unwrap().remove(k);
+            }
+        }
+        (v, kr, us, risk)
+    }
+
+    #[test]
+    fn legacy_mapping_risk_copied_to_each_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, kr, us, risk) = legacy_without_engine_mapping_risk();
+        std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
+        let s = load_settings(dir.path()).unwrap();
+        for e in [&s.engines.paper, &s.engines.live] {
+            assert_eq!((&e.mapping, &e.risk), (&kr, &risk), "국장 엔진은 최상위 값을 받는다");
+        }
+        for e in [&s.us.engines.paper, &s.us.engines.live] {
+            assert_eq!((&e.mapping, &e.risk), (&us, &risk), "미장 엔진은 us.mapping과 최상위 risk를 받는다");
+        }
+
+        let mut own = kr_mapping();
+        own.up.code = "222222".into();
+        v["engines"]["live"]["mapping"] = serde_json::to_value(&own).unwrap();
+        std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
+        let s = load_settings(dir.path()).unwrap();
+        assert_eq!(s.engines.live.mapping, own, "엔진별 값이 있으면 최상위 값으로 덮지 않는다");
+        assert_eq!(s.engines.paper.mapping, kr);
+    }
+
+    #[test]
+    fn engine_settings_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), legacy_without_engine_mapping_risk().0.to_string()).unwrap();
+        let migrated = load_settings(dir.path()).unwrap();
+        save_settings(dir.path(), &migrated).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.json")).unwrap()).unwrap();
+        assert!(saved.get("mapping").is_none() && saved.get("risk").is_none() && saved["us"].get("mapping").is_none(), "최상위 값은 저장하지 않는다");
+        let reloaded = load_settings(dir.path()).unwrap();
+        assert_eq!(reloaded, migrated);
+        assert_eq!(reloaded.engines.paper.mapping.up.code, "111111");
+    }
+
+    #[test]
+    fn live_change_leaves_paper() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        s.engines.live.mapping.up.code = "333333".into();
+        s.engines.live.risk.max_entries_per_day = 9;
+        save_settings(dir.path(), &s).unwrap();
+        let s = load_settings(dir.path()).unwrap();
+        let (paper, live) = (s.for_engine(Market::Kr, TradingMode::Paper), s.for_engine(Market::Kr, TradingMode::Live));
+        assert_eq!((live.mapping.up.code.as_str(), live.risk.max_entries_per_day), ("333333", 9));
+        assert_eq!((&paper.mapping, &paper.risk), (&kr_mapping(), &default_risk()), "실전만 바꾸면 모의는 그대로다");
+    }
+
+    #[test]
+    fn for_engine_projects_engine_mapping_and_risk() {
+        let mut s = Settings::default();
+        s.us.engines.live.mapping.up.code = "SOXL".into();
+        s.us.engines.live.risk.trailing_pct = 4.0;
+        let us_live = s.for_engine(Market::Us, TradingMode::Live);
+        assert_eq!((&us_live.mapping, &us_live.risk, &us_live.times), (&s.us.engines.live.mapping, &s.us.engines.live.risk, &s.us.times));
+        let us_paper = s.for_engine(Market::Us, TradingMode::Paper);
+        assert_eq!((&us_paper.mapping, &us_paper.risk), (&s.us.engines.paper.mapping, &s.us.engines.paper.risk));
     }
 
     #[test]
@@ -447,9 +578,9 @@ mod tests {
         assert_eq!([m.up.name.as_str(), m.down.name.as_str(), m.sideways.name.as_str()], ["KODEX 레버리지", "KODEX 200선물인버스2X", "KODEX 200"]);
         let dir = tempfile::tempdir().unwrap();
         let mut v = serde_json::to_value(Settings::default()).unwrap();
-        v["mapping"]["up"].as_object_mut().unwrap().remove("name");
+        v["engines"]["paper"]["mapping"]["up"].as_object_mut().unwrap().remove("name");
         std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
-        assert_eq!(load_settings(dir.path()).unwrap().mapping.up.name, "");
+        assert_eq!(load_settings(dir.path()).unwrap().engines.paper.mapping.up.name, "");
     }
 
     #[test]
