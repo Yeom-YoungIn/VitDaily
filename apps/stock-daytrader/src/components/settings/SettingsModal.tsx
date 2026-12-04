@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useState, type FormEvent } from "react";
 import { api, errorText, isMock } from "../../api";
 import { marketDate, marketTime } from "../../clock";
 import { marketLabel } from "../../market";
@@ -15,6 +15,7 @@ const modeLabel = { Paper: "모의 투자", Live: "실전 투자" };
 const modeKey = { Paper: "paper", Live: "live" } as const;
 const blankCredentials = { key: "", secret: "", account: "" };
 const themes: [ThemePref, string][] = [["light", "라이트"], ["dark", "다크"], ["system", "시스템"]];
+const mappingFields = [["up", "상승"], ["down", "하락"], ["sideways", "횡보"]] as const;
 const riskFields = [
   ["per_trade_stop_pct", "거래별 손절 (%)", false],
   ["trailing_start_pct", "트레일링 익절 시작 (%)", false],
@@ -58,6 +59,8 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const editEngineKey = modeKey[editMode];
+  const mapping = settings && engineSettings(settings, market)[editEngineKey].mapping;
 
   useEffect(() => {
     let active = true;
@@ -117,6 +120,22 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
       }
     }
     await setEnabled(engine.market, engine.mode, enabled);
+  }
+
+  function updateMapping(regime: typeof mappingFields[number][0], field: "code" | "name", value: string) {
+    setSettings((current) => {
+      if (!current) return current;
+      const engines = engineSettings(current, market);
+      const engine = engines[editEngineKey];
+      const next = {
+        ...engines,
+        [editEngineKey]: {
+          ...engine,
+          mapping: { ...engine.mapping, [regime]: { ...engine.mapping[regime], [field]: value } },
+        },
+      };
+      return market === "Us" ? { ...current, us: { ...current.us, engines: next } } : { ...current, engines: next };
+    });
   }
 
   async function saveSettings(event: FormEvent) {
@@ -190,7 +209,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
               );
             }))}
           </section>
-          {settings ? (
+          {settings && mapping ? (
             <form onSubmit={saveSettings} className="settings-section">
               <h3>투입금과 위험 한도</h3>
               <p>다음 거래일부터 적용됩니다. 하루 투입금이 0원이면 신규 주문을 내지 않습니다.</p>
@@ -229,6 +248,21 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                   <input className="field" type="number" min="0" max="1" step="any" required value={settings.vote.min_share}
                     onChange={(event) => setSettings({ ...settings, vote: { ...settings.vote, min_share: Number(event.target.value) } })} />
                 </label>
+              </fieldset>
+              <h3>{marketLabel[market]} {modeLabel[editMode]} 종목 매핑</h3>
+              <fieldset className="settings-fields" disabled={busy}>
+                {mappingFields.map(([regime, label]) => (
+                  <Fragment key={regime}>
+                    <label>{label} 종목 코드
+                      <input className="field" type="text" value={mapping[regime].code}
+                        onChange={(event) => updateMapping(regime, "code", event.target.value)} />
+                    </label>
+                    <label>{label} 종목 이름
+                      <input className="field" type="text" value={mapping[regime].name}
+                        onChange={(event) => updateMapping(regime, "name", event.target.value)} />
+                    </label>
+                  </Fragment>
+                ))}
               </fieldset>
               <Button type="submit" variant="primary" disabled={busy}>거래 설정 저장</Button>
             </form>
