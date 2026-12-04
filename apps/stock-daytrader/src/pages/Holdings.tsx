@@ -2,17 +2,18 @@ import { useState } from "react";
 import { api, isMock } from "../api";
 import { Card } from "../components/common/Card";
 import { StatCard } from "../components/common/StatCard";
-import type { Mode } from "../types";
-import { InstrumentLabel, number, SearchField, signedPct, signedWon, TableMessage, tone, useScreenData, won } from "./screenControls";
+import type { Market, Mode } from "../types";
+import { MarketContext, marketFormat, Money } from "../market";
+import { InstrumentLabel, number, SearchField, signedPct, TableMessage, tone, useScreenData } from "./screenControls";
 import "./screens.css";
 
 const REFRESH_MS = 30_000;
 const columns = ["종목", "보유 수량", "평균 매입가", "현재가", "평가 금액", "평가 손익", "수익률"];
 const weightColors = ["var(--primary)", "#6da5f9", "#9cc4fd", "#c3dbfe"];
 
-export default function Holdings({ mode }: { mode: Mode }) {
+export default function Holdings({ market, mode }: { market: Market; mode: Mode }) {
   const [query, setQuery] = useState("");
-  const { data, error } = useScreenData(mode, () => api.getHoldings(mode), REFRESH_MS);
+  const { data, error } = useScreenData(`${market}/${mode}`, () => api.getHoldings(market, mode), REFRESH_MS);
 
   if (!data) {
     return (
@@ -23,6 +24,8 @@ export default function Holdings({ mode }: { mode: Mode }) {
     );
   }
 
+  const format = marketFormat(market, data.fx_krw);
+  const { money: won, signedMoney: signedWon } = format;
   const positions = data.positions.filter((position) => position.qty > 0);
   const stockValue = positions.reduce((sum, position) => sum + position.eval_krw, 0);
   const cost = positions.reduce((sum, position) => sum + position.avg_price * position.qty, 0);
@@ -38,18 +41,19 @@ export default function Holdings({ mode }: { mode: Mode }) {
   const shareText = (share: number | null) => share === null ? "" : ` · ${share.toFixed(1)}%`;
 
   return (
+    <MarketContext.Provider value={format}>
     <div className="screen-data">
       <div className="stat-grid">
-        <StatCard label="보유 종목 평가금액" value={won(stockValue)} detail={`${number(positions.length)}개 종목 보유`} />
+        <StatCard label="보유 종목 평가금액" value={<Money value={stockValue} />} detail={`${number(positions.length)}개 종목 보유`} />
         <StatCard label="총 매입 금액" value={won(cost)} detail="보유 수량 기준" />
-        <StatCard label="평가 손익" value={signedWon(pnl)} detail="미실현 손익" tone={tone(pnl)} detailTone={tone(pnl)} />
+        <StatCard label="평가 손익" value={<Money value={pnl} signed />} detail="미실현 손익" tone={tone(pnl)} detailTone={tone(pnl)} />
         <StatCard label="평가 수익률" value={cost > 0 ? signedPct(100 * pnl / cost) : "—"} detail="총 매입 금액 대비" tone={tone(pnl)} detailTone={tone(pnl)} />
       </div>
       <div className="screen-holdings-charts">
         <Card className="screen-panel">
           <h2>자산 구성</h2>
           <div className="screen-total-label">총 평가 자산</div>
-          <strong className="screen-total-amount">{won(data.total_eval_krw)}</strong>
+          <strong className="screen-total-amount"><Money value={data.total_eval_krw} /></strong>
           <div className="screen-composition" aria-hidden="true">
             {stockShare !== null && <span style={{ width: `${stockShare}%` }} />}
             {cashShare !== null && <span style={{ width: `${cashShare}%` }} />}
@@ -104,5 +108,6 @@ export default function Holdings({ mode }: { mode: Mode }) {
         {isMock && <p className="screen-footer">평가 금액은 예시 시세 기준입니다.</p>}
       </Card>
     </div>
+    </MarketContext.Provider>
   );
 }

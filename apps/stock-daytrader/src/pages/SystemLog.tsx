@@ -1,9 +1,9 @@
 import { Fragment, useState } from "react";
 import { api, isMock } from "../api";
-import { kstDate } from "../clock";
+import { marketDate } from "../clock";
 import { Card } from "../components/common/Card";
 import { StatCard } from "../components/common/StatCard";
-import type { EventLevel, Mode } from "../types";
+import type { EventLevel, Market, Mode } from "../types";
 import { downloadText, formatAt, Glyph, number, RangeField, SearchField, TableMessage, todayRange, useScreenData } from "./screenControls";
 import "./screens.css";
 
@@ -19,13 +19,13 @@ const displayedServices = [
 ];
 const columns = ["발생 시각", "레벨", "서비스", "메시지", "상세"];
 
-export default function SystemLog({ mode }: { mode: Mode }) {
-  const [range, setRange] = useState(todayRange);
+export default function SystemLog({ market, mode }: { market: Market; mode: Mode }) {
+  const [range, setRange] = useState(() => todayRange(market));
   const [level, setLevel] = useState<EventLevel | "">("");
   const [service, setService] = useState("");
   const [text, setText] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
-  const { data, error } = useScreenData(`${mode}/${range.from}/${range.to}`, () => api.getSystemLog(mode, range.from, range.to), REFRESH_MS);
+  const { data, error } = useScreenData(`${market}/${mode}/${range.from}/${range.to}`, () => api.getSystemLog(market, mode, range.from, range.to), REFRESH_MS);
   const current = data?.today_counts;
   const status = data?.engine_status;
   const running = status === "Running";
@@ -33,7 +33,7 @@ export default function SystemLog({ mode }: { mode: Mode }) {
   const engineText = running ? "정상" : failed ? "시작 실패" : status === "Starting" ? "시작 중" : status === "Stopping" ? "정리 중" : status ? "중지" : "—";
   const broker = data?.services.find((row) => row.name === "Broker API");
   const latency = data?.api_latency_ms;
-  const lastCheck = data?.events.find((event) => event.service === "Health Check" && event.at.slice(0, 10) === kstDate());
+  const lastCheck = data?.events.find((event) => event.service === "Health Check" && event.at.slice(0, 10) === marketDate(market));
   const search = text.trim().toLowerCase();
   const events = (data?.events ?? []).filter((event) =>
     (!service || event.service === service) &&
@@ -44,7 +44,7 @@ export default function SystemLog({ mode }: { mode: Mode }) {
   const includeDate = range.from !== range.to;
 
   function reset() {
-    setRange(todayRange());
+    setRange(todayRange(market));
     setLevel("");
     setService("");
     setText("");
@@ -119,7 +119,7 @@ export default function SystemLog({ mode }: { mode: Mode }) {
                       <td className="screen-log-message">{event.message}</td>
                       <td><button type="button" className="screen-link" aria-expanded={open} aria-controls={open ? `event-detail-${index}` : undefined} onClick={() => setExpanded(open ? null : key)}>{open ? "닫기" : "보기"} <Glyph name={open ? "down" : "right"} /></button></td>
                     </tr>
-                    {open && <tr><td id={`event-detail-${index}`} colSpan={columns.length} className="screen-event-detail"><strong>{formatAt(event.at, true, true)} KST</strong><p>{event.detail ?? event.message}</p></td></tr>}
+                    {open && <tr><td id={`event-detail-${index}`} colSpan={columns.length} className="screen-event-detail"><strong>{formatAt(event.at, true, true)} {market === "Us" ? "ET" : "KST"}</strong><p>{event.detail ?? event.message}</p></td></tr>}
                   </Fragment>
                 );
               })}

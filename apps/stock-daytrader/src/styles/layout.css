@@ -118,3 +118,9 @@
   .header-actions .button { flex: 1; min-inline-size: 0; padding-inline: 9px; }
   .header-status { font-size: 12px; }
 }
+
+.market-tabs { display: flex; gap: 4px; margin-block-end: 14px; border-block-end: 1px solid #dfe3e8; }
+.market-tabs button { padding: 8px 18px 10px; margin-block-end: -1px; border-block-end: 3px solid transparent; color: #596575; font-size: 1.05rem; font-weight: 650; }
+.market-tabs button[aria-pressed="true"] { border-block-end-color: var(--primary); color: var(--text); font-weight: 800; }
+.market-tabs button:hover:not([aria-pressed="true"]) { color: var(--text); }
+.money-krw { display: block; margin-block-start: 2px; color: var(--secondary); font-size: 0.8rem; font-weight: 500; }

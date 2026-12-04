@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { kstDate, shiftDate } from "../../clock";
+import { marketDate, shiftDate } from "../../clock";
+import { useMarket } from "../../market";
 import type { DashboardView } from "../../types";
-import { signedWon, tone } from "../../pages/screenControls";
+import { tone } from "../../pages/screenControls";
 import { Card } from "../common/Card";
 import { tickLabel, tickStep } from "./chartScale";
 
@@ -31,7 +32,8 @@ const daysBetween = (from: string, to: string) => (Date.parse(to) - Date.parse(f
 
 export function DailyPnlChart({ rows }: { rows: DashboardView["daily_pnl"] }) {
   const [period, setPeriod] = useState<Period>("month");
-  const today = kstDate();
+  const { market, signedMoney: signedWon } = useMarket();
+  const today = marketDate(market);
   const from = earliest(today, period);
   const shown = rows.filter(({ date }) => date >= from && date <= today);
   const total = shown.reduce((sum, { pnl }) => sum + pnl, 0);
