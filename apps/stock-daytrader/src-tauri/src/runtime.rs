@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -520,6 +520,12 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         feed_name: String::new(),
         bars: BTreeMap::new(),
         index: BTreeMap::new(),
+        collection: match market {
+            Market::Kr => load_collection(&dir.join("bars").join(date.to_string()), settings),
+            Market::Us => BTreeMap::new(),
+        },
+        backfilled: BTreeMap::new(),
+        collection_saved_at: None,
         fed_until: None,
         prev_close: None,
         applied: None,
@@ -805,6 +811,11 @@ struct DayRun<'a, B, N> {
     feed_name: String,
     bars: BTreeMap<NaiveTime, Bar>,
     index: BTreeMap<NaiveTime, Bar>,
+    /// 국장 비교용 분봉(파일 이름 → 분봉). 매매용 `bars`·`index`와 따로 두고, 시작 때 오늘 저장분을 읽어 둔다.
+    collection: BTreeMap<String, BTreeMap<NaiveTime, Bar>>,
+    /// 종목별로 거슬러 조회를 마친 분. 채울 수 없는 구간을 다시 묻지 않는다.
+    backfilled: BTreeMap<String, BTreeSet<NaiveTime>>,
+    collection_saved_at: Option<NaiveTime>,
     fed_until: Option<NaiveTime>,
     /// 재계획으로 분봉 종목을 바꾸기 전 마지막 종가. 새 종목 분봉이 끝내 안 와도 강제 정리 봉을 만든다.
     prev_close: Option<f64>,
@@ -842,14 +853,56 @@ fn index_bars_name(market: Market) -> &'static str {
     }
 }
 
-fn save_bars(day_dir: &Path, name: &str, bars: &BTreeMap<NaiveTime, Bar>) {
+/// 같은 날 앞 실행이 저장한 봉과 합친다(같은 시각은 새 값).
+fn save_bars(day_dir: &Path, name: &str, bars: &BTreeMap<NaiveTime, Bar>) -> anyhow::Result<()> {
     if bars.is_empty() {
-        return;
+        return Ok(());
     }
-    let v: Vec<&Bar> = bars.values().collect();
-    if let Err(e) = storage::write_json_atomic(&day_dir.join(format!("{name}.json")), &v) {
-        log::warn!("bars {name} save failed: {e:#}");
+    let path = day_dir.join(format!("{name}.json"));
+    let mut merged: BTreeMap<NaiveTime, Bar> = match storage::read_json::<Vec<Bar>>(&path) {
+        Ok(v) => v.unwrap_or_default().into_iter().map(|b| (b.time, b)).collect(),
+        Err(e) => {
+            log::warn!("bars {name} unreadable, overwriting: {e:#}");
+            BTreeMap::new()
+        }
+    };
+    merged.extend(bars.iter().map(|(t, b)| (*t, b.clone())));
+    let v: Vec<&Bar> = merged.values().collect();
+    storage::write_json_atomic(&path, &v)
+}
+
+/// 전략 비교용으로 모으는 상승·하락·횡보 종목
+fn comparison_codes(settings: &Settings) -> BTreeSet<String> {
+    let m = &settings.mapping;
+    [&m.up, &m.down, &m.sideways].into_iter().map(|i| i.code.clone()).collect()
+}
+
+/// 오늘 앞 실행이 저장해 둔 비교용 분봉(지수와 비교 종목)
+fn load_collection(day_dir: &Path, settings: &Settings) -> BTreeMap<String, BTreeMap<NaiveTime, Bar>> {
+    std::iter::once(index_bars_name(settings.market).to_string())
+        .chain(comparison_codes(settings))
+        .map(|name| {
+            let bars: Vec<Bar> = storage::read_json(&day_dir.join(format!("{name}.json"))).ok().flatten().unwrap_or_default();
+            (name, bars.into_iter().map(|b| (b.time, b)).collect())
+        })
+        .collect()
+}
+
+/// `from..=to` 매분 중 봉이 없는 구간들(양끝 포함)
+fn missing_ranges(have: &BTreeSet<NaiveTime>, from: NaiveTime, to: NaiveTime) -> Vec<(NaiveTime, NaiveTime)> {
+    let minute = chrono::Duration::minutes(1);
+    let mut out: Vec<(NaiveTime, NaiveTime)> = Vec::new();
+    let mut m = from;
+    while m <= to {
+        if !have.contains(&m) {
+            match out.last_mut() {
+                Some((_, end)) if *end + minute == m => *end = m,
+                _ => out.push((m, m)),
+            }
+        }
+        m += minute;
     }
+    out
 }
 
 fn totals(fills: &[Fill]) -> BTreeMap<(Side, String), (u64, f64, NaiveTime)> {
@@ -1025,7 +1078,15 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.feed_code.get_or_insert(p.code);
     }
 
+    /// 매매를 마친 뒤(주문이 늦지 않게) 국장 비교용 분봉을 모은다. 매매가 일찍 끝난 틱에도 모은다.
     async fn tick(&mut self, now: NaiveTime) {
+        self.trade_tick(now).await;
+        if self.collects() {
+            self.collect(now).await;
+        }
+    }
+
+    async fn trade_tick(&mut self, now: NaiveTime) {
         if self.positions_unknown {
             self.retry_positions().await;
         }
@@ -1099,6 +1160,113 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             self.run_midday_plan(now).await;
         }
         self.update_view(now);
+    }
+
+    fn add_collected(&mut self, name: &str, bars: impl IntoIterator<Item = Bar>) {
+        self.collection.entry(name.to_string()).or_default().extend(bars.into_iter().map(|b| (b.time, b)));
+    }
+
+    async fn collect(&mut self, now: NaiveTime) {
+        let index_name = index_bars_name(self.settings.market);
+        match self.broker.comparison_index_bars().await {
+            // 매매용 지수가 곧 1분봉이다(실전).
+            None => self.add_collected(index_name, self.index.values().cloned().collect::<Vec<_>>()),
+            Some(Ok(bars)) => self.add_collected(index_name, bars),
+            Some(Err(e)) => record_event(self.dir, Level::Warn, "Market Data", &format!("KOSPI200 비교용 분봉 조회 실패: {e:#}"), None),
+        }
+        for code in comparison_codes(self.settings) {
+            if self.feed_code.as_ref() == Some(&code) {
+                self.add_collected(&code, self.bars.values().cloned().collect::<Vec<_>>());
+                continue;
+            }
+            match self.broker.minute_bars(&code).await {
+                Ok(m) => self.add_collected(&code, m.bars),
+                Err(e) => record_event(self.dir, Level::Warn, "Market Data", &format!("{code} 비교용 분봉 조회 실패: {e:#}"), None),
+            }
+        }
+        self.backfill(now).await;
+        let interval = chrono::Duration::minutes(self.settings.bars_save_interval_min.into());
+        if self.collection_saved_at.is_none_or(|t| now - t >= interval) {
+            self.save_collection("분봉 중간 저장 실패");
+            self.collection_saved_at = Some(now);
+        }
+    }
+
+    /// 빠진 종목 분봉을 개장까지 거슬러 채운다. 틱마다 설정한 조회 횟수까지만 한다.
+    /// 업종 분봉 API는 과거 시각 조회가 없어 KOSPI200은 채우지 않는다.
+    async fn backfill(&mut self, now: NaiveTime) {
+        let minute = chrono::Duration::minutes(1);
+        let (open, to) = (self.settings.market.open(), (now - minute).min(self.times.force_close));
+        let mut budget = self.settings.backfill_pages_per_tick;
+        for code in comparison_codes(self.settings) {
+            while budget > 0 {
+                let mut have = self.backfilled.get(&code).cloned().unwrap_or_default();
+                have.extend(self.collection.get(&code).into_iter().flat_map(|m| m.keys().copied()));
+                let Some(&(_, end)) = missing_ranges(&have, open, to).last() else { break };
+                budget -= 1;
+                match self.broker.minute_bars_at(&code, end).await {
+                    Ok(m) => {
+                        // KIS 한 쪽은 최대 30건이라, 빈 쪽이면 그 30분 동안 체결이 없었다고 본다.
+                        let mut m_from = m.bars.first().map_or(end - chrono::Duration::minutes(29), |b| b.time.min(end));
+                        let done = self.backfilled.entry(code.clone()).or_default();
+                        while m_from <= end {
+                            done.insert(m_from);
+                            m_from += minute;
+                        }
+                        self.add_collected(&code, m.bars);
+                    }
+                    Err(e) => {
+                        record_event(self.dir, Level::Warn, "Market Data", &format!("{code} 빠진 분봉 조회 실패: {e:#}"), None);
+                        return; // 다음 틱에 다시 시도한다
+                    }
+                }
+            }
+        }
+    }
+
+    fn save_collection(&self, failure: &str) {
+        let day_dir = self.dir.join("bars").join(self.date.to_string());
+        for (name, bars) in &self.collection {
+            if let Err(e) = save_bars(&day_dir, name, bars) {
+                record_event(self.dir, Level::Error, "Storage", failure, Some(format!("{name}: {e:#}")));
+            }
+        }
+    }
+
+    /// 즉시 진입과 15분 돌파 진입 비교용 분봉은 국장 엔진이 각자 자기 폴더에 모은다.
+    fn collects(&self) -> bool {
+        self.settings.market == Market::Kr
+    }
+
+    /// 개장~강제 청산 사이 누락을 `gaps.json`에 남긴다. 하나라도 비면 그날은 검증 불가다.
+    fn write_gap_report(&self, day_dir: &Path) {
+        let (from, to) = (self.settings.market.open(), self.times.force_close);
+        let names = std::iter::once(index_bars_name(self.settings.market).to_string()).chain(comparison_codes(self.settings));
+        let missing: BTreeMap<String, Vec<(NaiveTime, NaiveTime)>> = names
+            .map(|name| {
+                let have = self.collection.get(&name).map(|m| m.keys().copied().collect()).unwrap_or_default();
+                (name, missing_ranges(&have, from, to))
+            })
+            .collect();
+        let verifiable = missing.values().all(Vec::is_empty);
+        let report = serde_json::json!({
+            "date": self.date,
+            "window": [from, to],
+            "status": if verifiable { "검증 가능" } else { "검증 불가" },
+            "missing": missing,
+        });
+        if let Err(e) = storage::write_json_atomic(&day_dir.join("gaps.json"), &report) {
+            record_event(self.dir, Level::Error, "Storage", "분봉 누락 기록 저장 실패", Some(format!("{e:#}")));
+        }
+        if !verifiable {
+            let detail = missing
+                .iter()
+                .filter(|(_, r)| !r.is_empty())
+                .map(|(n, r)| format!("{n} {}", r.iter().map(|(a, b)| format!("{}–{}", a.format("%H:%M"), b.format("%H:%M"))).collect::<Vec<_>>().join(", ")))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            record_event(self.dir, Level::Warn, "Market Data", "분봉 누락으로 전략 비교 검증 불가", Some(detail));
+        }
     }
 
     fn log_base(&self) {
@@ -1218,7 +1386,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         if code.is_some() && code != self.feed_code {
             self.prev_close = self.bars.values().next_back().map(|b| b.close).or(self.prev_close);
             if let Some(old) = self.feed_code.take() {
-                save_bars(&self.dir.join("bars").join(self.date.to_string()), &old, &std::mem::take(&mut self.bars));
+                if let Err(e) = save_bars(&self.dir.join("bars").join(self.date.to_string()), &old, &std::mem::take(&mut self.bars)) {
+                    record_event(self.dir, Level::Error, "Storage", "분봉 저장 실패", Some(format!("{old}: {e:#}")));
+                }
             }
             self.feed_code = code;
             self.feed_name.clear();
@@ -1408,9 +1578,17 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             (self.notify)("오늘 잔고를 끝내 읽지 못했습니다. 이월 보유분이 있는지 직접 확인하세요");
         }
         let day_dir = self.dir.join("bars").join(self.date.to_string());
-        save_bars(&day_dir, index_bars_name(self.settings.market), &self.index);
-        if let Some(code) = &self.feed_code {
-            save_bars(&day_dir, code, &self.bars);
+        if self.collects() {
+            // 이월분은 매핑 종목만 받으므로 분봉 종목도 비교용 분봉에 들어 있다.
+            self.save_collection("분봉 저장 실패");
+            self.write_gap_report(&day_dir);
+        } else {
+            let feed = self.feed_code.as_ref().map(|c| (c.as_str(), &self.bars));
+            for (name, bars) in std::iter::once((index_bars_name(self.settings.market), &self.index)).chain(feed) {
+                if let Err(e) = save_bars(&day_dir, name, bars) {
+                    record_event(self.dir, Level::Error, "Storage", "분봉 저장 실패", Some(format!("{name}: {e:#}")));
+                }
+            }
         }
         // 같은 날 다시 켜진 엔진이 앞 실행의 체결 기록을 덮지 않게 합친다. 앞 기록을 못 읽으면 덮지 않는다.
         let record = match journal::load_day(self.dir, self.date) {
@@ -1522,6 +1700,146 @@ mod tests {
     }
 
     #[test]
+    fn kr_paper_day_saves_all_mapping_bars_and_gap_report() {
+        let day = Day::new();
+        day.run();
+        let bars_dir = day.dir.path().join(format!("bars/{}", date()));
+        for name in ["kospi200", "122630", "252670", "069500"] {
+            let v: Vec<Bar> = read_json(&bars_dir.join(format!("{name}.json"))).unwrap().unwrap();
+            assert!(v.first().unwrap().time == t(9, 0) && v.last().unwrap().time >= t(15, 15), "{name} 개장부터 강제 청산까지 저장");
+        }
+        let gaps: serde_json::Value = read_json(&bars_dir.join("gaps.json")).unwrap().unwrap();
+        assert_eq!(gaps["status"], "검증 가능");
+
+        let gappy = Day::new();
+        gappy.broker.index_bars.lock().unwrap().retain(|b| !(t(10, 0)..=t(10, 4)).contains(&b.time));
+        gappy.run();
+        let gaps: serde_json::Value = read_json(&gappy.dir.path().join(format!("bars/{}/gaps.json", date()))).unwrap().unwrap();
+        assert_eq!(gaps["status"], "검증 불가");
+        assert_eq!(gaps["missing"]["kospi200"], serde_json::json!([["10:00:00", "10:04:00"]]));
+        assert_eq!(gaps["missing"]["252670"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn kr_paper_saves_comparison_index_and_trades_on_trading_index() {
+        let day = Day::new();
+        *day.broker.comparison_index.lock().unwrap() = Some(flat(2000.0));
+        day.run();
+        let v: Vec<Bar> = read_json(&day.dir.path().join(format!("bars/{}/kospi200.json", date()))).unwrap().unwrap();
+        assert!(v.len() > 300 && v.iter().all(|b| b.close == 2000.0), "매매용 지수가 아닌 비교용 분봉만 저장");
+        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(15, 15))], "매매는 그대로");
+
+        let no_source = Day::new();
+        *no_source.broker.comparison_index.lock().unwrap() = Some(vec![]);
+        no_source.run();
+        let gaps: serde_json::Value = read_json(&no_source.dir.path().join(format!("bars/{}/gaps.json", date()))).unwrap().unwrap();
+        assert_eq!(gaps["missing"]["kospi200"], serde_json::json!([["09:00:00", "15:15:00"]]), "매매용 지수로 채우지 않는다");
+    }
+
+    #[test]
+    fn comparison_bars_are_fetched_after_orders() {
+        let day = Day::new();
+        day.run();
+        let calls = day.broker.calls.lock().unwrap().clone();
+        let buy = calls.iter().position(|c| c == "buy:122630").unwrap();
+        assert_eq!(calls[buy + 1], "bars:069500", "주문을 낸 뒤 비교용 종목을 조회한다");
+    }
+
+    #[test]
+    fn kr_live_day_also_collects() {
+        let mut day = Day::new();
+        day.settings.mode = TradingMode::Live;
+        day.run();
+        let bars_dir = day.dir.path().join(format!("bars/{}", date()));
+        for name in ["kospi200", "122630", "252670", "069500", "gaps"] {
+            assert!(bars_dir.join(format!("{name}.json")).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn collection_is_saved_during_the_session() {
+        let day = Day::new();
+        let saved_by_0930 = Mutex::new(None);
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        day.run_on(&mut rx, |n| {
+            if n == t(9, 30) {
+                let v: Option<Vec<Bar>> = read_json(&day.bars_dir().join("252670.json")).unwrap();
+                *saved_by_0930.lock().unwrap() = v.and_then(|v| v.last().map(|b| b.time));
+            }
+        });
+        let last = saved_by_0930.into_inner().unwrap();
+        assert!(last.is_some_and(|l| l >= t(9, 25)), "5분 간격으로 장중 저장: {last:?}");
+    }
+
+    #[test]
+    fn collection_save_failure_is_logged_and_trading_continues() {
+        let day = Day::new();
+        std::fs::create_dir_all(day.dir.path().join("bars")).unwrap();
+        std::fs::write(day.bars_dir(), "폴더 자리를 파일이 막는다").unwrap();
+        day.run();
+        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(15, 15))], "매매는 그대로");
+        let events = std::fs::read_to_string(day.dir.path().join("events.jsonl")).unwrap();
+        assert!(events.contains("분봉 중간 저장 실패"), "시스템 로그에 남긴다");
+    }
+
+    #[test]
+    fn restart_backfills_to_open_and_keeps_saved_bars() {
+        let mut day = Day::new();
+        day.broker.window = Some(30);
+        day.settings.backfill_pages_per_tick = 1;
+        day.saved_until_1030();
+        day.run_from(t(12, 0));
+        for name in ["kospi200", "122630", "252670", "069500"] {
+            assert_eq!(day.missing(name), [], "{name} 09:00~15:15 빠짐없이");
+        }
+        let gaps: serde_json::Value = read_json(&day.bars_dir().join("gaps.json")).unwrap().unwrap();
+        assert_eq!(gaps["status"], "검증 가능");
+        let calls = day.calls();
+        let most_pages = calls.split(|c| c == "tick").map(|tick| tick.iter().filter(|c| c.starts_with("page:")).count()).max().unwrap();
+        assert_eq!(most_pages, 1, "틱마다 설정한 횟수까지만 채운다");
+    }
+
+    #[test]
+    fn backfill_runs_after_orders_in_the_same_tick() {
+        let mut day = Day::new();
+        day.broker.window = Some(30);
+        day.broker.positions.lock().unwrap().push(Position { code: "122630".into(), name: String::new(), qty: 10, avg_price: 10_000.0, current_price: 10_000.0, eval_krw: 100_000.0 });
+        day.saved_until_1030();
+        day.run_from(t(12, 0));
+        let calls = day.calls();
+        let tick = calls.split(|c| c == "tick").find(|tick| tick.iter().any(|c| c.starts_with("sell:"))).unwrap();
+        let sell = tick.iter().position(|c| c.starts_with("sell:")).unwrap();
+        let first_page = tick.iter().position(|c| c.starts_with("page:")).expect("같은 틱에 채우기 조회");
+        assert!(sell < first_page, "주문을 낸 뒤 채운다: {tick:?}");
+    }
+
+    #[test]
+    fn unfillable_minutes_stay_in_gaps_without_endless_requests() {
+        let mut day = Day::new();
+        day.broker.window = Some(30);
+        day.broker.bars.lock().unwrap().retain(|b| !(t(10, 40)..=t(10, 41)).contains(&b.time));
+        day.saved_until_1030();
+        day.run_from(t(12, 0));
+        let gaps: serde_json::Value = read_json(&day.bars_dir().join("gaps.json")).unwrap().unwrap();
+        assert_eq!(gaps["status"], "검증 불가");
+        assert_eq!(gaps["missing"]["252670"], serde_json::json!([["10:40:00", "10:41:00"]]));
+        let pages = day.calls().iter().filter(|c| c.starts_with("page:")).count();
+        assert!(pages <= 12, "채울 수 없는 구간을 매 틱 다시 묻지 않는다: {pages}회");
+    }
+
+    #[test]
+    fn save_bars_merges_with_earlier_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bar = |m: u32| (t(9, m), Bar { time: t(9, m), open: 1.0, high: 1.0, low: 1.0, close: m as f64, volume: 1 });
+        save_bars(dir.path(), "x", &BTreeMap::from([bar(0), bar(1)])).unwrap();
+        let mut later = BTreeMap::from([bar(2)]);
+        later.insert(t(9, 1), Bar { close: 9.0, ..bar(1).1 });
+        save_bars(dir.path(), "x", &later).unwrap();
+        let v: Vec<Bar> = read_json(&dir.path().join("x.json")).unwrap().unwrap();
+        assert_eq!(v.iter().map(|b| b.close).collect::<Vec<_>>(), [0.0, 9.0, 2.0], "재시작 전 봉을 지우지 않고 새 값이 이긴다");
+    }
+
+    #[test]
     fn startup_mode_cases() {
         let s = Settings::default();
         let times = DayTimes::from(&s.times).unwrap();
@@ -1611,6 +1929,40 @@ mod tests {
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
             rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, rx, view, &notify, &base))
                 .unwrap()
+        }
+
+        /// 장중 재시작: `start`부터 틱을 돌린다. 틱마다 호출 기록에 "tick"을 남긴다.
+        fn run_from(&self, start: NaiveTime) {
+            let (_tx, mut rx) = mpsc::unbounded_channel();
+            let ticks: Vec<NaiveTime> = day_ticks().into_iter().filter(|n| *n >= start).collect();
+            let ticks = ticks.into_iter().inspect(|n| {
+                *self.broker.now.lock().unwrap() = Some(*n);
+                self.broker.calls.lock().unwrap().push("tick".into());
+            });
+            let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, &mut rx, &self.view, &|_: &str| {}, &|_| self.base))
+                .unwrap();
+        }
+
+        fn bars_dir(&self) -> PathBuf {
+            self.dir.path().join(format!("bars/{}", date()))
+        }
+
+        /// 앞 실행이 10:30까지 저장해 둔 비교용 분봉
+        fn saved_until_1030(&self) {
+            for name in ["kospi200", "122630", "252670", "069500"] {
+                let bars: Vec<Bar> = flat(10_000.0).into_iter().filter(|b| b.time <= t(10, 30)).collect();
+                write_json_atomic(&self.bars_dir().join(format!("{name}.json")), &bars).unwrap();
+            }
+        }
+
+        fn missing(&self, name: &str) -> Vec<(NaiveTime, NaiveTime)> {
+            let bars: Vec<Bar> = read_json(&self.bars_dir().join(format!("{name}.json"))).unwrap().unwrap_or_default();
+            missing_ranges(&bars.iter().map(|b| b.time).collect(), t(9, 0), t(15, 15))
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.broker.calls.lock().unwrap().clone()
         }
 
         fn record(&self) -> DayRecord {

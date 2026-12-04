@@ -67,6 +67,14 @@ pub trait Broker: Send + Sync {
     fn minute_bars(&self, code: &str) -> impl Future<Output = anyhow::Result<MinuteBars>> + Send;
     /// KOSPI200 지수 당일 분봉(오름차순). 최근 일부만 줄 수 있다.
     fn index_minute_bars(&self) -> impl Future<Output = anyhow::Result<Vec<Bar>>> + Send;
+    /// `end` 시각까지의 당일 분봉 한 쪽(오름차순, 최근 일부). 과거 구간을 거슬러 채울 때 쓴다. 기본은 지원하지 않아 빈 값이다.
+    fn minute_bars_at(&self, _code: &str, _end: NaiveTime) -> impl Future<Output = anyhow::Result<MinuteBars>> + Send {
+        async { Ok(MinuteBars::default()) }
+    }
+    /// 전략 비교용으로 저장할 KOSPI200 1분봉. None이면 `index_minute_bars`가 곧 1분봉이라 그것을 저장한다.
+    fn comparison_index_bars(&self) -> impl Future<Output = Option<anyhow::Result<Vec<Bar>>>> + Send {
+        async { None }
+    }
     /// 즉시 체결을 노리는 주문(국장 시장가, 미장은 시장가가 없어 현재가에 여유를 둔 지정가). 주문번호를 돌려준다
     fn market_buy(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
     fn market_sell(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
@@ -100,6 +108,12 @@ impl<B: Broker> Broker for std::sync::Arc<B> {
     }
     fn index_minute_bars(&self) -> impl Future<Output = anyhow::Result<Vec<Bar>>> + Send {
         (**self).index_minute_bars()
+    }
+    fn comparison_index_bars(&self) -> impl Future<Output = Option<anyhow::Result<Vec<Bar>>>> + Send {
+        (**self).comparison_index_bars()
+    }
+    fn minute_bars_at(&self, code: &str, end: NaiveTime) -> impl Future<Output = anyhow::Result<MinuteBars>> + Send {
+        (**self).minute_bars_at(code, end)
     }
     fn market_buy(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send {
         (**self).market_buy(code, qty)
@@ -152,6 +166,12 @@ pub(crate) mod fake {
         pub silent_codes: Mutex<Vec<String>>,
         /// 분봉 응답에 실어 줄 종목명
         pub name: String,
+        /// Some이면 매매용 지수와 따로 받는 비교용 지수 1분봉(모의 재생용)
+        pub comparison_index: Mutex<Option<Vec<Bar>>>,
+        /// 시세 조회·주문 호출 순서("bars:<종목>", "page:<종목>", "buy:<종목>")
+        pub calls: Mutex<Vec<String>>,
+        /// Some(n)이면 종목 분봉 응답이 최근 n개만 준다(KIS 한 쪽 30건 재현).
+        pub window: Option<usize>,
     }
 
     impl FakeBroker {
@@ -170,7 +190,21 @@ pub(crate) mod fake {
                 fail_next_fills: AtomicU32::new(0),
                 silent_codes: Mutex::new(Vec::new()),
                 name: String::new(),
+                comparison_index: Mutex::new(None),
+                calls: Mutex::new(Vec::new()),
+                window: None,
             }
+        }
+
+        fn page(&self, code: &str, end: NaiveTime) -> MinuteBars {
+            if self.silent_codes.lock().unwrap().iter().any(|c| c == code) {
+                return MinuteBars::default();
+            }
+            let mut bars: Vec<Bar> = self.visible(&self.bars.lock().unwrap()).into_iter().filter(|b| b.time <= end).collect();
+            if let Some(n) = self.window {
+                bars = bars.split_off(bars.len().saturating_sub(n));
+            }
+            MinuteBars { name: self.name.clone(), bars }
         }
 
         fn visible(&self, bars: &[Bar]) -> Vec<Bar> {
@@ -218,21 +252,29 @@ pub(crate) mod fake {
             Ok(self.trading_day)
         }
         async fn minute_bars(&self, code: &str) -> anyhow::Result<MinuteBars> {
-            if self.silent_codes.lock().unwrap().iter().any(|c| c == code) {
-                return Ok(MinuteBars::default());
-            }
-            Ok(MinuteBars { name: self.name.clone(), bars: self.visible(&self.bars.lock().unwrap()) })
+            self.calls.lock().unwrap().push(format!("bars:{code}"));
+            Ok(self.page(code, NaiveTime::from_hms_opt(23, 59, 59).unwrap()))
+        }
+        async fn minute_bars_at(&self, code: &str, end: NaiveTime) -> anyhow::Result<MinuteBars> {
+            self.calls.lock().unwrap().push(format!("page:{code}"));
+            Ok(self.page(code, end))
         }
         async fn index_minute_bars(&self) -> anyhow::Result<Vec<Bar>> {
             Ok(self.visible(&self.index_bars.lock().unwrap()))
         }
+        async fn comparison_index_bars(&self) -> Option<anyhow::Result<Vec<Bar>>> {
+            let bars = self.comparison_index.lock().unwrap().clone()?;
+            Some(Ok(self.visible(&bars)))
+        }
         async fn market_buy(&self, code: &str, qty: u64) -> anyhow::Result<String> {
+            self.calls.lock().unwrap().push(format!("buy:{code}"));
             if self.unknown_next_buys.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
                 anyhow::bail!("injected timeout");
             }
             self.fill(Side::Buy, code, qty)
         }
         async fn market_sell(&self, code: &str, qty: u64) -> anyhow::Result<String> {
+            self.calls.lock().unwrap().push(format!("sell:{code}"));
             if self.fail_next_sells.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
                 return Err(Rejected("injected sell failure".into()).into());
             }

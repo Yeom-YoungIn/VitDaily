@@ -447,6 +447,9 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
     if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 || settings.pending_ticks == 0 || settings.sell_fail_alert == 0 {
         return Err("위험 한도는 0보다 커야 합니다".into());
     }
+    if settings.bars_save_interval_min == 0 {
+        return Err("분봉 저장 간격은 1분 이상이어야 합니다".into());
+    }
     if !(settings.vote.min_share > 0.0 && settings.vote.min_share <= 1.0) {
         return Err("최소 득표율은 0 초과 1 이하여야 합니다".into());
     }
