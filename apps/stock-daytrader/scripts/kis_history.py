@@ -3,7 +3,7 @@
 
 사용: python3 scripts/kis_history.py [--dry-run] [--force] [--min-bars N]
 """
-import argparse, datetime as dt, http.client, json, os, subprocess, sys, time, urllib.request
+import argparse, datetime as dt, hashlib, http.client, json, os, subprocess, sys, time, urllib.request
 
 KST = dt.timezone(dt.timedelta(hours=9))
 BASE = "https://openapivts.koreainvestment.com:29443"
@@ -23,7 +23,9 @@ def in_market_hours(now):
 
 
 def needs_bars(entry, min_bars):
-    return entry.get("resume_hour") is not None or entry.get("bars", 0) < min_bars
+    return entry.get("resume_hour") is not None or (
+        not entry.get("settled") and entry.get("bars", 0) < min_bars
+    )
 
 
 def dates_to_fetch(manifest, now, codes=BASE_CODES, min_bars=MIN_BARS):
@@ -259,6 +261,12 @@ def main(argv=None):
             summary = summarize(merged)
             if resume is not None:
                 summary["resume_hour"] = resume
+            elif start == LAST_BAR_HOUR and len(merged) < args.min_bars:
+                # 오류 없이 끝난 전체 조회만 비교해 단축장과 일시적 누락을 구분한다.
+                fingerprint = hashlib.sha256(json.dumps(bars, sort_keys=True).encode()).hexdigest()
+                summary["last_clean_scan"] = fingerprint
+                if fingerprint == entry.get("last_clean_scan"):
+                    summary["settled"] = True
             manifest["days"].setdefault(day, {})[code] = summary
             wjson(mpath, manifest)
         print(d, {c: s["bars"] for c, s in manifest["days"].get(str(d), {}).items()}, "calls", kis.calls, flush=True)
