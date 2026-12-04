@@ -1,5 +1,5 @@
 import type { TodayTradesView } from "../../types";
-import { won } from "../../pages/screenControls";
+import { useMarket } from "../../market";
 import { Card } from "../common/Card";
 import { tickLabel, tickStep } from "./chartScale";
 
@@ -9,6 +9,7 @@ const top = 12;
 const bottom = 114;
 
 export function TodayTrades({ trades }: { trades: TodayTradesView }) {
+  const { money: won } = useMarket();
   const { buy_count, sell_count, buy_amount, sell_amount, hourly } = trades;
   const total = buy_amount + sell_amount;
   const buyShare = total ? buy_amount / total * 100 : 0;

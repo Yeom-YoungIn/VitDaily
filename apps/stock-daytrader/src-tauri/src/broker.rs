@@ -33,8 +33,12 @@ pub struct Position {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Balance {
     pub positions: Vec<Position>,
+    /// 금액 필드는 시장 통화 단위(국장 원, 미장 달러)다.
     pub cash_krw: f64,
     pub total_eval_krw: f64,
+    /// 미장 달러의 당일 원화 환율(KIS 잔고 응답). 화면 환산용이며 계산에 쓰지 않는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_krw: Option<f64>,
 }
 
 /// 증권사가 요청을 확실히 거부했다(응답 `rt_cd != "0"`). 그 밖의 오류(전송 실패·타임아웃·5xx·해석 불가)는 결과를 모르는 것으로 본다.
@@ -63,7 +67,7 @@ pub trait Broker: Send + Sync {
     fn minute_bars(&self, code: &str) -> impl Future<Output = anyhow::Result<MinuteBars>> + Send;
     /// KOSPI200 지수 당일 분봉(오름차순). 최근 일부만 줄 수 있다.
     fn index_minute_bars(&self) -> impl Future<Output = anyhow::Result<Vec<Bar>>> + Send;
-    /// 주문번호를 돌려준다
+    /// 즉시 체결을 노리는 주문(국장 시장가, 미장은 시장가가 없어 현재가에 여유를 둔 지정가). 주문번호를 돌려준다
     fn market_buy(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
     fn market_sell(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
     /// 미체결 잔량 취소
@@ -79,7 +83,45 @@ pub trait Broker: Send + Sync {
     fn api_latency_ms(&self) -> Option<u64> {
         None
     }
+    /// 현재가. 기본은 받은 분봉의 마지막 종가다.
+    fn last_price(&self, code: &str) -> impl Future<Output = anyhow::Result<f64>> + Send {
+        async move { self.minute_bars(code).await?.bars.last().map(|b| b.close).ok_or_else(|| anyhow::anyhow!("{code} 현재가 없음")) }
+    }
     fn today_fills(&self) -> impl Future<Output = anyhow::Result<Vec<Fill>>> + Send;
+}
+
+/// 국장·미장 엔진이 같은 모드의 KIS 클라이언트(토큰·호출 간격)를 같이 쓰도록 `Arc`로 넘긴다.
+impl<B: Broker> Broker for std::sync::Arc<B> {
+    fn is_trading_day(&self, date: NaiveDate) -> impl Future<Output = anyhow::Result<bool>> + Send {
+        (**self).is_trading_day(date)
+    }
+    fn minute_bars(&self, code: &str) -> impl Future<Output = anyhow::Result<MinuteBars>> + Send {
+        (**self).minute_bars(code)
+    }
+    fn index_minute_bars(&self) -> impl Future<Output = anyhow::Result<Vec<Bar>>> + Send {
+        (**self).index_minute_bars()
+    }
+    fn market_buy(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send {
+        (**self).market_buy(code, qty)
+    }
+    fn market_sell(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send {
+        (**self).market_sell(code, qty)
+    }
+    fn cancel_order(&self, order_id: &str) -> impl Future<Output = anyhow::Result<()>> + Send {
+        (**self).cancel_order(order_id)
+    }
+    fn balance(&self) -> impl Future<Output = anyhow::Result<Balance>> + Send {
+        (**self).balance()
+    }
+    fn api_latency_ms(&self) -> Option<u64> {
+        (**self).api_latency_ms()
+    }
+    fn last_price(&self, code: &str) -> impl Future<Output = anyhow::Result<f64>> + Send {
+        (**self).last_price(code)
+    }
+    fn today_fills(&self) -> impl Future<Output = anyhow::Result<Vec<Fill>>> + Send {
+        (**self).today_fills()
+    }
 }
 
 #[cfg(test)]
@@ -214,7 +256,7 @@ pub(crate) mod fake {
                 }
             }
             let total_eval_krw = cash_krw + positions.iter().map(|p| p.eval_krw).sum::<f64>();
-            Ok(Balance { positions, cash_krw, total_eval_krw })
+            Ok(Balance { positions, cash_krw, total_eval_krw, fx_krw: None })
         }
         async fn today_fills(&self) -> anyhow::Result<Vec<Fill>> {
             if self.fail_next_fills.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {

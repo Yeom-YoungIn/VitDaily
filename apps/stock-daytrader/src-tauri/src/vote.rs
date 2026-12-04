@@ -16,6 +16,8 @@ pub enum RestReason {
     NoBudget,
     /// 일지·계좌·휴장일을 읽지 못해 판단할 수 없음
     DataError,
+    /// 미장 전용: 하루 투입금으로 계획 종목 1주도 살 수 없음
+    BudgetBelowOneShare,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,6 +81,7 @@ pub fn rest_ko(r: &RestReason) -> String {
         RestReason::StartedLate => "늦은 시작".into(),
         RestReason::NoBudget => "투입금 미설정".into(),
         RestReason::DataError => "데이터 오류".into(),
+        RestReason::BudgetBelowOneShare => "투입금이 1주 가격보다 작음".into(),
     }
 }
 

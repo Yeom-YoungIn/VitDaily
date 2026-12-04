@@ -10,8 +10,8 @@ use tauri::AppHandle;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::broker::{Balance, Broker, Fill, Position, Rejected, Side};
-use crate::clock::{kst, now_kst, parse_hm};
-use crate::config::{self, Instrument, MonthlyBaseline, Settings, TradingMode};
+use crate::clock::{now_kst, parse_hm};
+use crate::config::{self, Instrument, Market, MonthlyBaseline, Settings, TradingMode};
 use crate::events::{self, Event, Level};
 use crate::journal::MiddayOutcome;
 use crate::judgment::{load_judgments, load_midday_judgments, regime_ko, Judgment, Regime};
@@ -21,16 +21,6 @@ use crate::session::{Action, DayPlan, DaySession, ReplanRefusal};
 use crate::strategy::{Bar, StrategyKind};
 use crate::vote::{decide, rest_ko, Decision, RestReason};
 use crate::{context, journal, storage};
-
-/// KRX 정규장 시작(설계 3절). 설정값이 아니라 거래소 시간이다.
-pub fn market_open() -> NaiveTime {
-    NaiveTime::from_hms_opt(9, 0, 0).expect("valid time")
-}
-
-/// 잠자기 방지 시작(설계 6.7.1 "장중 08:30–15:30"). 끝은 설정의 day_close다.
-fn awake_from() -> NaiveTime {
-    NaiveTime::from_hms_opt(8, 30, 0).expect("valid time")
-}
 
 /// 벽시계를 다시 읽는 간격
 const WALL_STEP: std::time::Duration = std::time::Duration::from_secs(30);
@@ -322,25 +312,25 @@ pub fn resume_allowed(f: &ResumeFacts) -> Result<bool, String> {
     Ok(true)
 }
 
-fn at(date: NaiveDate, t: NaiveTime) -> DateTime<FixedOffset> {
-    date.and_time(t).and_local_timezone(kst()).single().expect("fixed offset")
-}
-
 /// 일일 루프. 날마다 설정을 다시 읽고 `run_day`를 실제 시계로 돌린다.
-/// `dir`은 엔진 폴더(상태·일지·분봉), `shared_dir`은 설정·판단·컨텍스트 폴더다.
+/// `dir`은 엔진 폴더(상태·일지·분봉), `shared_dir`은 그 시장의 판단·컨텍스트 폴더, `settings_dir`은 settings.json 폴더다.
+/// 시각·날짜는 모두 `market` 현지 기준이다.
 #[allow(clippy::too_many_arguments)]
 /// `may_write`는 컨텍스트 파일을 쓸 때마다 지금 이 엔진이 그 파일의 작성자인지 묻는다. 종료 요청을 마치면 돌아온다.
 pub async fn run<B: Broker>(
     app: AppHandle,
     broker: B,
+    market: Market,
     mode: TradingMode,
     dir: PathBuf,
     shared_dir: PathBuf,
+    settings_dir: PathBuf,
     view: Arc<Mutex<RuntimeView>>,
     mut requests: mpsc::UnboundedReceiver<Request>,
     may_write: impl Fn(ContextWrite) -> bool + Sync,
 ) {
-    let notify = |msg: &str| crate::engine::notify(&app, mode, msg);
+    let notify = |msg: &str| crate::engine::notify(&app, (market, mode), msg);
+    let now_local = || market.now();
     loop {
         {
             let mut view = view.lock().unwrap();
@@ -349,9 +339,9 @@ pub async fn run<B: Broker>(
             view.market_data_ok = None;
             view.chart = None;
         }
-        let now = now_kst();
+        let now = market.now();
         let mut date = now.date_naive();
-        let parsed = config::load_settings(&shared_dir).and_then(|s| {
+        let parsed = config::load_settings(&settings_dir).map(|s| s.for_market(market)).and_then(|s| {
             let times = (parse_hm(&s.times.plan)?, parse_hm(&s.times.day_close)?);
             Ok((s, times))
         });
@@ -366,20 +356,20 @@ pub async fn run<B: Broker>(
                 // 주문은 시작할 때 만든 클라이언트 모드로 나가므로 기록·월 기준도 그 모드로 하고, 투입금은 그 엔진 설정을 쓴다.
                 let mut settings = Settings { mode, ..settings };
                 settings.daily_budget_krw = settings.engines.get_mut(mode).daily_budget_krw;
-                while let Some(r) = sleep_until(at(date, awake_from()), now_kst, WALL_STEP, Some(&mut requests)).await {
+                while let Some(r) = sleep_until(market.at(date, market.awake_from()), now_local, WALL_STEP, Some(&mut requests)).await {
                     // 장 시작 전 눌린 중지는 버리고, 끄기는 바로 끝낸다
                     if let Some(reply) = idle_request(r, &broker, &view, &dir).await {
                         let _ = reply.send(holdings_warning(&broker).await);
                         return;
                     }
                 }
-                date = now_kst().date_naive(); // 잠자기로 날을 넘겼을 수 있다
+                date = market.now().date_naive(); // 잠자기로 날을 넘겼을 수 있다
                 let caffeinate = std::process::Command::new("caffeinate")
                     .args(["-i", "-w", &std::process::id().to_string()])
                     .spawn()
                     .map_err(|e| log::warn!("caffeinate spawn failed: {e}"))
                     .ok();
-                let ticks = day_ticks(now_kst().time(), plan, day_close);
+                let ticks = day_ticks(market.now().time(), plan, market.open(), day_close);
                 let shut = run_day(&broker, &settings, &dir, &shared_dir, date, ticks.into_iter(), true, &mut requests, &view, &notify, &may_write).await;
                 if let Some(mut c) = caffeinate {
                     let _ = c.kill();
@@ -397,7 +387,7 @@ pub async fn run<B: Broker>(
             }
             Ok(_) => {}
         }
-        while let Some(r) = sleep_until(at(date.succ_opt().expect("date in range"), awake_from()), now_kst, WALL_STEP, Some(&mut requests)).await {
+        while let Some(r) = sleep_until(market.at(date.succ_opt().expect("date in range"), market.awake_from()), now_local, WALL_STEP, Some(&mut requests)).await {
             if let Some(reply) = idle_request(r, &broker, &view, &dir).await {
                 let _ = reply.send(holdings_warning(&broker).await);
                 return;
@@ -407,10 +397,10 @@ pub async fn run<B: Broker>(
 }
 
 /// 첫 틱은 계획(늦게 켜졌으면 지금), 그 뒤 장 시작부터 day_close까지 매분.
-fn day_ticks(now: NaiveTime, plan: NaiveTime, day_close: NaiveTime) -> Vec<NaiveTime> {
+fn day_ticks(now: NaiveTime, plan: NaiveTime, open: NaiveTime, day_close: NaiveTime) -> Vec<NaiveTime> {
     let first = now.max(plan);
     let mut ticks = vec![first];
-    let mut m = market_open();
+    let mut m = open;
     while m <= day_close {
         if m > first {
             ticks.push(m);
@@ -434,6 +424,8 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     notify: &N,
     may_write: &(dyn Fn(ContextWrite) -> bool + Sync),
 ) -> anyhow::Result<bool> {
+    let market = settings.market;
+    let at = |date, t| market.at(date, t);
     let times = DayTimes::from(&settings.times)?;
     let plan_time = parse_hm(&settings.times.plan)?;
     let day_close = parse_hm(&settings.times.day_close)?;
@@ -442,7 +434,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     let midday_deadline = at(date, parse_hm(&settings.times.midday_deadline)?);
     let mut ticks = ticks;
     let Some(first) = ticks.next() else { return Ok(false) };
-    while let Some(r) = wait(date, first, realtime, requests).await {
+    while let Some(r) = wait(market, date, first, realtime, requests).await {
         if let Request::Stop = r {
             mark_stopped(dir, date, notify); // 계획 전에 누른 중지는 오늘 쉼으로 반영된다
             break;
@@ -555,8 +547,8 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     day.applied = day.fills_baseline().await;
 
     for t in ticks {
-        while let Some(r) = wait(date, t, realtime, requests).await {
-            let now = if realtime { now_kst().time() } else { t };
+        while let Some(r) = wait(market, date, t, realtime, requests).await {
+            let now = if realtime { market.now().time() } else { t };
             match r {
                 Request::Stop => day.user_stop(now).await,
                 Request::Shutdown(reply) => {
@@ -581,7 +573,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         if t >= day_close {
             break;
         }
-        if t >= market_open() {
+        if t >= market.open() {
             let before = view.lock().unwrap().broker_errors;
             day.tick(t).await;
             let mut v = view.lock().unwrap();
@@ -624,7 +616,7 @@ fn mark_stopped<N: Fn(&str)>(dir: &Path, date: NaiveDate, notify: &N) {
     }
 }
 
-/// `target`(KST 벽시계)까지 기다린다. 기다리는 중 요청이 오면 그 요청을 돌려준다.
+/// `target`(벽시계)까지 기다린다. 기다리는 중 요청이 오면 그 요청을 돌려준다.
 async fn sleep_until<F: Fn() -> DateTime<FixedOffset>>(
     target: DateTime<FixedOffset>,
     now: F,
@@ -649,11 +641,11 @@ async fn sleep_until<F: Fn() -> DateTime<FixedOffset>>(
 }
 
 /// 실제 시계면 `t`까지 기다린다. 기다리는 중 요청이 오면 그 요청을 돌려준다.
-async fn wait(date: NaiveDate, t: NaiveTime, realtime: bool, requests: &mut mpsc::UnboundedReceiver<Request>) -> Option<Request> {
+async fn wait(market: Market, date: NaiveDate, t: NaiveTime, realtime: bool, requests: &mut mpsc::UnboundedReceiver<Request>) -> Option<Request> {
     if !realtime {
         return requests.try_recv().ok();
     }
-    sleep_until(at(date, t), now_kst, WALL_STEP, Some(requests)).await
+    sleep_until(market.at(date, t), || market.now(), WALL_STEP, Some(requests)).await
 }
 
 /// 결정과 월 손실 검사를 마쳤는지를 돌려준다.
@@ -718,7 +710,18 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
         }
     };
     let scores = rolling_scores(&journal::to_scored(&history), s.vote.window_days);
-    (decide(judgments, &scores, &s.vote), true)
+    let decision = decide(judgments, &scores, &s.vote);
+    // 미장만: 투입금으로 1주도 못 사는 날은 쉼이다(국장은 계획을 두고 진입만 하지 않는다). 현재가를 모르면 계획대로 둔다.
+    if s.market == Market::Us {
+        if let Some(code) = plan_for(s, date, decision.clone()).instrument.map(|i| i.code) {
+            match broker.last_price(&code).await {
+                Ok(price) if (s.daily_budget_krw as f64 / price).floor() < 1.0 => return checked(RestReason::BudgetBelowOneShare),
+                Ok(_) => {}
+                Err(e) => log::warn!("{code} 현재가를 몰라 1주 가능 여부를 건너뜀: {e:#}"),
+            }
+        }
+    }
+    (decision, true)
 }
 
 fn plan_for(settings: &Settings, date: NaiveDate, decision: Decision) -> DayPlan {
@@ -823,6 +826,14 @@ struct DayRun<'a, B, N> {
     shutting_down: bool,
     /// 장 마감 전에 끝냈다. 실제 장 유형을 모르므로 지수 종가를 남기지 않는다.
     closed_early: bool,
+}
+
+/// 분봉 폴더의 지수 파일 이름. 미장은 지수 대용 종목이 매핑 종목과 같을 수 있어 종목코드를 쓰지 않는다.
+fn index_bars_name(market: Market) -> &'static str {
+    match market {
+        Market::Kr => "kospi200",
+        Market::Us => "index",
+    }
 }
 
 fn save_bars(day_dir: &Path, name: &str, bars: &BTreeMap<NaiveTime, Bar>) {
@@ -1123,7 +1134,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         let c = context::MiddayContext {
             schema_version: 1,
             date: self.date,
-            generated_at: at(self.date, now),
+            generated_at: self.settings.market.at(self.date, now),
             morning: context::MorningSummary { decision_label: context::decision_label(&self.morning.decision), judgments: self.judgments.clone() },
             position: self.session.holding().map(|(code, h)| context::PositionView {
                 code: code.into(),
@@ -1388,7 +1399,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             (self.notify)("오늘 잔고를 끝내 읽지 못했습니다. 이월 보유분이 있는지 직접 확인하세요");
         }
         let day_dir = self.dir.join("bars").join(self.date.to_string());
-        save_bars(&day_dir, "kospi200", &self.index);
+        save_bars(&day_dir, index_bars_name(self.settings.market), &self.index);
         if let Some(code) = &self.feed_code {
             save_bars(&day_dir, code, &self.bars);
         }
@@ -1463,6 +1474,42 @@ mod tests {
 
     fn t(h: u32, m: u32) -> NaiveTime {
         NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    }
+
+    /// 미장 하루(09:10 계획 + 09:30~16:00 매분)를 가짜 브로커로 돌린다. 종목 분봉은 09:00부터 80달러.
+    fn run_us_day(budget_usd: u64) -> (tempfile::TempDir, FakeBroker) {
+        let dir = tempfile::tempdir().unwrap();
+        for m in ["a", "b"] {
+            write_json_atomic(&dir.path().join(format!("judgments/{}/{m}.json", date())), &judgment(date(), m, Regime::Up)).unwrap();
+        }
+        let bars = |close: f64| (9 * 60..=16 * 60).map(|m| Bar { time: t(m / 60, m % 60), open: close, high: close, low: close, close, volume: 1 }).collect::<Vec<_>>();
+        let broker = FakeBroker::new(bars(80.0), bars(500.0), 100_000.0);
+        let mut settings = Settings::default().for_market(Market::Us);
+        settings.daily_budget_krw = budget_usd;
+        let mut ticks = vec![t(9, 10)];
+        ticks.extend((9 * 60 + 30..=16 * 60).map(|m| t(m / 60, m % 60)));
+        let ticks = ticks.into_iter().inspect(|n| *broker.now.lock().unwrap() = Some(*n));
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let view = Mutex::new(RuntimeView::default());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &|_: &str| {}, &|_| true)).unwrap();
+        (dir, broker)
+    }
+
+    #[test]
+    fn us_day_trades_on_new_york_times() {
+        let (dir, broker) = run_us_day(1_000);
+        let fills: Vec<_> = broker.fills.lock().unwrap().iter().map(|f| (f.side, f.code.clone(), f.qty, f.time)).collect();
+        assert_eq!(fills, [(Side::Buy, "TQQQ".to_string(), 12, t(9, 35)), (Side::Sell, "TQQQ".to_string(), 12, t(15, 45))], "진입 09:35, 전량 정리 15:45");
+        assert!(dir.path().join(format!("bars/{}/index.json", date())).exists());
+    }
+
+    #[test]
+    fn us_day_rests_when_budget_buys_no_share() {
+        let (dir, broker) = run_us_day(50);
+        assert!(broker.fills.lock().unwrap().is_empty());
+        let r: DayRecord = read_json(&dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap();
+        assert_eq!(r.plan.decision, Decision::Rest { reason: RestReason::BudgetBelowOneShare });
     }
 
     #[test]
@@ -1588,11 +1635,11 @@ mod tests {
         let (ltx, mut lrx) = mpsc::unbounded_channel();
         let mut m = crate::engine::EngineManager::default();
         for (mode, tx) in [(TradingMode::Paper, ptx), (TradingMode::Live, ltx)] {
-            m.handles.insert(mode, crate::engine::EngineHandle { view: Default::default(), requests: tx, status: crate::engine::EngineStatus::Running });
+            m.handles.insert((Market::Kr, mode), crate::engine::EngineHandle { view: Default::default(), requests: tx, status: crate::engine::EngineStatus::Running });
         }
         paper.run_on(&mut prx, |n| {
             if n == t(10, 0) {
-                m.send(TradingMode::Paper, Request::Stop).unwrap();
+                m.send((Market::Kr, TradingMode::Paper), Request::Stop).unwrap();
             }
         });
         live.run_on(&mut lrx, |_| {});
@@ -1908,7 +1955,7 @@ mod tests {
 
     #[test]
     fn sleep_until_follows_wall_clock_not_monotonic() {
-        let target = at(date(), t(8, 30));
+        let target = Market::Kr.at(date(), t(8, 30));
         let calls = std::sync::atomic::AtomicU32::new(0);
         // 잠자기에서 깨어난 것처럼 두 번째 조회부터 벽시계가 목표를 넘었다.
         let now = || {

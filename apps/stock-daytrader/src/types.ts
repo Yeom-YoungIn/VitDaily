@@ -1,8 +1,9 @@
 export type Mode = "Paper" | "Live";
+export type Market = "Kr" | "Us";
 export type TradingMode = Mode;
 export type Regime = "up" | "down" | "sideways";
 export type RestReason =
-  | "NoJudgments" | "Halted" | "StoppedByUser" | "NotTradingDay" | "StartedLate" | "NoBudget" | "DataError"
+  | "NoJudgments" | "Halted" | "StoppedByUser" | "NotTradingDay" | "StartedLate" | "NoBudget" | "DataError" | "BudgetBelowOneShare"
   | { LowShare: { share: number } };
 export type Decision =
   | { Trade: { regime: Regime; share: number; voters: string[] } }
@@ -42,6 +43,10 @@ export interface DashboardView {
   today: TodayView | null;
   days: DayRow[];
   last_error: string | null;
+  /** 미장: 달러 → 원 당일 환율 */
+  fx_krw?: number;
+  /** 미장: 현지 시각에 더하면 한국 시간이 되는 분 */
+  kst_offset_minutes?: number;
   metrics: {
     total_eval: number | null;
     total_eval_delta: number | null;
@@ -64,6 +69,8 @@ export interface PlanStep {
   title: string;
   time: string;
   state: "Done" | "Running" | "Stopped" | "Pending";
+  /** 미장: 단계 시각의 한국 시간 */
+  kst_time?: string;
   judgments: {
     decision_label: string;
     share: number | null;
@@ -104,6 +111,8 @@ export interface HoldingsView {
   positions: Position[];
   cash_krw: number;
   total_eval_krw: number;
+  /** 미장: 달러 → 원 당일 환율 */
+  fx_krw?: number;
 }
 
 export type EventLevel = "INFO" | "WARN" | "ERROR";
@@ -126,11 +135,13 @@ export interface SystemLogView {
 }
 
 export type EngineStatus = "Off" | "Starting" | "Running" | "Stopping" | { Failed: string };
-export interface EngineInfo { mode: Mode; enabled: boolean; status: EngineStatus; has_keys: boolean }
+export interface EngineInfo { market: Market; mode: Mode; enabled: boolean; status: EngineStatus; has_keys: boolean }
 
 export interface EngineSettings { enabled: boolean; daily_budget_krw: number }
 export interface Settings {
   engines: { paper: EngineSettings; live: EngineSettings };
+  /** 미장 설정. 시각은 미국 동부, 투입금은 달러 */
+  us: { engines: { paper: EngineSettings; live: EngineSettings }; times: Record<string, string>; [key: string]: unknown };
   times: { day_close: string; [key: string]: string };
   vote: { window_days: number; top_k: number; min_share: number; use_confidence: boolean };
   risk: {

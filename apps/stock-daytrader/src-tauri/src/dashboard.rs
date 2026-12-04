@@ -11,7 +11,8 @@ use crate::engine::EngineStatus;
 use crate::journal::{trades_for_day, DayRecord, MiddayOutcome, TradeRow};
 use crate::judgment::{load_judgments, regime_ko, Judgment, Regime};
 use crate::risk::ExitReason;
-use crate::runtime::{market_open, ChartView};
+use crate::config::Market;
+use crate::runtime::ChartView;
 use crate::vote::{rest_ko, Decision, RestReason};
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,7 +83,8 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
         last_error,
         shared_dir,
     } = input;
-    let now = now.with_timezone(&kst());
+    let market = settings.market;
+    let now = market.localize(now);
     let date = now.date_naive();
     let saved_day = records
         .iter()
@@ -196,16 +198,13 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
         });
     let stopped = state.halted || state.stopped_on == Some(date);
     let morning_judgments = if day.is_none() && !market_closed {
-        let deadline = date
-            .and_time(parse_hm(&settings.times.judge_deadline)?)
-            .and_local_timezone(kst())
-            .single()
-            .expect("KST fixed offset");
+        let deadline = market.at(date, parse_hm(&settings.times.judge_deadline)?);
         load_judgments(shared_dir, date, deadline.min(now))
     } else {
         Vec::new()
     };
-    let plan_steps = plan_steps(
+    let mut plan_steps = plan_steps(
+        market,
         &settings.times,
         now.time(),
         PlanProgress {
@@ -217,7 +216,13 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
             morning_judgments: &morning_judgments,
         },
     )?;
-    let today_trades = today_trades(&today_rows, parse_hm(&settings.times.day_close)?.hour());
+    if market == Market::Us {
+        // 미장 화면은 단계 시각 옆에 한국 시간을 함께 보인다.
+        for step in &mut plan_steps {
+            step.kst_time = parse_hm(&step.time).ok().map(|t| market.at(date, t).with_timezone(&kst()).format("%H:%M").to_string());
+        }
+    }
+    let today_trades = today_trades(&today_rows, market.open().hour(), parse_hm(&settings.times.day_close)?.hour());
     let connection = Connection {
         system_ok: Some(active),
         broker_ok: active.then_some(broker_ok).flatten(),
@@ -284,6 +289,9 @@ pub struct PlanStep {
     pub time: String,
     pub state: PlanState,
     pub judgments: Option<JudgmentPanel>,
+    /// 미장 단계 시각의 한국 시간
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kst_time: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -302,8 +310,7 @@ pub struct TodayTrades {
     pub hourly: Vec<HourlyTrades>,
 }
 
-fn today_trades(rows: &[TradeRow], close_hour: u32) -> TodayTrades {
-    let open_hour = market_open().hour();
+fn today_trades(rows: &[TradeRow], open_hour: u32, close_hour: u32) -> TodayTrades {
     let mut summary = TodayTrades {
         hourly: (open_hour..=close_hour)
             .map(|hour| HourlyTrades {
@@ -350,6 +357,7 @@ struct PlanProgress<'a> {
 }
 
 fn plan_steps(
+    market: Market,
     times: &Times,
     now: NaiveTime,
     progress: PlanProgress<'_>,
@@ -364,10 +372,10 @@ fn plan_steps(
         morning_judgments,
     } = progress;
     // AI 판정 시작은 앱이 아닌 Orca 자동화의 운영 시간이다.
-    let judgment_at = parse_hm("08:20")?;
+    let judgment_at = market.judgment_start();
     let judge_deadline = parse_hm(&times.judge_deadline)?;
     let plan_at = parse_hm(&times.plan)?;
-    let open_at = market_open();
+    let open_at = market.open();
     let midday_at = parse_hm(&times.midday_plan)?;
     let close_at = parse_hm(&times.force_close)?;
     let journal_at = parse_hm(&times.day_close)?;
@@ -482,6 +490,7 @@ fn plan_steps(
         time: time.format("%H:%M").to_string(),
         state,
         judgments,
+        kst_time: None,
     })
     .collect())
 }
@@ -567,6 +576,7 @@ mod tests {
         let mut record = journal::tests::record(date, None, vec![]);
         let step = |at, record: &DayRecord, stopped, key| {
             plan_steps(
+                Market::Kr,
                 &times,
                 parse_hm(at).unwrap(),
                 PlanProgress {
@@ -636,7 +646,7 @@ mod tests {
             time: parse_hm(at).unwrap(),
         })
         .collect();
-        let result = today_trades(&journal::trades_for_day(&record, 0.00015), 15);
+        let result = today_trades(&journal::trades_for_day(&record, 0.00015), 9, 15);
         assert_eq!(
             (
                 result.buy_count,

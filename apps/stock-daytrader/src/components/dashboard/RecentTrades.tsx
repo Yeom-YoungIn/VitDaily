@@ -1,10 +1,12 @@
-import { kstDate } from "../../clock";
+import { marketDate } from "../../clock";
+import { useMarket } from "../../market";
 import type { TradeRow } from "../../types";
-import { formatAt, InstrumentLabel, signedWon, tone, won } from "../../pages/screenControls";
+import { formatAt, InstrumentLabel, tone } from "../../pages/screenControls";
 import { Card } from "../common/Card";
 
 export function RecentTrades({ rows }: { rows: TradeRow[] }) {
-  const today = kstDate();
+  const { market, money, signedMoney } = useMarket();
+  const today = marketDate(market);
   return (
     <Card className="dashboard-recent">
       <div className="dashboard-card-heading">
@@ -22,9 +24,9 @@ export function RecentTrades({ rows }: { rows: TradeRow[] }) {
                 </span>
               </div>
               <div>
-                <strong>{won(row.amount)}</strong>
+                <strong>{money(row.amount)}</strong>
                 <span className={`tone-${row.realized_pnl === null ? "muted" : tone(row.realized_pnl)}`}>
-                  {row.realized_pnl === null ? (row.side === "Buy" ? "매수 체결" : "손익 미확인") : signedWon(row.realized_pnl)}
+                  {row.realized_pnl === null ? (row.side === "Buy" ? "매수 체결" : "손익 미확인") : signedMoney(row.realized_pnl)}
                 </span>
               </div>
             </li>

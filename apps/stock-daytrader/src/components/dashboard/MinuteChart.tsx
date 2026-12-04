@@ -10,8 +10,10 @@ import { Card } from "../common/Card";
 
 type Kind = "candle" | "line";
 const kindStorageKey = "autotrade.minute-chart-kind";
-const open = 9 * 3600;
-const close = 15 * 3600 + 30 * 60;
+
+/** 장 시간(분)과 축 눈금 시각. 기본은 국장 09:00–15:30. */
+export interface ChartSession { open: number; close: number; hours: number[] }
+const krSession: ChartSession = { open: 9 * 60, close: 15 * 60 + 30, hours: [9, 11, 13, 15] };
 
 function initialKind(): Kind {
   try {
@@ -21,7 +23,7 @@ function initialKind(): Kind {
   }
 }
 
-// 하루 안의 초를 UTC 시각으로 넘기면 차트가 KST 벽시계 그대로 보여 준다.
+// 하루 안의 초를 UTC 시각으로 넘기면 차트가 시장 벽시계 그대로 보여 준다.
 const seconds = (time: string) => Number(time.slice(0, 2)) * 3600 + Number(time.slice(3, 5)) * 60 + Number(time.slice(6, 8) || 0);
 const minuteOf = (time: string) => (Math.floor(seconds(time) / 60) * 60) as UTCTimestamp;
 const hhmm = (time: Time) => {
@@ -30,7 +32,18 @@ const hhmm = (time: Time) => {
 };
 const css = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
-export function MinuteChart({ chart, action }: { chart: ChartView | null; action?: ReactNode }) {
+type Axis = { session: ChartSession; price: (value: number) => string; hourLabel?: (hour: number) => string };
+
+export function MinuteChart({ chart, action, session = krSession, money = won, price = number, hourLabel }: {
+  chart: ChartView | null;
+  action?: ReactNode;
+  session?: ChartSession;
+  money?: (value: number) => string;
+  /** 가격축·가격선 숫자. 미장은 센트 단위가 보여야 한다. */
+  price?: (value: number) => string;
+  /** 정각 눈금 라벨. 없으면 HH:MM. */
+  hourLabel?: (hour: number) => string;
+}) {
   const [kind, setKind] = useState(initialKind);
   const bars = chart?.bars ?? [];
   const title = chart ? (chart.name ? `${chart.name} (${chart.code})` : chart.code) : "오늘";
@@ -63,7 +76,7 @@ export function MinuteChart({ chart, action }: { chart: ChartView | null; action
       <div className="minute-summary">
         <div>
           <p className="dashboard-caption">현재가</p>
-          <strong className="dashboard-pnl-total">{won(last)}</strong>
+          <strong className="dashboard-pnl-total">{money(last)}</strong>
           <span className={`dashboard-caption tone-${tone(change)}`}>시가 대비 {signedPct(change)}</span>
         </div>
         <div className="chart-period" role="group" aria-label="그래프 형태">
@@ -71,16 +84,22 @@ export function MinuteChart({ chart, action }: { chart: ChartView | null; action
           <button type="button" aria-pressed={kind === "line"} onClick={() => choose("line")}>선</button>
         </div>
       </div>
-      <TradingChart chart={chart} kind={kind}
-        label={`${title} 오늘 분봉, 현재가 ${won(last)}, 시가 대비 ${signedPct(change)}`} />
+      <TradingChart chart={chart} kind={kind} axis={{ session, price, hourLabel }}
+        label={`${title} 오늘 분봉, 현재가 ${money(last)}, 시가 대비 ${signedPct(change)}`} />
     </Card>
   );
 }
 
-function TradingChart({ chart, kind, label }: { chart: ChartView; kind: Kind; label: string }) {
+function TradingChart({ chart, kind, axis, label }: { chart: ChartView; kind: Kind; axis: Axis; label: string }) {
+  const { session, price: priceText, hourLabel } = axis;
   const box = useRef<HTMLDivElement>(null);
   const api = useRef<{ chart: IChartApi; volume: ISeriesApi<"Histogram">; fitted: boolean }>(null);
   const price = useRef<{ series: ISeriesApi<"Candlestick" | "Line">; markers: ISeriesMarkersPluginApi<Time>; lines: IPriceLine[] }>(null);
+
+  const tick = (time: Time) => {
+    const s = time as number;
+    return hourLabel && s % 3600 === 0 ? hourLabel(s / 3600) : hhmm(time);
+  };
 
   useEffect(() => {
     const c = createChart(box.current!, {
@@ -88,8 +107,8 @@ function TradingChart({ chart, kind, label }: { chart: ChartView; kind: Kind; la
       layout: { background: { color: "transparent" }, textColor: css("--secondary"), fontFamily: "inherit", fontSize: 11 },
       grid: { vertLines: { color: css("--line") }, horzLines: { color: css("--line") } },
       rightPriceScale: { borderColor: css("--line"), scaleMargins: { top: 0.1, bottom: 0.25 } },
-      timeScale: { borderColor: css("--line"), timeVisible: true, rightOffset: 0, fixLeftEdge: true, tickMarkFormatter: hhmm },
-      localization: { locale: "ko-KR", priceFormatter: number, timeFormatter: hhmm },
+      timeScale: { borderColor: css("--line"), timeVisible: true, rightOffset: 0, fixLeftEdge: true, tickMarkFormatter: tick },
+      localization: { locale: "ko-KR", priceFormatter: priceText, timeFormatter: hhmm },
     });
     const volume = c.addSeries(HistogramSeries, { priceScaleId: "volume", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false });
     c.priceScale("volume").applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
@@ -119,7 +138,7 @@ function TradingChart({ chart, kind, label }: { chart: ChartView; kind: Kind; la
     const [gain, loss, muted] = [css("--gain"), css("--loss"), css("--secondary")];
     // 장 전체 분 칸을 먼저 깔아 갱신마다 가로 위치가 같게 한다. 그래야 확대·스크롤이 유지된다.
     const slots = new Map<number, ChartView["bars"][number] | null>();
-    for (let t = open; t <= close; t += 60) slots.set(t, null);
+    for (let t = session.open * 60; t <= session.close * 60; t += 60) slots.set(t, null);
     for (const b of chart.bars) slots.set(minuteOf(b.time), b);
     const rows = [...slots].sort(([a], [b]) => a - b).map(([t, b]) => ({ time: t as UTCTimestamp, b }));
     p.series.setData(rows.map(({ time, b }) => !b ? { time } : kind === "candle" ? { time, open: b.open, high: b.high, low: b.low, close: b.close } : { time, value: b.close }));
@@ -140,7 +159,7 @@ function TradingChart({ chart, kind, label }: { chart: ChartView; kind: Kind; la
     p.markers.setMarkers(chart.fills.map((f) => f.side === "Buy"
       ? { time: minuteOf(f.time), position: "belowBar", shape: "arrowUp", color: gain, text: `매수 ${number(f.qty)}` }
       : { time: minuteOf(f.time), position: "aboveBar", shape: "arrowDown", color: loss, text: `매도 ${number(f.qty)}` }));
-  }, [chart, kind]);
+  }, [chart, kind, session]);
 
   return <div ref={box} className="minute-canvas" role="img" aria-label={label} />;
 }
