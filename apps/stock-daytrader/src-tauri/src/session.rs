@@ -110,7 +110,8 @@ impl DaySession {
         // 재계획으로 갈아타는 중인 옛 보유분은 이 분봉(새 종목)으로 평가하지 않는다.
         let plan_code = self.plan.instrument.as_ref().map(|i| i.code.as_str());
         let holding = self.holding.as_ref().filter(|(c, _)| Some(c.as_str()) == plan_code).map(|(_, h)| h);
-        let trailing = self.plan.instrument.as_ref().is_some_and(|i| i.strategy == StrategyKind::OpenEntry);
+        // 횡보 전략은 시가 복귀 매도가 익절 역할이라 제외한다.
+        let trailing = self.plan.instrument.as_ref().is_some_and(|i| !matches!(i.strategy, StrategyKind::RangeRevert { .. }));
         self.peak = holding.filter(|_| trailing).map(|_| self.peak.map_or(bar.close, |p| p.max(bar.close)));
         let verdict = evaluate(
             &RiskInput {
@@ -419,6 +420,16 @@ mod tests {
         assert_eq!(step(&mut s, t(9, 6), 10_300.0), vec![]);
         assert_eq!(s.trailing_peak(), Some(10_300.0));
         assert_eq!(step(&mut s, t(9, 7), 10_190.0), vec![sell(100, Some(ExitReason::TrailingStop))]);
+    }
+
+    #[test]
+    fn breakout_entry_also_uses_trailing_stop() {
+        let mut s = session(StrategyKind::OpeningRangeBreakout { minutes: 1 }, false);
+        assert_eq!(step(&mut s, t(9, 5), 10_000.0), vec![]);
+        assert_eq!(step(&mut s, t(9, 6), 10_010.0), vec![Action::Buy { code: CODE.into(), qty: 99 }]);
+        s.on_fill(&fill(Side::Buy, 99, 10_000.0, t(9, 6)));
+        step(&mut s, t(9, 7), 10_300.0);
+        assert_eq!(step(&mut s, t(9, 8), 10_190.0), vec![sell(99, Some(ExitReason::TrailingStop))]);
     }
 
     #[test]

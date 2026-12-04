@@ -1,3 +1,4 @@
+pub mod backtest;
 pub mod broker;
 pub mod clock;
 pub mod commands;
