@@ -257,6 +257,13 @@ pub fn get_trades(market: Market, mode: TradingMode, from: NaiveDate, to: NaiveD
     Ok(rows)
 }
 
+#[tauri::command]
+pub fn get_accuracy(market: Market, mode: TradingMode) -> Result<crate::accuracy::AccuracyReport, String> {
+    let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_market(market);
+    let records = journal::load_all(&engine_dir(market, mode)).map_err(|e| format!("{e:#}"))?;
+    Ok(crate::accuracy::report(&records, settings.vote.window_days))
+}
+
 #[derive(Default, Serialize)]
 struct EventCounts {
     info: usize,

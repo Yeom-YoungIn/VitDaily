@@ -1,5 +1,5 @@
 import { kstDate, kstTime, marketDate, marketTime, shiftDate, shiftHm } from "../clock";
-import type { ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Market, Mode, PlanStep, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
+import type { AccuracyReport, ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Market, Mode, PlanStep, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
 
 let settings: Settings = {
   mode: "Paper",
@@ -297,6 +297,26 @@ export const mockApi = {
     const today = marketDate(market);
     return [today, shiftDate(today, -1), shiftDate(today, -2)]
       .filter((date) => from <= date && date <= to).flatMap((date) => market === "Us" ? usTrades(mode, date) : trades(mode, date));
+  },
+  async getAccuracy(market: Market, _mode: Mode): Promise<AccuracyReport> {
+    const today = marketDate(market);
+    const score = (model_id: string, hits: number, total: number) => ({ model_id, hits, total, accuracy: hits / total });
+    return {
+      window: 20, scored_days: 6, unscored_days: 1, ensemble: { hits: 3, total: 5 }, rest_days: 1,
+      morning: [score("codex-sol-6.2-high", 4, 6), score("claude-opus-5-5", 3, 6), score("codex-astra-6.2-high", 2, 6)],
+      morning_recent: [score("codex-sol-6.2-high", 4, 6), score("claude-opus-5-5", 3, 6), score("codex-astra-6.2-high", 2, 6)],
+      midday: [score("claude-opus-5-5-high", 2, 3), score("codex-sol-6.2-high", 1, 3)],
+      midday_recent: [score("claude-opus-5-5-high", 2, 3), score("codex-sol-6.2-high", 1, 3)],
+      confidence: [{ label: "<0.4", hits: 2, total: 5 }, { label: "0.4–0.5", hits: 5, total: 9 }, { label: "0.5–0.6", hits: 2, total: 3 }, { label: "≥0.6", hits: 0, total: 1 }],
+      days: [1, 2, 3, 4, 5, 6].map((n) => ({
+        date: shiftDate(today, -n),
+        picks: [["codex-sol-6.2-high", n % 2 ? "up" : "down"], ["claude-opus-5-5", "sideways"], ["codex-astra-6.2-high", n % 3 ? "down" : "up"]],
+        decision: n === 4 ? null : n % 2 ? "up" : "down",
+        actual: n % 3 ? "up" : "down",
+        midday_picks: n <= 3 ? [["claude-opus-5-5-high", "up"], ["codex-sol-6.2-high", "sideways"]] : [],
+        midday_actual: n <= 3 ? "up" : null,
+      })),
+    };
   },
   async getHoldings(market: Market, mode: Mode) {
     if (!getConfig(mode, market).enabled) throw new Error("엔진 꺼짐");

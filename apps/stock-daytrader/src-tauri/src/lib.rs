@@ -1,3 +1,4 @@
+pub mod accuracy;
 pub mod broker;
 pub mod clock;
 pub mod commands;
@@ -61,6 +62,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_dashboard,
             commands::get_trades,
+            commands::get_accuracy,
             commands::get_holdings,
             commands::get_system_log,
             commands::stop_today,
