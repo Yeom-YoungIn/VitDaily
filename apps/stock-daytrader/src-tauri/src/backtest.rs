@@ -22,13 +22,13 @@ pub struct DayInput<'a> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DayResult {
-    /// 수수료를 뺀 실현 손익
+    /// 수수료를 빼고 슬리피지를 반영한 실현 손익
     pub pnl: f64,
     pub fills: Vec<Fill>,
     pub exit: Option<ExitReason>,
 }
 
-pub fn simulate_day(input: &DayInput, risk: &RiskSettings, times: &Times, fee_rate: f64) -> anyhow::Result<DayResult> {
+pub fn simulate_day(input: &DayInput, risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> anyhow::Result<DayResult> {
     let day_times = DayTimes::from(times)?;
     let plan = DayPlan {
         date: input.date,
@@ -49,6 +49,8 @@ pub fn simulate_day(input: &DayInput, risk: &RiskSettings, times: &Times, fee_ra
                     (Side::Sell, code, qty)
                 }
             };
+            // 매수는 불리하게 비싸게, 매도는 싸게 체결된 것으로 본다.
+            let price = price * if side == Side::Buy { 1.0 + slippage_pct / 100.0 } else { 1.0 - slippage_pct / 100.0 };
             let fill = Fill { side, code, qty, price, time: bar.time };
             fees += fee_rate * price * qty as f64;
             session.on_fill(&fill);
@@ -82,7 +84,7 @@ mod tests {
             .collect()
     }
 
-    fn run(bars: &[Bar]) -> DayResult {
+    fn run(bars: &[Bar], slippage_pct: f64) -> DayResult {
         let s = Settings::default();
         let input = DayInput {
             date: NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(),
@@ -92,12 +94,12 @@ mod tests {
             index: bars,
             budget_krw: 1_000_000,
         };
-        simulate_day(&input, &s.risk, &s.times, 0.001).unwrap()
+        simulate_day(&input, &s.risk, &s.times, 0.001, slippage_pct).unwrap()
     }
 
     #[test]
     fn flat_day_buys_at_next_open_and_force_closes_paying_fees() {
-        let r = run(&day(|_| 10_000.0));
+        let r = run(&day(|_| 10_000.0), 0.0);
         let times: Vec<_> = r.fills.iter().map(|f| (f.side, f.time.format("%H:%M").to_string())).collect();
         assert_eq!(times, [(Side::Buy, "09:06".into()), (Side::Sell, "15:16".into())]);
         assert_eq!(r.exit, Some(ExitReason::ForceClose));
@@ -107,9 +109,18 @@ mod tests {
     #[test]
     fn drop_after_entry_stops_out_at_loss() {
         // 판단 틀림(10:00까지)·일일 한도(-2%)보다 손절(-1.5%)만 걸리게 10:30에 -1.6%
-        let r = run(&day(|m| if m >= 10 * 60 + 30 { 9_840.0 } else { 10_000.0 }));
+        let r = run(&day(|m| if m >= 10 * 60 + 30 { 9_840.0 } else { 10_000.0 }), 0.0);
         assert_eq!(r.exit, Some(ExitReason::PerTradeStop));
         assert_eq!(r.fills.len(), 2);
         assert!(r.pnl < -15_000.0, "{}", r.pnl);
+    }
+
+    #[test]
+    fn slippage_lowers_pnl() {
+        let bars = day(|m| if m >= 12 * 60 { 10_100.0 } else { 10_000.0 });
+        let (base, slipped) = (run(&bars, 0.0), run(&bars, 0.1));
+        let (buy, sell) = (&base.fills[0], &base.fills[1]);
+        let expected = (buy.price + sell.price) * buy.qty as f64 * 0.001;
+        assert!((base.pnl - slipped.pnl - expected).abs() < 1.0, "{} {}", base.pnl, slipped.pnl);
     }
 }

@@ -138,23 +138,24 @@ export interface SystemLogView {
 export type EngineStatus = "Off" | "Starting" | "Running" | "Stopping" | { Failed: string };
 export interface EngineInfo { market: Market; mode: Mode; enabled: boolean; status: EngineStatus; has_keys: boolean }
 
-export interface EngineSettings { enabled: boolean; daily_budget_krw: number }
+export interface RiskSettings {
+  per_trade_stop_pct: number;
+  daily_loss_pct: number;
+  invalidation_move_pct: number;
+  sideways_invalidation_pct: number;
+  monthly_loss_pct: number;
+  max_entries_per_day: number;
+  trailing_start_pct: number;
+  trailing_pct: number;
+}
+export interface Mapping { up: Instrument; down: Instrument; sideways: Instrument }
+export interface EngineSettings { enabled: boolean; daily_budget_krw: number; mapping: Mapping; risk: RiskSettings }
 export interface Settings {
   engines: { paper: EngineSettings; live: EngineSettings };
   /** 미장 설정. 시각은 미국 동부, 투입금은 달러 */
   us: { engines: { paper: EngineSettings; live: EngineSettings }; times: Record<string, string>; [key: string]: unknown };
   times: { day_close: string; [key: string]: string };
   vote: { window_days: number; top_k: number; min_share: number; use_confidence: boolean };
-  risk: {
-    per_trade_stop_pct: number;
-    daily_loss_pct: number;
-    invalidation_move_pct: number;
-    sideways_invalidation_pct: number;
-    monthly_loss_pct: number;
-    max_entries_per_day: number;
-    trailing_start_pct: number;
-    trailing_pct: number;
-  };
   [rest: string]: unknown;
 }
 

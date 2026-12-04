@@ -2,25 +2,38 @@ import { kstDate, kstTime, marketDate, marketTime, shiftDate, shiftHm } from "..
 import type { AccuracyReport, ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Market, Mode, PlanStep, RetroView, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
 
 let autostart = false;
+const krMapping = {
+  up: { code: "122630", name: "KODEX 레버리지", strategy: { kind: "OpenEntry" } },
+  down: { code: "252670", name: "KODEX 200선물인버스2X", strategy: { kind: "OpenEntry" } },
+  sideways: { code: "069500", name: "KODEX 200", strategy: { kind: "RangeRevert", band_pct: 0.3 } },
+} as const;
+const usMapping = {
+  up: { code: "TQQQ", name: "ProShares UltraPro QQQ", strategy: { kind: "OpenEntry" } },
+  down: { code: "SQQQ", name: "ProShares UltraPro Short QQQ", strategy: { kind: "OpenEntry" } },
+  sideways: { code: "QQQ", name: "Invesco QQQ Trust", strategy: { kind: "RangeRevert", band_pct: 0.3 } },
+} as const;
+const defaultRisk = {
+  per_trade_stop_pct: 1.5, daily_loss_pct: 2, invalidation_move_pct: 0.7,
+  sideways_invalidation_pct: 1, monthly_loss_pct: 8, max_entries_per_day: 3,
+  trailing_start_pct: 2, trailing_pct: 1,
+};
 let settings: Settings = {
   mode: "Paper",
   daily_budget_krw: 0,
   engines: {
-    paper: { enabled: true, daily_budget_krw: 1_000_000 },
-    live: { enabled: true, daily_budget_krw: 800_000 },
+    paper: { enabled: true, daily_budget_krw: 1_000_000, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
+    live: { enabled: true, daily_budget_krw: 800_000, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
   },
   times: {
     judge_deadline: "08:45", plan: "08:50", entry_start: "09:05", invalidation_until: "10:00",
     force_close: "15:15", day_close: "15:30", midday_context: "12:00", midday_deadline: "12:45", midday_plan: "12:50",
   },
   vote: { window_days: 20, top_k: 3, min_share: 0.6, use_confidence: false },
-  risk: {
-    per_trade_stop_pct: 1.5, daily_loss_pct: 2, invalidation_move_pct: 0.7,
-    sideways_invalidation_pct: 1, monthly_loss_pct: 8, max_entries_per_day: 3,
-    trailing_start_pct: 2, trailing_pct: 1,
-  },
   us: {
-    engines: { paper: { enabled: true, daily_budget_krw: 1_000 }, live: { enabled: false, daily_budget_krw: 500 } },
+    engines: {
+      paper: { enabled: true, daily_budget_krw: 1_000, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
+      live: { enabled: false, daily_budget_krw: 500, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
+    },
     times: {
       judge_deadline: "09:05", plan: "09:10", entry_start: "09:35", invalidation_until: "10:30",
       force_close: "15:45", day_close: "16:00", midday_context: "10:40", midday_deadline: "11:25", midday_plan: "11:30",

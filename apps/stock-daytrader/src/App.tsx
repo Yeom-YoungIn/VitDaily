@@ -223,7 +223,7 @@ export default function App() {
           {page === "systemLog" && <SystemLog key={viewKey} market={market} mode={mode} />}
         </MarketContext.Provider>
       </main>
-      {settingsOpen && <SettingsModal mode={mode} engines={engines} onClose={() => setSettingsOpen(false)} onChanged={refresh} />}
+      {settingsOpen && <SettingsModal mode={mode} market={market} engines={engines} onClose={() => setSettingsOpen(false)} onChanged={refresh} />}
       {confirmation && <Modal title={actions[confirmation.action].title} busy={busy} onClose={() => setConfirmation(null)}>
         <p className="confirm-detail">{marketLabel[confirmation.market]} {confirmation.mode === "Live" ? "실전 투자. " : "모의 투자. "}{actions[confirmation.action].detail}</p>
         <div className="modal-actions">

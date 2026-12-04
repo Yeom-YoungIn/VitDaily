@@ -43,14 +43,16 @@ function engineSettings(settings: Settings, market: Market) {
   return market === "Us" ? settings.us.engines : settings.engines;
 }
 
-export function SettingsModal({ mode, engines, onClose, onChanged }: {
+export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
   mode: Mode;
+  market: Market;
   engines: EngineInfo[];
   onClose: () => void;
   onChanged: () => void;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [credMode, setCredMode] = useState(mode);
+  const [editMode, setEditMode] = useState(mode);
   const [credentials, setCredentials] = useState(blankCredentials);
   const [confirm, setConfirm] = useState<Action | null>(null);
   const [busy, setBusy] = useState(false);
@@ -192,6 +194,12 @@ export function SettingsModal({ mode, engines, onClose, onChanged }: {
             <form onSubmit={saveSettings} className="settings-section">
               <h3>투입금과 위험 한도</h3>
               <p>다음 거래일부터 적용됩니다. 하루 투입금이 0원이면 신규 주문을 내지 않습니다.</p>
+              <div className="mode-tabs" role="group" aria-label="편집할 엔진">
+                {modes.map((target) => (
+                  <button key={target} type="button" aria-pressed={editMode === target} onClick={() => setEditMode(target)}>{modeLabel[target]}</button>
+                ))}
+              </div>
+              <p>위험 한도는 {marketLabel[market]} {modeLabel[editMode]} 설정을 바꿉니다.</p>
               <fieldset className="settings-fields" disabled={busy}>
                 {markets.flatMap((targetMarket) => modes.map((target) => {
                   const key = modeKey[target];
@@ -205,12 +213,18 @@ export function SettingsModal({ mode, engines, onClose, onChanged }: {
                       onChange={(event) => update(Number(event.target.value))} />
                   </label>;
                 }))}
-                {riskFields.map(([key, label, integer]) => (
-                  <label key={key}>{label}
-                    <input className="field" type="number" min={integer ? 1 : 0} step={integer ? 1 : "any"} required value={settings.risk[key]}
-                      onChange={(event) => setSettings({ ...settings, risk: { ...settings.risk, [key]: Number(event.target.value) } })} />
-                  </label>
-                ))}
+                {riskFields.map(([key, label, integer]) => {
+                  const engineKey = modeKey[editMode];
+                  const current = engineSettings(settings, market);
+                  const update = (value: number) => {
+                    const next = { ...current, [engineKey]: { ...current[engineKey], risk: { ...current[engineKey].risk, [key]: value } } };
+                    setSettings(market === "Us" ? { ...settings, us: { ...settings.us, engines: next } } : { ...settings, engines: next });
+                  };
+                  return <label key={key}>{label}
+                    <input className="field" type="number" min={integer ? 1 : 0} step={integer ? 1 : "any"} required value={current[engineKey].risk[key]}
+                      onChange={(event) => update(Number(event.target.value))} />
+                  </label>;
+                })}
                 <label>최소 득표율 (0~1)
                   <input className="field" type="number" min="0" max="1" step="any" required value={settings.vote.min_share}
                     onChange={(event) => setSettings({ ...settings, vote: { ...settings.vote, min_share: Number(event.target.value) } })} />
