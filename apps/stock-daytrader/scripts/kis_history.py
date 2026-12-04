@@ -24,7 +24,7 @@ def in_market_hours(now):
 
 def needs_bars(entry, min_bars):
     return entry.get("resume_hour") is not None or (
-        not entry.get("settled") and entry.get("bars", 0) < min_bars
+        not (entry.get("settled") and entry.get("verified_scan")) and entry.get("bars", 0) < min_bars
     )
 
 
@@ -139,15 +139,19 @@ def day_bars(kis, code, ymd, errors, hour=LAST_BAR_HOUR):
         if not rows:
             hour = None
             break
+        if any(r["stck_cntg_hour"] > hour for r in rows):
+            errors.append(f"{ymd} {code} 분봉 응답이 요청 시각 {hour}보다 늦습니다")
+            break
         for r in rows:
             t = r["stck_cntg_hour"]
             bars[t] = {"time": f"{t[:2]}:{t[2:4]}:{t[4:6]}", "open": float(r["stck_oprc"]), "high": float(r["stck_hgpr"]),
                        "low": float(r["stck_lwpr"]), "close": float(r["stck_prpr"]), "volume": int(r["cntg_vol"])}
         earliest = min(r["stck_cntg_hour"] for r in rows)
-        if earliest <= "090000" or earliest >= hour:
+        if earliest <= "090000":
             hour = None
             break
-        hour = earliest
+        boundary = dt.datetime.combine(dt.date.min, dt.time.fromisoformat(earliest))
+        hour = (boundary - dt.timedelta(seconds=1)).strftime("%H%M%S")
     return [bars[k] for k in sorted(bars)], hour
 
 
@@ -252,7 +256,8 @@ def main(argv=None):
                     continue
 
             bars, resume = day_bars(kis, code, ymd, errors, start)
-            if not bars and resume is None and code == BASE_CODES[0] and not day_entries and not saved:
+            if (not bars and resume is None and code == BASE_CODES[0] and not saved
+                    and not any(entry.get("bars", 0) for entry in day_entries.values())):
                 manifest["non_trading"].append(day)
                 wjson(mpath, manifest)
                 break
@@ -267,10 +272,10 @@ def main(argv=None):
             if resume is not None:
                 summary["resume_hour"] = resume
             elif start == LAST_BAR_HOUR and len(merged) < args.min_bars:
-                # 오류 없이 끝난 전체 조회만 비교해 단축장과 일시적 누락을 구분한다.
+                # 요청 시각을 검증한 전체 조회만 비교하고 이전 방식의 완료 표시는 다시 확인한다.
                 fingerprint = hashlib.sha256(json.dumps(bars, sort_keys=True).encode()).hexdigest()
-                summary["last_clean_scan"] = fingerprint
-                if fingerprint == entry.get("last_clean_scan"):
+                summary["verified_scan"] = fingerprint
+                if fingerprint == entry.get("verified_scan"):
                     summary["settled"] = True
             manifest["days"].setdefault(day, {})[code] = summary
             wjson(mpath, manifest)

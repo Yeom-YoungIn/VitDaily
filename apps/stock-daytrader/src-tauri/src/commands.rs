@@ -472,6 +472,10 @@ fn validate_times(t: &config::Times) -> Result<(), String> {
 
 #[tauri::command]
 pub fn save_settings(settings: Settings) -> Result<(), String> {
+    save_settings_at(&data_dir(), settings)
+}
+
+fn save_settings_at(dir: &Path, mut settings: Settings) -> Result<(), String> {
     validate_risk(&settings)?;
     if settings.bars_save_interval_min == 0 {
         return Err("분봉 저장 간격은 1분 이상이어야 합니다".into());
@@ -484,7 +488,8 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
     if !(settings.us.limit_offset_pct > 0.0 && settings.us.limit_offset_pct < 100.0) {
         return Err("미장 지정가 여유는 0 초과 100 미만이어야 합니다".into());
     }
-    save_keeping_enabled(&data_dir(), settings).map_err(|e| format!("설정을 저장하지 못했습니다: {e:#}"))
+    normalize_mapping_codes(&mut settings)?;
+    save_keeping_enabled(dir, settings).map_err(|e| format!("설정을 저장하지 못했습니다: {e:#}"))
 }
 
 /// 위험 한도는 네 엔진(국장·미장 × 모의·실전) 모두 본다.
@@ -507,16 +512,10 @@ fn validate_risk(settings: &Settings) -> Result<(), String> {
     Ok(())
 }
 
-/// 엔진 켜기·끄기는 `set_engine_enabled`만 바꾼다. 화면이 들고 있던 오래된 값으로 덮지 않는다.
-fn save_keeping_enabled(dir: &Path, mut settings: Settings) -> anyhow::Result<()> {
-    let cur = config::load_settings(dir)?;
+fn normalize_mapping_codes(settings: &mut Settings) -> Result<(), String> {
     for (market, label) in [(Market::Kr, "국장"), (Market::Us, "미장")] {
-        let (from, to) = (cur.for_market(market).engines, settings.engines_mut(market));
-        for (mode, engine, enabled) in [
-            ("모의 투자", &mut to.paper, from.paper.enabled),
-            ("실전 투자", &mut to.live, from.live.enabled),
-        ] {
-            engine.enabled = enabled;
+        let engines = settings.engines_mut(market);
+        for (mode, engine) in [("모의 투자", &mut engines.paper), ("실전 투자", &mut engines.live)] {
             for (regime, instrument) in [
                 ("상승", &mut engine.mapping.up),
                 ("하락", &mut engine.mapping.down),
@@ -524,18 +523,35 @@ fn save_keeping_enabled(dir: &Path, mut settings: Settings) -> anyhow::Result<()
             ] {
                 let code = instrument.code.trim();
                 let valid = match market {
-                    Market::Kr => code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
+                    Market::Kr => {
+                        let code_body = if code.len() == 7 { code.strip_prefix('Q').unwrap_or(code) } else { code };
+                        code_body.len() == 6 && code_body.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+                    }
                     Market::Us => !code.is_empty(),
                 };
                 if !valid {
-                    let hint = if market == Market::Kr { "6자리 숫자를 입력하세요" } else { "코드를 입력하세요" };
-                    anyhow::bail!("{label} {mode} {regime} 종목 코드가 잘못되었습니다. {hint}");
+                    let hint = match market {
+                        Market::Kr => "숫자·영문 대문자 6자리 또는 Q로 시작하는 ETN 코드를 입력하세요",
+                        Market::Us => "코드를 입력하세요",
+                    };
+                    return Err(format!("{label} {mode} {regime} 종목 코드가 잘못되었습니다. {hint}"));
                 }
                 if code.len() != instrument.code.len() {
                     instrument.code = code.to_owned();
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// 엔진 켜기·끄기는 `set_engine_enabled`만 바꾼다. 화면이 들고 있던 오래된 값으로 덮지 않는다.
+fn save_keeping_enabled(dir: &Path, mut settings: Settings) -> anyhow::Result<()> {
+    let cur = config::load_settings(dir)?;
+    for market in [Market::Kr, Market::Us] {
+        let (from, to) = (cur.for_market(market).engines, settings.engines_mut(market));
+        to.paper.enabled = from.paper.enabled;
+        to.live.enabled = from.live.enabled;
     }
     config::save_settings(dir, &settings)
 }
@@ -628,6 +644,34 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         assert_eq!(rt.block_on(resume_now(&h)), Err("실전 모드에서는 사용할 수 없습니다".to_string()));
         assert!(rx.try_recv().is_err(), "실전이면 런타임에 요청을 보내지 않는다");
+    }
+
+    #[test]
+    fn settings_accept_and_trim_domestic_stock_and_etn_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        settings.engines.paper.mapping.up.code = " 0080G0 ".into();
+        settings.engines.live.mapping.down.code = " Q500001 ".into();
+        settings.us.engines.paper.mapping.up.code = " TQQQ ".into();
+
+        save_settings_at(dir.path(), settings).unwrap();
+        let saved = config::load_settings(dir.path()).unwrap();
+        assert_eq!(saved.engines.paper.mapping.up.code, "0080G0");
+        assert_eq!(saved.engines.live.mapping.down.code, "Q500001");
+        assert_eq!(saved.us.engines.paper.mapping.up.code, "TQQQ");
+    }
+
+    #[test]
+    fn invalid_codes_report_input_errors_without_writing_settings() {
+        for (market, code) in [(Market::Kr, "00 0G0"), (Market::Kr, "A123456"), (Market::Us, " ")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut settings = Settings::default();
+            settings.engines_mut(market).live.mapping.sideways.code = code.into();
+            let error = save_settings_at(dir.path(), settings).unwrap_err();
+            assert!(error.contains("실전 투자 횡보 종목 코드"), "{error}");
+            assert!(!error.starts_with("설정을 저장하지 못했습니다"), "{error}");
+            assert!(!dir.path().join("settings.json").exists());
+        }
     }
 
     #[test]

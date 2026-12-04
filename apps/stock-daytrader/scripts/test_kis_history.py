@@ -138,6 +138,97 @@ class DownloadTest(unittest.TestCase):
             self.assertEqual(sleep.call_args_list, [call(0.7), call(0.7), call(1.2), call(0.7), call(0.7), call(0.7)])
 
 
+    def test_http_429_and_502_are_retried(self):
+        for status in (429, 502):
+            with self.subTest(status=status), patch("kis_history.time.sleep") as sleep, patch(
+                "kis_history.urllib.request.urlopen", side_effect=[
+                    urllib.error.HTTPError("https://example.test", status, "temporary", None, BytesIO(b"<html>")),
+                    BytesIO(b'{"rt_cd": "0"}'),
+                ],
+            ):
+                kis = Kis("key", "secret", "token", {
+                    "kis_rate_limit_retries": 1, "kis_rate_limit_backoff_ms": 250,
+                })
+                self.assertEqual(kis.get("/test", "test", "").get("rt_cd"), "0")
+                self.assertEqual(kis.calls, 2)
+                self.assertEqual(sleep.call_args_list, [call(1.0), call(0.25), call(1.0)])
+
+    def test_holiday_is_recognized_after_first_request_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self.run_history(root, [TimeoutError(), self.page(), self.page()], runs=3)
+            self.assertIn("2026-12-04", manifest["non_trading"])
+
+    def test_repeated_page_stays_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = ["130000", "153000"]
+            manifest = self.run_history(root, [self.page(*snapshot) for _ in range(4)], runs=2)
+            entry = manifest["days"]["2026-12-04"]["069500"]
+            self.assertEqual(entry["bars"], 2)
+            self.assertFalse(entry.get("settled"))
+            self.assertIn("resume_hour", entry)
+            self.assertTrue(manifest["run_stats"]["errors"])
+
+    def test_legacy_short_completion_is_rechecked(self):
+        manifest = {"days": {"2026-12-04": {"069500": {
+            "bars": 2, "settled": True, "last_clean_scan": "legacy",
+        }}}}
+        dates = dates_to_fetch(manifest, at("2026-12-04T16:00"), ["069500"])
+        self.assertEqual(dates, [dt.date(2026, 12, 4)])
+
+    def test_short_session_completes_after_two_successful_full_scans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self.run_history(root, [page for _ in range(2) for page in (self.page("100000", "153000"), self.page())], runs=3)
+            self.assertTrue(manifest["days"]["2026-12-04"]["069500"]["settled"])
+            self.assertEqual(manifest["run_stats"]["calls"], 2)
+
+    def test_resume_keeps_saved_bars_and_starts_at_failed_hour(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self.run_history(root, [self.page("130000"), TimeoutError()], runs=1)
+            cursor = manifest["days"]["2026-12-04"]["069500"]["resume_hour"]
+            path = root / "2026-12-04" / "069500.json"
+            self.assertEqual([b["time"] for b in json.loads(path.read_text())], ["13:00:00"])
+
+            def resume(req, **_kwargs):
+                self.assertIn(f"FID_INPUT_HOUR_1={cursor}", req.full_url)
+                return self.page("090000")
+
+            self.run_history(root, resume, runs=1)
+            self.assertEqual([b["time"] for b in json.loads(path.read_text())], ["09:00:00", "13:00:00"])
+
+    @staticmethod
+    def page(*hours):
+        rows = [{"stck_bsop_date": "20261204", "stck_cntg_hour": hour,
+                 "stck_oprc": "100", "stck_hgpr": "100", "stck_lwpr": "100",
+                 "stck_prpr": "100", "cntg_vol": "1"} for hour in hours]
+        return BytesIO(json.dumps({"rt_cd": "0", "output2": rows}).encode())
+
+    def run_history(self, root, responses, runs):
+        manifest = root / "manifest.json"
+        if not manifest.exists():
+            manifest.write_text('{"days": {}, "non_trading": ["2026-12-03"]}')
+        (root / "settings.json").write_text("{}")
+        now = at("2026-12-04T16:00")
+        with (
+            patch.multiple("kis_history", DATA=str(root), HISTORY=str(root)),
+            patch("kis_history.dt.datetime", wraps=dt.datetime) as clock,
+            patch("kis_history.secrets", return_value=("key", "secret")),
+            patch("kis_history.cached_token", return_value="token"),
+            patch("kis_history.append_index"),
+            patch("kis_history.codes_union", return_value=["069500"]),
+            patch("kis_history.time.sleep"),
+            patch("kis_history.urllib.request.urlopen", side_effect=responses),
+            redirect_stdout(StringIO()),
+        ):
+            clock.now.return_value = now
+            for _ in range(runs):
+                self.assertEqual(main([]), 0)
+        return json.loads(manifest.read_text())
+
+
 class CodesTest(unittest.TestCase):
     def test_union_keeps_base_first_without_duplicates(self):
         s = {"engines": {"paper": {"mapping": {"up": {"code": "122630"}, "down": {"code": "999999"}}}, "live": {"mapping": {"up": {"code": "888888"}}}}}
