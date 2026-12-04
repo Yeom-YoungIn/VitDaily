@@ -115,7 +115,7 @@ async function usDashboard(mode: Mode): Promise<DashboardView> {
     today: {
       date, status: "보유 중", can_resume: false, resume_block: null, unrealized_pct: 0.29, afternoon: "오전 계획 유지(오전과 같은 장 유형)",
       decision: { Trade: { regime: "up", share: 0.67, voters: ["Sonnet", "Opus"] } },
-      instrument: { code: "TQQQ", name: "ProShares UltraPro QQQ", strategy: "OpenEntry" },
+      instrument: { code: "TQQQ", name: "ProShares UltraPro QQQ", strategy: { kind: "OpenEntry" } },
       reasons: ["간밤 반도체 강세가 이어질 가능성이 커요."],
     },
     metrics: {
@@ -281,7 +281,7 @@ export const mockApi = {
         date, status: stopped[`Kr/${mode}`] ? "종료(사용자 중지)" : "대기", can_resume: enabled && stopped[`Kr/${mode}`] && mode === "Paper",
         resume_block: null, unrealized_pct: null, afternoon: "오전 계획 유지",
         decision: { Trade: { regime: "sideways", share: 0.75, voters: ["Sonnet", "Opus", "Astra"] } },
-        instrument: { code: "069500", name: "KODEX 200", strategy: { RangeRevert: { band_pct: 0.3 } } },
+        instrument: { code: "069500", name: "KODEX 200", strategy: { kind: "RangeRevert", band_pct: 0.3 } },
         reasons: ["차익 실현에 따라 시가 근처에서 등락할 수 있어요."],
       },
       metrics: {

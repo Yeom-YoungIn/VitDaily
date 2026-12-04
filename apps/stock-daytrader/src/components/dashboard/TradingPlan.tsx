@@ -43,7 +43,7 @@ export function TradingPlan({ steps, today }: { steps: PlanStep[]; today: TodayV
                   <div className="plan-judgments">
                     <p><strong>{panel.decision_label}</strong>{panel.share !== null && ` · 득표율 ${Math.round(panel.share * 100)}%`}</p>
                     {step.key === "judgment" && today?.instrument && <p>
-                      {today.instrument.name || today.instrument.code} · {today.instrument.strategy === "OpenEntry" ? "시가 돌파" : "구간 반복"}
+                      {today.instrument.name || today.instrument.code} · {today.instrument.strategy.kind === "OpenEntry" ? "시가 돌파" : "구간 반복"}
                     </p>}
                     <ul>
                       {panel.models.map((model) => (
