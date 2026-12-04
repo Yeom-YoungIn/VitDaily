@@ -37,3 +37,6 @@ tauri-dev.log
 .agents/
 AGENTS.md
 CLAUDE.md
+
+# Playwright MCP 캡처 (계좌 화면 포함)
+.playwright-mcp/
