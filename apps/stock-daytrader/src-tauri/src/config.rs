@@ -175,6 +175,9 @@ pub struct Settings {
     /// 추정 수수료율(매수·매도 각각)
     #[serde(default = "default_fee_rate")]
     pub fee_rate: f64,
+    /// 백테스트·회고가 가정하는 슬리피지(한쪽 체결당 %). 엔진과 무관한 공용 값이다.
+    #[serde(default = "default_backtest_slippage_pct")]
+    pub backtest_slippage_pct: f64,
     /// 장중 비교용 분봉 파일을 저장하는 간격(분)
     #[serde(default = "default_bars_save_interval_min")]
     pub bars_save_interval_min: u32,
@@ -272,6 +275,10 @@ fn default_fee_rate() -> f64 {
     0.00015
 }
 
+fn default_backtest_slippage_pct() -> f64 {
+    0.05
+}
+
 fn default_bars_save_interval_min() -> u32 {
     5
 }
@@ -344,6 +351,7 @@ impl Default for Settings {
             sell_fail_alert: default_three(),
             engines: Engines::default(),
             fee_rate: default_fee_rate(),
+            backtest_slippage_pct: default_backtest_slippage_pct(),
             bars_save_interval_min: default_bars_save_interval_min(),
             backfill_pages_per_tick: default_backfill_pages_per_tick(),
             us: UsSettings::default(),

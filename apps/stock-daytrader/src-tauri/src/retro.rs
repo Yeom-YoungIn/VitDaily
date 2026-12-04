@@ -110,14 +110,14 @@ pub fn retro_plan(record: &DayRecord, mapping: &Mapping) -> (Option<Instrument>,
     }
 }
 
-pub fn compute(record: &DayRecord, bars: &[Bar], index: &[Bar], mapping: &Mapping, risk: &RiskSettings, times: &Times, fee_rate: f64) -> Retro {
+pub fn compute(record: &DayRecord, bars: &[Bar], index: &[Bar], mapping: &Mapping, risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Retro {
     let (instrument, regime) = retro_plan(record, mapping);
     let instrument = instrument.as_ref();
     let best = best_trade(bars);
     let actual = instrument.and_then(|i| actual_trade(record, &i.code));
     let missed_pct = best.as_ref().map(|b| b.return_pct - actual.as_ref().and_then(|a| a.return_pct).unwrap_or(0.0));
     let rules = match (instrument, regime) {
-        (Some(i), Some(regime)) => rules(record, regime, i, bars, index, risk, times, fee_rate),
+        (Some(i), Some(regime)) => rules(record, regime, i, bars, index, risk, times, fee_rate, slippage_pct),
         _ => vec![],
     };
     Retro {
@@ -174,9 +174,9 @@ fn actual_trade(record: &DayRecord, code: &str) -> Option<ActualTrade> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rules(record: &DayRecord, regime: Regime, instrument: &crate::config::Instrument, bars: &[Bar], index: &[Bar], risk: &RiskSettings, times: &Times, fee_rate: f64) -> Vec<RuleResult> {
+fn rules(record: &DayRecord, regime: Regime, instrument: &crate::config::Instrument, bars: &[Bar], index: &[Bar], risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Vec<RuleResult> {
     let input = DayInput { date: record.date, regime, instrument: instrument.clone(), bars, index, budget_krw: record.plan.budget_krw };
-    let sim = match simulate_day(&input, risk, times, fee_rate) {
+    let sim = match simulate_day(&input, risk, times, fee_rate, slippage_pct) {
         Ok(sim) => sim,
         Err(e) => {
             log::warn!("회고 규칙 시뮬레이션 실패: {e:#}");
@@ -186,7 +186,7 @@ fn rules(record: &DayRecord, regime: Regime, instrument: &crate::config::Instrum
     let mut rules = vec![RuleResult { label: "현재 규칙".into(), pnl_krw: sim.pnl, exit_reason: sim.exit.map(|e| exit_ko(e).to_string()) }];
     let force_close = DayTimes::from(times).map(|t| t.force_close);
     let held = sim.fills.iter().find(|f| f.side == Side::Buy).zip(force_close.ok()).and_then(|(buy, close)| {
-        let sell = bars.iter().rfind(|b| b.time <= close)?.close;
+        let sell = bars.iter().rfind(|b| b.time <= close)?.close * (1.0 - slippage_pct / 100.0);
         Some(buy.qty as f64 * (sell - buy.price) - fee_rate * buy.qty as f64 * (buy.price + sell))
     });
     if let Some(pnl_krw) = held {
@@ -263,7 +263,7 @@ mod tests {
 
     fn run(rec: &DayRecord, bars: &[Bar]) -> Retro {
         let s = Settings::default();
-        compute(rec, bars, bars, &s.mapping, &s.risk, &s.times, 0.001)
+        compute(rec, bars, bars, &s.mapping, &s.risk, &s.times, 0.001, 0.0)
     }
 
     fn fill(side: Side, price: f64, time: &str) -> Fill {

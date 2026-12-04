@@ -275,7 +275,7 @@ pub fn get_retro(market: Market, mode: TradingMode, date: NaiveDate, engines: St
         None => Vec::new(),
     };
     let index = read_bars(crate::runtime::index_bars_name(market))?;
-    let mut retro = crate::retro::compute(&record, &bars, &index, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate);
+    let mut retro = crate::retro::compute(&record, &bars, &index, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate, settings.backtest_slippage_pct);
     let m = &settings.mapping;
     if let Some(i) = [&m.up, &m.down, &m.sideways].into_iter().find(|i| Some(&i.code) == retro.code.as_ref() && !i.name.is_empty()) {
         retro.name.clone_from(&i.name);

@@ -1574,7 +1574,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             None => Vec::new(),
         };
         let index_bars = read_bars(index_bars_name(s.market))?;
-        let retro = crate::retro::compute(record, &bars, &index_bars, &s.mapping, &s.risk, &s.times, s.fee_rate);
+        let retro = crate::retro::compute(record, &bars, &index_bars, &s.mapping, &s.risk, &s.times, s.fee_rate, s.backtest_slippage_pct);
         let c = context::RetroContext { mode: s.mode, retro, index_bars, judgments: record.judgments.clone(), midday_judgments: record.midday_judgments.clone(), written_at: now };
         context::write_retro(self.shared_dir, &c)
     }

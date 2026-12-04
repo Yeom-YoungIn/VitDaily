@@ -16,6 +16,8 @@ use stock_daytrader_lib::strategy::{Bar, StrategyKind};
 
 const INDEX_PROXY: &str = "069500";
 const BUDGET_KRW: u64 = 1_000_000;
+/// 장세별로 돌릴 (장세, 종목, 배수). 상품 정보라 설정이 아니라 여기에 둔다.
+const PRODUCTS: [(Regime, &str, u8); 5] = [(Regime::Up, "069500", 1), (Regime::Up, "122630", 2), (Regime::Down, "114800", 1), (Regime::Down, "252670", 2), (Regime::Sideways, "069500", 1)];
 
 #[derive(Deserialize)]
 struct IndexDay {
@@ -63,7 +65,7 @@ fn group(assumed: Regime, actual: Regime) -> &'static str {
 fn main() -> anyhow::Result<()> {
     let dir = data_dir();
     let history = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| dir.join("history"));
-    // 백테스트는 국장 모의 엔진의 종목·위험 설정을 기준으로 한다.
+    // 백테스트는 국장 모의 엔진의 위험 설정을 기준으로 한다.
     let settings = load_settings(&dir)?.for_engine(Market::Kr, TradingMode::Paper);
     let index_days: BTreeMap<NaiveDate, IndexDay> = std::fs::read_to_string(history.join("kospi200_daily.json"))
         .ok()
@@ -82,11 +84,10 @@ fn main() -> anyhow::Result<()> {
         let Some(index) = load_bars(&d, INDEX_PROXY) else { continue };
         let (open, close) = index_days.get(&date).map_or((index[0].open, index[index.len() - 1].close), |i| (i.open, i.close));
         let actual = actual_regime(open, close, settings.scoring.regime_threshold_pct);
-        let m = &settings.mapping;
-        let bars: BTreeMap<String, Vec<Bar>> =
-            [&m.up.code, &m.down.code, &m.sideways.code].into_iter().filter_map(|c| Some((c.clone(), load_bars(&d, c)?))).collect();
+        let bars: BTreeMap<String, Vec<Bar>> = PRODUCTS.iter().filter_map(|(_, c, _)| Some((c.to_string(), load_bars(&d, c)?))).collect();
         days.push((date, actual, index, bars));
     }
+    eprintln!("슬리피지 가정: 한쪽 체결당 {}%", settings.backtest_slippage_pct);
     eprintln!("거래일 {}일 ({} 실제 장세 지수 일봉)", days.len(), if index_days.is_empty() { "069500 시가·종가로 대신한" } else { "KOSPI200" });
 
     let mut configs: Vec<(String, Regime, StrategyKind, RiskSettings)> = Vec::new();
@@ -108,32 +109,31 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    println!("가정장세,설정,구분,일수,거래일,승률%,총손익,일평균,최악일");
+    println!("가정장세,종목,배수,설정,구분,일수,거래일,승률%,총손익,수익률%,일평균,최악일");
     for (label, regime, kind, risk) in &configs {
-        let code = match regime {
-            Regime::Up => &settings.mapping.up.code,
-            Regime::Down => &settings.mapping.down.code,
-            Regime::Sideways => &settings.mapping.sideways.code,
-        };
-        let mut stats: BTreeMap<&str, Stats> = BTreeMap::new();
-        for (date, actual, index, bars) in &days {
-            let Some(b) = bars.get(code) else { continue };
-            let input = DayInput {
-                date: *date,
-                regime: *regime,
-                instrument: Instrument { code: code.clone(), name: String::new(), strategy: kind.clone() },
-                bars: b,
-                index,
-                budget_krw: BUDGET_KRW,
-            };
-            let r = simulate_day(&input, risk, &settings.times, settings.fee_rate)?;
-            let traded = !r.fills.is_empty();
-            stats.entry(group(*regime, *actual)).or_default().add(r.pnl, traded);
-            stats.entry("전체").or_default().add(r.pnl, traded);
-        }
-        for (g, s) in stats {
-            let win = if s.traded == 0 { 0.0 } else { s.wins as f64 * 100.0 / s.traded as f64 };
-            println!("{regime:?},\"{label}\",{g},{},{},{win:.0},{:.0},{:.0},{:.0}", s.days, s.traded, s.total, s.total / s.days.max(1) as f64, s.worst);
+        for &(_, code, multiple) in PRODUCTS.iter().filter(|(r, _, _)| r == regime) {
+            let mut stats: BTreeMap<&str, Stats> = BTreeMap::new();
+            for (date, actual, index, bars) in &days {
+                let Some(b) = bars.get(code) else { continue };
+                let input = DayInput {
+                    date: *date,
+                    regime: *regime,
+                    instrument: Instrument { code: code.to_string(), name: String::new(), strategy: kind.clone() },
+                    bars: b,
+                    index,
+                    budget_krw: BUDGET_KRW,
+                };
+                let r = simulate_day(&input, risk, &settings.times, settings.fee_rate, settings.backtest_slippage_pct)?;
+                let traded = !r.fills.is_empty();
+                stats.entry(group(*regime, *actual)).or_default().add(r.pnl, traded);
+                stats.entry("전체").or_default().add(r.pnl, traded);
+            }
+            for (g, s) in stats {
+                let win = if s.traded == 0 { 0.0 } else { s.wins as f64 * 100.0 / s.traded as f64 };
+                let days = s.days.max(1) as f64;
+                let ret = s.total / BUDGET_KRW as f64 / days * 100.0;
+                println!("{regime:?},{code},{multiple},\"{label}\",{g},{},{},{win:.0},{:.0},{ret:.3},{:.0},{:.0}", s.days, s.traded, s.total, s.total / days, s.worst);
+            }
         }
     }
     Ok(())
