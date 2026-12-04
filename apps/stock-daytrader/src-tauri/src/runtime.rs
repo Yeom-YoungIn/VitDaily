@@ -846,7 +846,7 @@ struct DayRun<'a, B, N> {
 }
 
 /// 분봉 폴더의 지수 파일 이름. 미장은 지수 대용 종목이 매핑 종목과 같을 수 있어 종목코드를 쓰지 않는다.
-fn index_bars_name(market: Market) -> &'static str {
+pub(crate) fn index_bars_name(market: Market) -> &'static str {
     match market {
         Market::Kr => "kospi200",
         Market::Us => "index",
@@ -1566,6 +1566,19 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         current
     }
 
+    fn write_retro_context(&self, record: &journal::DayRecord, day_dir: &Path, now: DateTime<FixedOffset>) -> anyhow::Result<()> {
+        let read_bars = |name: &str| -> anyhow::Result<Vec<Bar>> { Ok(storage::read_json(&day_dir.join(format!("{name}.json")))?.unwrap_or_default()) };
+        let s = self.settings;
+        let bars = match crate::retro::retro_plan(record, &s.mapping).0 {
+            Some(i) => read_bars(&i.code)?,
+            None => Vec::new(),
+        };
+        let index_bars = read_bars(index_bars_name(s.market))?;
+        let retro = crate::retro::compute(record, &bars, &index_bars, &s.mapping, &s.risk, &s.times, s.fee_rate);
+        let c = context::RetroContext { mode: s.mode, retro, index_bars, judgments: record.judgments.clone(), midday_judgments: record.midday_judgments.clone(), written_at: now };
+        context::write_retro(self.shared_dir, &c)
+    }
+
     async fn finish(&mut self, now: DateTime<FixedOffset>) {
         self.reconcile().await;
         if let Some((code, h)) = self.session.holding() {
@@ -1609,6 +1622,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             });
             if let Err(e) = written {
                 (self.notify)(&format!("컨텍스트 파일 갱신 실패: {e:#}"));
+            }
+            if let Err(e) = self.write_retro_context(&record, &day_dir, now) {
+                record_event(self.dir, Level::Warn, "Storage", "회고 입력 저장 실패", Some(format!("{e:#}")));
             }
         }
         self.update_view(now.time());
@@ -2275,6 +2291,14 @@ mod tests {
         assert!(midday_eligible(None, &trade, StartupMode::Normal, true, false, 0.0, 20_000.0).is_err());
         assert!(midday_eligible(None, &trade, StartupMode::Normal, false, true, 0.0, 20_000.0).is_err());
         assert!(midday_eligible(None, &trade, StartupMode::Normal, false, false, -20_000.0, 20_000.0).is_err(), "실현 손익이 이미 일일 한도");
+    }
+
+    #[test]
+    fn retro_context_written_at_close() {
+        let day = Day::new();
+        day.run();
+        let v: serde_json::Value = read_json(&day.dir.path().join("context/retro.json")).unwrap().expect("retro.json");
+        assert_eq!(v["retro"]["date"], date().to_string());
     }
 
     #[test]

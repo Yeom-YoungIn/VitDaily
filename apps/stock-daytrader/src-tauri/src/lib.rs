@@ -13,6 +13,7 @@ pub mod judgment;
 pub mod kis;
 pub mod kis_us;
 pub mod migrate;
+pub mod retro;
 pub mod risk;
 pub mod runtime;
 pub mod scoring;
@@ -38,6 +39,8 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_notification::init())
+        // 로그인 시 자동 실행은 macOS LaunchAgent로 등록한다.
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .setup(|app| {
             use tauri::Manager;
             let shared = engine::Shared::default();
@@ -46,7 +49,8 @@ pub fn run() {
             // 이전이 실패하면 예전 루트 데이터를 못 보는 엔진을 띄우지 않는다(원본은 그대로 남는다).
             let migrated = migrate::run(&dir, clock::now_kst().date_naive())
                 .map(|o| log::info!("데이터 폴더 이전: {o:?}"))
-                .and_then(|_| migrate::keys(&kis::Keychain));
+                .and_then(|_| migrate::keys(&kis::Keychain))
+                .and_then(|_| migrate::keys_bundle(&kis::Keychain));
             match migrated {
                 Ok(()) => engine::start_enabled(app.handle(), &shared),
                 Err(e) => {
@@ -63,6 +67,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_dashboard,
             commands::get_trades,
+            commands::get_retro,
             commands::get_accuracy,
             commands::get_holdings,
             commands::get_system_log,

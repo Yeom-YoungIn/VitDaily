@@ -1,6 +1,7 @@
 import { kstDate, kstTime, marketDate, marketTime, shiftDate, shiftHm } from "../clock";
-import type { AccuracyReport, ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Market, Mode, PlanStep, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
+import type { AccuracyReport, ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Market, Mode, PlanStep, RetroView, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
 
+let autostart = false;
 let settings: Settings = {
   mode: "Paper",
   daily_budget_krw: 0,
@@ -246,7 +247,49 @@ function chart(): ChartView {
   };
 }
 
+function retroView(date: string): RetroView {
+  const price = (i: number) => Math.round((84_135 + Math.sin(i / 18) * 180 - i * 0.4) / 5) * 5;
+  const at = (i: number) => `${String(9 + Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00`;
+  const bars = Array.from({ length: 6 * 60 + 31 }, (_, i) => {
+    const open = i ? price(i - 1) : 84_135;
+    const close = price(i);
+    return { time: at(i), open, high: Math.max(open, close) + 10, low: Math.min(open, close) - 10, close, volume: 800 + (i * 37) % 900 };
+  });
+  const fill = (side: "Buy" | "Sell", i: number) => ({ side, code: "069500", qty: 12, price: price(i), time: at(i) });
+  // 최적 매매: 최저 저가에 사서 그 뒤 최고 고가에 파는 구간
+  let low = 0, buyAt = 0, sellAt = 1, gain = -Infinity;
+  bars.forEach((bar, i) => {
+    if (bar.low < bars[low].low) low = i;
+    if (i > low && bar.high / bars[low].low > gain) { gain = bar.high / bars[low].low; buyAt = low; sellAt = i; }
+  });
+  const best = { buy_time: bars[buyAt].time, buy_price: bars[buyAt].low, sell_time: bars[sellAt].time, sell_price: bars[sellAt].high, return_pct: (gain - 1) * 100 };
+  const [buy, sell] = [fill("Buy", 25), fill("Sell", 55)];
+  const actualPct = (sell.price / buy.price - 1) * 100;
+  return {
+    retro: {
+      date, code: "069500", name: "KODEX 200", regime: "sideways", bars,
+      fills: [buy, sell], best,
+      actual: { entry_time: buy.time, entry_price: buy.price, exit_time: sell.time, exit_price: sell.price, return_pct: actualPct, exit_reason: "손절", pnl_krw: (sell.price - buy.price) * buy.qty },
+      missed_pct: best.return_pct - actualPct,
+      rules: [
+        { label: "현재 규칙", pnl_krw: (sell.price - buy.price) * buy.qty, exit_reason: "손절" },
+        { label: "15:15까지 보유", pnl_krw: (bars[375].close - buy.price) * buy.qty, exit_reason: null },
+      ],
+    },
+    notes: [
+      { model: "claude", written_at: `${date}T16:10:00+09:00`, summary: "횡보장에서 진입이 너무 이르렀고 짧은 손절에 걸렸어요.",
+        buy_reason: "오전 판단이 횡보였고 시가 부근에서 하단 밴드를 터치해 진입했어요.", sell_reason: "진입 30분 뒤 손절선에 닿아 청산했어요.",
+        suggestions: ["횡보장에서는 첫 30분 진입을 미룬다", "손절 폭을 0.3%에서 0.5%로 넓혀 본다"] },
+      { model: "codex", written_at: `${date}T16:12:00+09:00`, summary: "최적 구간은 10시 30분 이후 반등이었어요.",
+        buy_reason: "초반 변동성이 커서 신호가 불안정했어요.", sell_reason: "손절 이후 반등을 놓쳤어요.", suggestions: [] },
+    ],
+  };
+}
+
 export const mockApi = {
+  async getRetro(_market: Market, _mode: Mode, date: string): Promise<RetroView | null> {
+    return retroView(date);
+  },
   async getDashboard(market: Market, mode: Mode): Promise<DashboardView> {
     if (market === "Us") return usDashboard(mode);
     const date = kstDate();
@@ -352,6 +395,8 @@ export const mockApi = {
     getConfig(mode, market).enabled = enabled;
     return null;
   },
+  async getAutostart() { return autostart; },
+  async setAutostart(on: boolean) { autostart = on; },
   async getSettings() { return structuredClone(settings); },
   async saveSettings(next: Settings) {
     const kr = { paper: settings.engines.paper.enabled, live: settings.engines.live.enabled };

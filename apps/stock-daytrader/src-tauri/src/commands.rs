@@ -13,7 +13,7 @@ use crate::broker::Balance;
 use crate::dashboard::{self, DashboardDetails, DashboardInput};
 use crate::engine::{self, EngineHandle, EngineKey, EngineManager, EngineStatus, Shared};
 use crate::events::{self, Event, Level};
-use crate::kis::{key_name, KeyStore, Keychain, KEY_FIELDS};
+use crate::kis::{load_credentials, save_credentials, KeyStore, KisCredentials, Keychain};
 use crate::risk::{exit_ko, ExitReason};
 use crate::runtime::{Request, RuntimeView};
 use crate::storage::{data_dir, engine_dir, market_dir_in};
@@ -258,6 +258,32 @@ pub fn get_trades(market: Market, mode: TradingMode, from: NaiveDate, to: NaiveD
 }
 
 #[tauri::command]
+pub fn get_retro(market: Market, mode: TradingMode, date: NaiveDate, engines: State<Shared>) -> Result<Option<crate::retro::RetroView>, String> {
+    let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_market(market);
+    let dir = engine_dir(market, mode);
+    let live = engines.lock().unwrap().handle((market, mode)).and_then(|h| h.view.lock().unwrap().day_record.clone());
+    let live = live.filter(|day| day.mode == mode && day.date == date);
+    let Some(record) = live.map_or_else(|| journal::load_day(&dir, date), |day| Ok(Some(day))).map_err(|e| format!("{e:#}"))? else {
+        return Ok(None);
+    };
+    let read_bars = |name: &str| -> Result<Vec<crate::strategy::Bar>, String> {
+        let path = dir.join("bars").join(date.to_string()).join(format!("{name}.json"));
+        Ok(crate::storage::read_json(&path).map_err(|e| format!("{e:#}"))?.unwrap_or_default())
+    };
+    let bars = match crate::retro::retro_plan(&record, &settings.mapping).0 {
+        Some(i) => read_bars(&i.code)?,
+        None => Vec::new(),
+    };
+    let index = read_bars(crate::runtime::index_bars_name(market))?;
+    let mut retro = crate::retro::compute(&record, &bars, &index, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate);
+    let m = &settings.mapping;
+    if let Some(i) = [&m.up, &m.down, &m.sideways].into_iter().find(|i| Some(&i.code) == retro.code.as_ref() && !i.name.is_empty()) {
+        retro.name.clone_from(&i.name);
+    }
+    Ok(Some(crate::retro::RetroView { retro, notes: crate::retro::load_notes(&data_dir(), mode, date) }))
+}
+
+#[tauri::command]
 pub fn get_accuracy(market: Market, mode: TradingMode) -> Result<crate::accuracy::AccuracyReport, String> {
     let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_market(market);
     let records = journal::load_all(&engine_dir(market, mode)).map_err(|e| format!("{e:#}"))?;
@@ -404,7 +430,7 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
             mode,
             enabled,
             status,
-            has_keys: KEY_FIELDS.iter().all(|f| Keychain.get(&key_name(mode, f)).ok().flatten().is_some()),
+            has_keys: load_credentials(&Keychain, mode).ok().flatten().is_some(),
         })
         .collect())
 }
@@ -492,7 +518,7 @@ fn validate_credentials(app_key: &str, app_secret: &str, account_no: &str) -> Re
     Ok(())
 }
 
-/// 모드별 키체인 키에만 저장한다. 값은 로그·반환에 쓰지 않는다.
+/// 모드별 키체인 항목 하나에만 저장한다. 값은 로그·반환에 쓰지 않는다.
 #[tauri::command]
 pub fn save_kis_credentials(mode: TradingMode, app_key: String, app_secret: String, account_no: String) -> Result<(), String> {
     store_credentials(&Keychain, &engine_dir(Market::Kr, mode), mode, &app_key, &app_secret, &account_no)
@@ -501,10 +527,8 @@ pub fn save_kis_credentials(mode: TradingMode, app_key: String, app_secret: Stri
 /// 키를 바꾸면 예전 키로 받은 토큰(`kis_token.json`)도 지워 연결 확인·주문이 새 키로 다시 인증하게 한다.
 fn store_credentials(store: &dyn KeyStore, edir: &Path, mode: TradingMode, app_key: &str, app_secret: &str, account_no: &str) -> Result<(), String> {
     validate_credentials(app_key, app_secret, account_no)?;
-    for (f, v) in [("app_key", app_key.trim()), ("app_secret", app_secret.trim()), ("account_no", account_no.trim())] {
-        let k = key_name(mode, f);
-        store.set(&k, v).map_err(|e| format!("키체인 저장 실패({k}): {e:#}"))?;
-    }
+    let bundle = KisCredentials { app_key: app_key.trim().into(), app_secret: app_secret.trim().into(), account_no: account_no.trim().into() };
+    save_credentials(store, mode, &bundle).map_err(|e| format!("키체인 저장 실패({}): {e:#}", crate::kis::mode_account(mode)))?;
     match std::fs::remove_file(edir.join("kis_token.json")) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("키는 저장했지만 예전 토큰을 지우지 못했습니다(kis_token.json): {e}")),
         _ => Ok(()),
@@ -603,7 +627,7 @@ mod tests {
         assert!(store_credentials(&store, dir.path(), TradingMode::Live, "k", "s", "1234").is_err());
         assert!(dir.path().join("kis_token.json").exists(), "잘못된 키는 저장하지 않고 토큰도 둔다");
         assert_eq!(store_credentials(&store, dir.path(), TradingMode::Live, "k", "s", "12345678-01"), Ok(()));
-        assert_eq!(store.get("live/app_key").unwrap().as_deref(), Some("k"));
+        assert_eq!(load_credentials(&store, TradingMode::Live).unwrap().unwrap().app_key, "k");
         assert!(!dir.path().join("kis_token.json").exists(), "예전 키로 받은 토큰을 지운다");
         assert_eq!(store_credentials(&store, dir.path(), TradingMode::Live, "k", "s", "12345678-01"), Ok(()), "토큰이 없어도 성공");
     }

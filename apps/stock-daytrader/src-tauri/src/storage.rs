@@ -24,10 +24,15 @@ pub fn engine_dir(market: Market, mode: TradingMode) -> PathBuf {
 
 /// `root` 아래 시장·모드별 엔진 폴더
 pub fn engine_dir_in(root: &Path, market: Market, mode: TradingMode) -> PathBuf {
-    market_dir_in(root, market).join(match mode {
+    market_dir_in(root, market).join(mode_dir(mode))
+}
+
+/// 모드별 폴더 이름
+pub fn mode_dir(mode: TradingMode) -> &'static str {
+    match mode {
         TradingMode::Paper => "paper",
         TradingMode::Live => "live",
-    })
+    }
 }
 
 pub fn write_json_atomic<T: Serialize>(path: &Path, v: &T) -> anyhow::Result<()> {

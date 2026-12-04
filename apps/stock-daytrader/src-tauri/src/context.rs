@@ -123,6 +123,21 @@ pub fn write_latest(dir: &Path, c: &ContextFile) -> anyhow::Result<()> {
     write_json_atomic(&dir.join("context").join("latest.json"), c)
 }
 
+/// 15:30 회고 모델에게 주는 그날 결과와 판단.
+#[derive(Debug, Serialize)]
+pub struct RetroContext {
+    pub mode: crate::config::TradingMode,
+    pub retro: crate::retro::Retro,
+    pub index_bars: Vec<crate::strategy::Bar>,
+    pub judgments: Vec<Judgment>,
+    pub midday_judgments: Vec<Judgment>,
+    pub written_at: DateTime<FixedOffset>,
+}
+
+pub fn write_retro(dir: &Path, c: &RetroContext) -> anyhow::Result<()> {
+    write_json_atomic(&dir.join("context").join("retro.json"), c)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MorningSummary {
     pub decision_label: String,
