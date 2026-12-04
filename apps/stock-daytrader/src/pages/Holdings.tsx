@@ -9,7 +9,7 @@ import "./screens.css";
 
 const REFRESH_MS = 30_000;
 const columns = ["종목", "보유 수량", "평균 매입가", "현재가", "평가 금액", "평가 손익", "수익률"];
-const weightColors = ["var(--primary)", "#6da5f9", "#9cc4fd", "#c3dbfe"];
+const weightColors = ["var(--primary)", "var(--blue-1)", "var(--blue-2)", "var(--blue-3)"];
 
 export default function Holdings({ market, mode }: { market: Market; mode: Mode }) {
   const [query, setQuery] = useState("");

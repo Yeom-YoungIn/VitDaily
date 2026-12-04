@@ -37,7 +37,7 @@
   font-size: 12px;
 }
 .chart-period button[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-text); font-weight: 700; }
-.chart-period button:hover:not([aria-pressed="true"]) { background: #e8ecf1; }
+.chart-period button:hover:not([aria-pressed="true"]) { background: var(--hover); }
 .dashboard-chart {
   display: block;
   width: 100%;
@@ -49,9 +49,9 @@
 .dashboard-daily-chart { margin-block-start: 32px; }
 .dashboard-hourly-chart { margin-block-start: 1px; }
 .chart-line { stroke: var(--line); vector-effect: non-scaling-stroke; }
-.chart-zero { stroke: #bcc6d0; vector-effect: non-scaling-stroke; }
-.chart-gain { fill: #f56b76; }
-.chart-loss { fill: #609cf8; }
+.chart-zero { stroke: var(--chart-zero); vector-effect: non-scaling-stroke; }
+.chart-gain { fill: var(--chart-gain); }
+.chart-loss { fill: var(--chart-loss); }
 
 .plan-progress-count { color: var(--primary-text); font-size: 13px; flex: none; }
 .plan-progress {
@@ -123,8 +123,8 @@
 .today-sell { background: var(--primary); }
 .today-ratio { display: flex; gap: 3px; min-block-size: 9px; background: var(--background); border-radius: 9px; }
 .today-ratio span { border-radius: 9px; min-inline-size: 0; }
-.today-ratio span.today-buy { background: #f56b76; }
-.today-ratio span.today-sell { background: #609cf8; }
+.today-ratio span.today-buy { background: var(--chart-gain); }
+.today-ratio span.today-sell { background: var(--chart-loss); }
 .today-ratio-labels { display: flex; justify-content: space-between; color: var(--secondary); font-size: 12px; margin-block: 3px 9px; }
 .dashboard-today h3 { color: var(--secondary); font-size: 13px; font-weight: 700; }
 

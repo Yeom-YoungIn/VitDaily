@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { api, errorText, isMock } from "../../api";
 import { marketDate, marketTime } from "../../clock";
 import { marketLabel } from "../../market";
+import { loadTheme, saveTheme, type ThemePref } from "../../theme";
 import type { EngineInfo, Market, Mode, Settings } from "../../types";
 import { Badge } from "../common/Badge";
 import { Button } from "../common/Button";
@@ -13,6 +14,7 @@ const currency = { Kr: "원", Us: "달러" };
 const modeLabel = { Paper: "모의 투자", Live: "실전 투자" };
 const modeKey = { Paper: "paper", Live: "live" } as const;
 const blankCredentials = { key: "", secret: "", account: "" };
+const themes: [ThemePref, string][] = [["light", "라이트"], ["dark", "다크"], ["system", "시스템"]];
 const riskFields = [
   ["per_trade_stop_pct", "거래별 손절 (%)", false],
   ["trailing_start_pct", "트레일링 익절 시작 (%)", false],
@@ -156,6 +158,7 @@ export function SettingsModal({ mode, engines, onClose, onChanged }: {
         <div className="settings-content" aria-busy={busy}>
           {error && <p className="notice notice-error" role="alert">{error}</p>}
           {note && <p className="notice" role="status">{note}</p>}
+          <ThemeSection />
           <section aria-label="엔진 설정" className="settings-section">
             <h3>거래 엔진</h3>
             <p>엔진 켜기·끄기는 즉시 적용됩니다. 장중에 끄면 보유분을 정리한 뒤 종료합니다.</p>
@@ -260,5 +263,20 @@ export function SettingsModal({ mode, engines, onClose, onChanged }: {
         </Modal>
       )}
     </>
+  );
+}
+
+function ThemeSection() {
+  const [theme, setTheme] = useState(loadTheme);
+  return (
+    <section aria-label="화면 테마" className="settings-section">
+      <h3>화면 테마</h3>
+      <p>바로 적용됩니다. 시스템을 고르면 macOS 다크 모드 설정을 따릅니다.</p>
+      <div className="mode-tabs" role="group" aria-label="화면 테마">
+        {themes.map(([value, label]) => (
+          <button key={value} type="button" aria-pressed={theme === value} onClick={() => { setTheme(value); saveTheme(value); }}>{label}</button>
+        ))}
+      </div>
+    </section>
   );
 }

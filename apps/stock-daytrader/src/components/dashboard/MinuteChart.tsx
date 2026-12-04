@@ -7,6 +7,7 @@ import {
 import type { ChartView } from "../../types";
 import { number, signedPct, tone, won } from "../../pages/screenControls";
 import { Card } from "../common/Card";
+import { useThemeVersion } from "../../theme";
 
 type Kind = "candle" | "line";
 const kindStorageKey = "autotrade.minute-chart-kind";
@@ -93,6 +94,7 @@ export function MinuteChart({ chart, action, session = krSession, money = won, p
 function TradingChart({ chart, kind, axis, label }: { chart: ChartView; kind: Kind; axis: Axis; label: string }) {
   const { session, price: priceText, hourLabel } = axis;
   const box = useRef<HTMLDivElement>(null);
+  const theme = useThemeVersion();
   const api = useRef<{ chart: IChartApi; volume: ISeriesApi<"Histogram">; fitted: boolean }>(null);
   const price = useRef<{ series: ISeriesApi<"Candlestick" | "Line">; markers: ISeriesMarkersPluginApi<Time>; lines: IPriceLine[] }>(null);
 
@@ -120,6 +122,17 @@ function TradingChart({ chart, kind, axis, label }: { chart: ChartView; kind: Ki
     };
   }, []);
 
+  // 캔버스는 CSS 변수를 생성 때 한 번 읽으므로 테마가 바뀌면 다시 칠한다.
+  useEffect(() => {
+    const line = css("--line");
+    api.current!.chart.applyOptions({
+      layout: { textColor: css("--secondary") },
+      grid: { vertLines: { color: line }, horzLines: { color: line } },
+      rightPriceScale: { borderColor: line },
+      timeScale: { borderColor: line },
+    });
+  }, [theme]);
+
   useEffect(() => {
     const c = api.current!.chart;
     const [gain, loss] = [css("--gain"), css("--loss")];
@@ -130,7 +143,7 @@ function TradingChart({ chart, kind, axis, label }: { chart: ChartView; kind: Ki
     return () => {
       if (api.current) c.removeSeries(s);
     };
-  }, [kind]);
+  }, [kind, theme]);
 
   useEffect(() => {
     const p = price.current;
@@ -159,7 +172,7 @@ function TradingChart({ chart, kind, axis, label }: { chart: ChartView; kind: Ki
     p.markers.setMarkers(chart.fills.map((f) => f.side === "Buy"
       ? { time: minuteOf(f.time), position: "belowBar", shape: "arrowUp", color: gain, text: `매수 ${number(f.qty)}` }
       : { time: minuteOf(f.time), position: "aboveBar", shape: "arrowDown", color: loss, text: `매도 ${number(f.qty)}` }));
-  }, [chart, kind, session]);
+  }, [chart, kind, session, theme]);
 
   return <div ref={box} className="minute-canvas" role="img" aria-label={label} />;
 }
