@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isMock } from "./api";
 
 export type ThemePref = "light" | "dark" | "system";
 
@@ -27,6 +29,8 @@ systemDark.addEventListener("change", () => { if (current === "system") paint();
 export function applyTheme(pref: ThemePref) {
   current = pref;
   paint();
+  // 웹 화면만 바꾸면 네이티브 제목 표시줄은 OS 외관을 따른다. null이면 다시 OS를 따른다.
+  if (!isMock) getCurrentWindow().setTheme(pref === "system" ? null : pref).catch((e) => console.error("창 테마 적용 실패", e));
 }
 
 export function saveTheme(pref: ThemePref) {
