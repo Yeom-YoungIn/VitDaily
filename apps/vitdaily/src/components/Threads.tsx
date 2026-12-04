@@ -6,7 +6,7 @@ import { logError } from "../utils/logging";
 
 const markets: SupportedMarket[] = ["KRW-BTC", "KRW-ETH", "KRW-XRP"];
 const fallbackLiveConfirmationPhrase = "실거래 위험을 이해하고 실제 주문을 활성화합니다";
-const currentStrategyVersion = "intraday_mean_reversion_v1";
+const currentStrategyVersion = "intraday_mean_reversion_v2";
 const strategies: Array<{ value: StrategyProfile; label: string; description: string }> = [
   { value: "stable", label: "안정 평균회귀", description: "하루 1회 이내로 짧게 사고팝니다" },
   { value: "conservative", label: "보수 평균회귀", description: "하단 회복과 반등 목표를 함께 봅니다" },

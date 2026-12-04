@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use tokio::time::{sleep, Duration as TokioDuration};
 use uuid::Uuid;
 
-pub const STRATEGY_VERSION_INTRADAY_MEAN_REVERSION: &str = "intraday_mean_reversion_v1";
+pub const STRATEGY_VERSION_INTRADAY_MEAN_REVERSION: &str = "intraday_mean_reversion_v2";
+// Entries only above the ~50-day (1,200 hourly candles) simple moving average.
+const TREND_SMA_HOURS: usize = 1_200;
 const DEFAULT_FEE_PERCENT: f64 = 0.05;
 const MINIMUM_BUY_AMOUNT_KRW: u64 = 5_000;
 const UPBIT_CANDLE_BACKTEST_REQUEST_INTERVAL_MS: u64 = 250;
@@ -53,6 +55,7 @@ struct IndicatorRow {
     bandwidth: Option<f64>,
     atr14: Option<f64>,
     atr22: Option<f64>,
+    trend_sma: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +125,7 @@ pub async fn fetch_backtest_hourly_candles(
     market: &SupportedMarket,
     days: u32,
 ) -> Result<Vec<MarketCandle>, String> {
-    let requested_days = days.max(1);
+    let requested_days = days.max(1) + (TREND_SMA_HOURS / 24) as u32;
     let target_candles = requested_days as usize * 24;
     let max_batches = ((target_candles.saturating_add(199)) / 200).saturating_add(2);
     fetch_hourly_candles(
@@ -140,8 +143,8 @@ pub async fn fetch_recent_signal_hourly_candles(
 ) -> Result<Vec<MarketCandle>, String> {
     fetch_hourly_candles(
         market,
-        30,
-        2,
+        60,
+        TREND_SMA_HOURS / 200 + 2,
         200,
         TokioDuration::from_millis(UPBIT_CANDLE_SIGNAL_REQUEST_INTERVAL_MS),
     )
@@ -276,7 +279,11 @@ pub fn evaluate_latest_signal_for_thread(
     let latest = &candles[index];
     let evaluated_at = Utc::now();
 
-    let exit_candidate = signal_exit_reason(thread, candles, &indicators, index, rules);
+    let exit_candidate = if close_below_chandelier(candles, &indicators, index, rules) {
+        Some("ATR 스톱 도달".to_string())
+    } else {
+        signal_exit_reason(thread, candles, &indicators, index)
+    };
     let entry_strength = if exit_candidate.is_none() {
         entry_signal_strength(thread, candles, &indicators, index, rules)
     } else {
@@ -353,12 +360,16 @@ pub fn run_backtest_for_thread(
     validate_candles(candles)?;
     let period_days = thread.duration_days.max(1);
     let rules = profile_rules(&thread.strategy_profile);
-    let indicators = calculate_indicators(candles);
-    let simulation = simulate_strategy(thread, candles, &indicators, rules, rules.slippage_percent);
+    let all_indicators = calculate_indicators(candles);
+    // Candles before the period only warm up the trend average.
+    let period_start = candles.len().saturating_sub(period_days as usize * 24);
+    let indicators = &all_indicators[period_start..];
+    let candles = &candles[period_start..];
+    let simulation = simulate_strategy(thread, candles, indicators, rules, rules.slippage_percent);
     let doubled = simulate_strategy(
         thread,
         candles,
-        &indicators,
+        indicators,
         rules,
         rules.slippage_percent * 2.0,
     );
@@ -371,7 +382,7 @@ pub fn run_backtest_for_thread(
     let recent_strategy = simulate_strategy(
         thread,
         &candles[recent_start..],
-        &calculate_indicators(&candles[recent_start..]),
+        &indicators[recent_start..],
         rules,
         rules.slippage_percent,
     );
@@ -521,6 +532,7 @@ fn calculate_indicators(candles: &[MarketCandle]) -> Vec<IndicatorRow> {
     let macd_signal = ema(&macd_values, 9);
     let atr14 = atr(candles, 14);
     let atr22 = atr(candles, 22);
+    let trend_sma = sma(&closes, TREND_SMA_HOURS);
 
     candles
         .iter()
@@ -546,6 +558,7 @@ fn calculate_indicators(candles: &[MarketCandle]) -> Vec<IndicatorRow> {
                 bandwidth,
                 atr14: atr14[index],
                 atr22: atr22[index],
+                trend_sma: trend_sma[index],
             }
         })
         .collect()
@@ -563,6 +576,21 @@ fn ema(values: &[f64], period: usize) -> Vec<Option<f64>> {
     for index in period..values.len() {
         current = (values[index] - current) * multiplier + current;
         result[index] = Some(current);
+    }
+    result
+}
+
+fn sma(values: &[f64], period: usize) -> Vec<Option<f64>> {
+    let mut result = vec![None; values.len()];
+    let mut sum = 0.0;
+    for index in 0..values.len() {
+        sum += values[index];
+        if index >= period {
+            sum -= values[index - period];
+        }
+        if index + 1 >= period {
+            result[index] = Some(sum / period as f64);
+        }
     }
     result
 }
@@ -915,7 +943,11 @@ fn exit_reason_for_position(
         ));
     }
 
-    signal_exit_reason(thread, candles, indicators, index, rules)
+    if close_below_entry_chandelier(candles, indicators, index, rules, entry_timestamp) {
+        return Some("ATR 스톱 도달".to_string());
+    }
+
+    signal_exit_reason(thread, candles, indicators, index)
 }
 
 fn signal_exit_reason(
@@ -923,12 +955,7 @@ fn signal_exit_reason(
     candles: &[MarketCandle],
     indicators: &[IndicatorRow],
     index: usize,
-    rules: ProfileRules,
 ) -> Option<String> {
-    if close_below_chandelier(candles, indicators, index, rules) {
-        return Some("ATR 스톱 도달".to_string());
-    }
-
     let row = &indicators[index];
     let price = candles[index].trade_price;
     match thread.strategy_profile {
@@ -975,6 +1002,12 @@ fn entry_signal_strength(
     rules: ProfileRules,
 ) -> Option<EntrySignalStrength> {
     let row = &indicators[index];
+    if !row
+        .trend_sma
+        .is_some_and(|sma| candles[index].trade_price > sma)
+    {
+        return None;
+    }
     let atr_ratio = row.atr14.map(|atr| atr / candles[index].trade_price);
     if atr_ratio
         .map(|ratio| ratio > rules.atr_limit)
@@ -1444,6 +1477,31 @@ fn close_below_chandelier(
     candles[index].trade_price < high - atr * rules.chandelier_multiplier
 }
 
+// Highest high since entry, so a drop that happened before entry cannot stop the position out.
+fn close_below_entry_chandelier(
+    candles: &[MarketCandle],
+    indicators: &[IndicatorRow],
+    index: usize,
+    rules: ProfileRules,
+    entry_timestamp: DateTime<Utc>,
+) -> bool {
+    let atr = if rules.chandelier_lookback == 14 {
+        indicators[index].atr14
+    } else {
+        indicators[index].atr22
+    };
+    let Some(atr) = atr else {
+        return false;
+    };
+    let high = candles[..=index]
+        .iter()
+        .rev()
+        .take_while(|candle| candle.timestamp >= entry_timestamp)
+        .map(|candle| candle.high_price)
+        .fold(f64::MIN, f64::max);
+    candles[index].trade_price < high - atr * rules.chandelier_multiplier
+}
+
 fn entry_reason(profile: &StrategyProfile, strength: EntrySignalStrength) -> String {
     let size = match strength {
         EntrySignalStrength::Normal => "소액",
@@ -1517,6 +1575,99 @@ mod tests {
         let rules = profile_rules(&StrategyProfile::Conservative);
 
         assert!(close_below_chandelier(&candles, &indicators, 79, rules));
+    }
+
+    #[test]
+    fn entry_anchored_stop_ignores_drop_before_entry() {
+        let candles = synthetic_candles(70, |i| if i < 60 { 100.0 + i as f64 } else { 140.0 });
+        let indicators = calculate_indicators(&candles);
+        let rules = profile_rules(&StrategyProfile::Conservative);
+
+        let reason = exit_reason_for_position(
+            &sample_thread(),
+            &candles,
+            &indicators,
+            61,
+            rules,
+            candles[60].timestamp,
+        );
+
+        assert_ne!(reason.as_deref(), Some("ATR 스톱 도달"));
+    }
+
+    #[test]
+    fn entry_anchored_stop_triggers_on_drop_after_entry() {
+        let candles = synthetic_candles(70, |i| if i < 62 { 100.0 + i as f64 } else { 120.0 });
+        let indicators = calculate_indicators(&candles);
+        let rules = profile_rules(&StrategyProfile::Conservative);
+
+        let reason = exit_reason_for_position(
+            &sample_thread(),
+            &candles,
+            &indicators,
+            62,
+            rules,
+            candles[60].timestamp,
+        );
+
+        assert_eq!(reason.as_deref(), Some("ATR 스톱 도달"));
+    }
+
+    #[test]
+    fn entries_blocked_below_long_trend_average() {
+        let thread = sample_thread();
+        let rules = profile_rules(&thread.strategy_profile);
+        let candles = trending_walk(-0.0005);
+
+        let simulation = simulate_strategy(
+            &thread,
+            &candles,
+            &calculate_indicators(&candles),
+            rules,
+            rules.slippage_percent,
+        );
+
+        assert_eq!(late_buy_count(&simulation, &candles), 0);
+    }
+
+    #[test]
+    fn entries_allowed_above_long_trend_average() {
+        let thread = sample_thread();
+        let rules = profile_rules(&thread.strategy_profile);
+        let candles = trending_walk(0.0005);
+
+        let simulation = simulate_strategy(
+            &thread,
+            &candles,
+            &calculate_indicators(&candles),
+            rules,
+            rules.slippage_percent,
+        );
+
+        assert!(late_buy_count(&simulation, &candles) > 0);
+    }
+
+    // Deterministic noisy walk with hourly drift; enough noise to touch the Bollinger bands.
+    fn trending_walk(drift: f64) -> Vec<MarketCandle> {
+        let mut seed: u64 = 42;
+        let mut price = 100.0;
+        let closes: Vec<f64> = (0..1600)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let noise = ((seed >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * 0.02;
+                price *= 1.0 + drift + noise;
+                price
+            })
+            .collect();
+        synthetic_candles(closes.len(), |i| closes[i])
+    }
+
+    fn late_buy_count(simulation: &Simulation, candles: &[MarketCandle]) -> usize {
+        simulation
+            .trades
+            .iter()
+            .filter(|t| matches!(t.side, TradeSide::Buy) && t.timestamp >= candles[1200].timestamp)
+            .count()
     }
 
     #[test]
@@ -1644,6 +1795,50 @@ mod tests {
             parse_upbit_remaining_req_sec("group=candle; min=1800"),
             None
         );
+    }
+
+    // Real-data comparison report: `cargo test --release backtest_report -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "calls the public Upbit candle API"]
+    async fn backtest_report() {
+        let markets = [
+            SupportedMarket::KrwBtc,
+            SupportedMarket::KrwEth,
+            SupportedMarket::KrwXrp,
+        ];
+        let profiles = [
+            StrategyProfile::Stable,
+            StrategyProfile::Conservative,
+            StrategyProfile::Aggressive,
+        ];
+        println!("market   profile       days  return%  hold%   trips  win%   PF    MDD%   stops");
+        for market in markets {
+            for days in [365, 90, 30] {
+                let candles = fetch_backtest_hourly_candles(&market, days)
+                    .await
+                    .expect("candles");
+                for profile in profiles.clone() {
+                    let mut thread = sample_thread();
+                    thread.market = market.clone();
+                    thread.duration_days = days;
+                    thread.strategy_profile = profile.clone();
+                    let r = run_backtest_for_thread(&thread, &candles).expect("backtest");
+                    println!(
+                        "{:<8} {:<13} {:>4} {:>8.2} {:>7.2} {:>6} {:>6.1} {:>5.2} {:>6.2} {:>6}",
+                        market.as_upbit_market(),
+                        format!("{:?}", profile),
+                        days,
+                        r.return_percent,
+                        r.baseline_buy_hold_return_percent,
+                        r.round_trips,
+                        r.win_rate_percent,
+                        r.profit_factor,
+                        r.max_drawdown_percent,
+                        r.stop_exit_count
+                    );
+                }
+            }
+        }
     }
 
     fn synthetic_candles(count: usize, close: impl Fn(usize) -> f64) -> Vec<MarketCandle> {

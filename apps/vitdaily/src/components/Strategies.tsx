@@ -120,7 +120,7 @@ export default function Strategies() {
   );
 }
 
-const currentStrategyVersion = "intraday_mean_reversion_v1";
+const currentStrategyVersion = "intraday_mean_reversion_v2";
 
 function profileTitle(profile: ThreadValidationResult["strategyProfile"]): string {
   return profile === "stable" ? "안정 평균회귀" : profile === "conservative" ? "보수 평균회귀" : "공격 평균회귀";
