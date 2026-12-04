@@ -2280,6 +2280,10 @@ mod tests {
         let r = day.record();
         assert!(matches!(r.plan.decision, Decision::Trade { regime: Regime::Sideways, .. }), "오전 계획은 그대로 기록한다");
         assert!(matches!(&r.midday_outcome, Some(MiddayOutcome::Applied { decision: Decision::Trade { regime: Regime::Down, .. }, .. })), "{:?}", r.midday_outcome);
+        let rows = journal::trades_for_day(&r, day.settings.fee_rate);
+        for row in rows.iter().filter(|row| row.code == "252670") {
+            assert_eq!(row.name, day.settings.mapping.down.name);
+        }
         assert_eq!(r.midday_judgments.len(), 3);
         assert_eq!((r.midday_index, r.midday_actual_regime), (Some(1000.0), Some(Regime::Sideways)));
         assert!(day.dir.path().join("context/midday.json").exists());

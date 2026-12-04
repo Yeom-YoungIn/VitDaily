@@ -241,15 +241,16 @@ pub fn get_trades(market: Market, mode: TradingMode, from: NaiveDate, to: NaiveD
     // 일지 파일을 읽는 동안 엔진이 화면 상태를 못 쓰지 않게 복사해 두고 잠금을 푼다.
     let live = handle.as_ref().and_then(|h| h.view.lock().unwrap().day_record.clone()).filter(|day| day.mode == mode);
     let mut rows = journal::trades(&engine_dir(market, mode), from, to, settings.fee_rate, live.as_ref()).map_err(|e| format!("{e:#}"))?;
-    let view = handle.as_ref().map(|h| h.view.lock().unwrap());
-    let positions = view.as_ref().and_then(|v| v.balance.as_ref())
-        .and_then(|(_, value)| value.as_ref().ok()).map(|b| &b.positions);
-    let instruments = [&settings.mapping.up, &settings.mapping.down, &settings.mapping.sideways];
-    for row in &mut rows {
-        if let Some(inst) = instruments.iter().find(|i| i.code == row.code && !i.name.is_empty()) {
-            row.name.clone_from(&inst.name);
-        } else if row.name == row.code {
-            if let Some(position) = positions.and_then(|p| p.iter().find(|p| p.code == row.code && !p.name.is_empty())) {
+    let today = market.now().date_naive();
+    if (from..=to).contains(&today) {
+        let view = handle.as_ref().map(|h| h.view.lock().unwrap());
+        let positions = view.as_ref().and_then(|v| v.balance.as_ref())
+            .and_then(|(_, value)| value.as_ref().ok()).map(|b| &b.positions);
+        let instruments = [&settings.mapping.up, &settings.mapping.down, &settings.mapping.sideways];
+        for row in rows.iter_mut().filter(|row| row.at.date() == today && row.name == row.code) {
+            if let Some(inst) = instruments.iter().find(|i| i.code == row.code && !i.name.is_empty()) {
+                row.name.clone_from(&inst.name);
+            } else if let Some(position) = positions.and_then(|p| p.iter().find(|p| p.code == row.code && !p.name.is_empty())) {
                 row.name.clone_from(&position.name);
             }
         }

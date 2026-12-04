@@ -102,6 +102,10 @@ pub fn trades(dir: &Path, from: NaiveDate, to: NaiveDate, fee_rate: f64, live: O
 
 pub fn trades_for_day(day: &DayRecord, fee_rate: f64) -> Vec<TradeRow> {
     let mut holdings = BTreeMap::<&str, (u64, f64)>::new();
+    let afternoon = match &day.midday_outcome {
+        Some(MiddayOutcome::Applied { instrument, .. }) => instrument.as_ref(),
+        _ => None,
+    };
     day.fills
         .iter()
         .enumerate()
@@ -124,8 +128,8 @@ pub fn trades_for_day(day: &DayRecord, fee_rate: f64) -> Vec<TradeRow> {
                     price
                 }),
             };
-            let name = day.plan.instrument.as_ref()
-                .filter(|i| i.code == fill.code && !i.name.is_empty())
+            let name = day.plan.instrument.iter().chain(afternoon)
+                .find(|i| i.code == fill.code && !i.name.is_empty())
                 .map_or_else(|| fill.code.clone(), |i| i.name.clone());
             TradeRow {
                 at: day.date.and_time(fill.time),

@@ -147,7 +147,7 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
         });
     }
     for row in &mut recent_trades {
-        if row.name == row.code {
+        if row.at.date() == date && row.name == row.code {
             let mapping = &settings.mapping;
             let name = [&mapping.up, &mapping.down, &mapping.sideways]
                 .into_iter()
