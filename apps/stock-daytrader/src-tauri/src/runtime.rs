@@ -514,7 +514,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         judgments,
         carryover: carry.is_some(),
         carry_fill_costs: BTreeMap::new(),
-        prior_record: journal::load_day(dir, date).ok().flatten(),
+        prior_record: journal::load_day(dir, date),
         session,
         feed_code,
         feed_name: String::new(),
@@ -556,6 +556,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         }
         return Ok(false);
     }
+    day.save_journal(false);
     day.applied = day.fills_baseline().await;
 
     for t in ticks {
@@ -804,7 +805,8 @@ struct DayRun<'a, B, N> {
     judgments: Vec<Judgment>,
     carryover: bool,
     carry_fill_costs: BTreeMap<usize, f64>,
-    prior_record: Option<journal::DayRecord>,
+    /// 시작할 때 읽은 오늘 일지. 못 읽었으면 장중에도 덮어쓰지 않는다.
+    prior_record: anyhow::Result<Option<journal::DayRecord>>,
     session: DaySession,
     feed_code: Option<String>,
     /// 분봉 응답이 알려준 feed_code의 종목명
@@ -947,6 +949,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             Err(e) => return self.error("Broker API", format!("체결 조회 실패: {e:#}")),
         };
         let Some(applied) = self.applied.as_mut() else { return };
+        let mut applied_any = false;
         for ((side, code), (q, amt, time)) in totals(&fills) {
             let done = applied.entry((side, code.clone())).or_insert((0, 0.0));
             if q <= done.0 {
@@ -974,9 +977,14 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                 if let Some(cost) = carry_cost {
                     self.carry_fill_costs.insert(index, cost);
                 }
+                applied_any = true;
             } else {
                 (self.notify)(&format!("계획에 없는 체결을 반영하지 않았습니다. 직접 확인하세요: {:?} {} {}주", fill.side, fill.code, fill.qty));
             }
+        }
+        // 앱이 죽어도 재시작한 실행이 이 체결을 잃지 않게 바로 남긴다.
+        if applied_any {
+            self.save_journal(false);
         }
     }
 
@@ -1554,9 +1562,40 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
     }
 
+    /// 시작 때 읽은 앞 기록에 이번 실행을 합쳐 저장한다. 앞 기록이 고정이라 여러 번 불러도 중복되지 않는다.
+    fn save_journal(&self, at_close: bool) -> Option<journal::DayRecord> {
+        let mut current = self.record();
+        if !at_close {
+            // 장중 저장은 마지막 분봉을 종가로 채점하지 않는다(정오 채점이 일지를 읽는다).
+            (current.index_close, current.actual_regime, current.midday_actual_regime) = (None, None, None);
+        }
+        let mut record = match &self.prior_record {
+            Ok(Some(prev)) => journal::merge_same_day(prev.clone(), current),
+            Ok(None) => current,
+            Err(e) => {
+                record_event(self.dir, Level::Error, "Storage", "기존 일지 조회 실패", Some(format!("{e:#}")));
+                (self.notify)(&format!("오늘 일지를 읽지 못해 덮어쓰지 않았습니다. 직접 확인하세요: {e:#}"));
+                return None;
+            }
+        };
+        if at_close {
+            // 재시작한 실행의 기준값이 아니라 합친 기록의 시가·정오 지수로 채점한다.
+            let th = self.settings.scoring.regime_threshold_pct;
+            let open = record.index_open.zip(record.index_close).map(|(o, c)| actual_regime(o, c, th));
+            let midday = record.midday_index.zip(record.index_close).map(|(o, c)| actual_regime(o, c, th));
+            (record.actual_regime, record.midday_actual_regime) = (open, midday);
+        }
+        if let Err(e) = journal::save_day(self.dir, &record) {
+            record_event(self.dir, Level::Error, "Storage", "일지 저장 실패", Some(format!("{e:#}")));
+            (self.notify)(&format!("일지 저장 실패: {e:#}"));
+            return None;
+        }
+        Some(record)
+    }
+
     fn view_record(&self) -> journal::DayRecord {
         let mut current = self.record();
-        if let Some(previous) = &self.prior_record {
+        if let Ok(Some(previous)) = &self.prior_record {
             let merged = journal::merge_same_day(previous.clone(), current.clone());
             current.fills = merged.fills;
             current.carry_fill_costs = merged.carry_fill_costs;
@@ -1603,18 +1642,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                 }
             }
         }
-        // 같은 날 다시 켜진 엔진이 앞 실행의 체결 기록을 덮지 않게 합친다. 앞 기록을 못 읽으면 덮지 않는다.
-        let record = match journal::load_day(self.dir, self.date) {
-            Ok(prev) => prev.map_or_else(|| self.record(), |p| journal::merge_same_day(p, self.record())),
-            Err(e) => {
-                record_event(self.dir, Level::Error, "Storage", "기존 일지 조회 실패", Some(format!("{e:#}")));
-                return (self.notify)(&format!("오늘 일지를 읽지 못해 덮어쓰지 않았습니다. 직접 확인하세요: {e:#}"));
-            }
-        };
-        if let Err(e) = journal::save_day(self.dir, &record) {
-            record_event(self.dir, Level::Error, "Storage", "일지 저장 실패", Some(format!("{e:#}")));
-            return (self.notify)(&format!("일지 저장 실패: {e:#}"));
-        }
+        let Some(record) = self.save_journal(true) else { return };
         record_event(self.dir, Level::Info, "Storage", "일지 저장", Some(self.date.to_string()));
         if (self.may_write)(ContextWrite::Latest) {
             let written = journal::load_all(self.dir).and_then(|h| {
@@ -2110,6 +2138,61 @@ mod tests {
         assert_eq!(r.fills, first.fills, "다시 돈 실행이 앞 체결 기록을 지우지 않는다");
         assert_eq!(r.realized_pnl_krw, first.realized_pnl_krw);
         assert_eq!(r.plan, first.plan, "오전 계획은 앞 기록을 유지한다");
+    }
+
+    #[test]
+    fn journal_saved_after_fill_midday() {
+        let day = Day::new();
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let mut at_ten = None;
+        day.run_on(&mut rx, |n| if n == t(10, 0) { at_ten = read_json::<DayRecord>(&day.dir.path().join(format!("journal/{}.json", date()))).unwrap() });
+        let at_ten = at_ten.expect("10시에 일지가 있어야 한다");
+        assert_eq!(at_ten.actual_regime, None, "장중 저장은 실제 장 유형을 채점하지 않는다");
+        let fills = at_ten.fills;
+        assert_eq!(fills.iter().map(|f| (f.side, f.time)).collect::<Vec<_>>(), [(Side::Buy, t(9, 5))], "체결 직후 일지에 남는다");
+    }
+
+    #[test]
+    fn crash_restart_keeps_earlier_fills_once() {
+        let day = Day::new();
+        // 10:30 틱에서 앱이 죽는다: finish 없이 실행이 끊긴다.
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_tx, mut rx) = mpsc::unbounded_channel();
+            day.run_on(&mut rx, |n| assert!(n < t(10, 30), "crash"))
+        }));
+        assert!(crashed.is_err());
+        day.run_from(t(11, 0));
+        let r = day.record();
+        let fills: Vec<_> = r.fills.iter().map(|f| (f.side, f.time)).collect();
+        assert_eq!(fills, [(Side::Buy, t(9, 5)), (Side::Sell, t(11, 1))], "재시작 전 체결이 한 번씩 남는다");
+    }
+
+    #[test]
+    fn crash_after_midday_keeps_scores() {
+        let midday_day = || {
+            let mut day = Day::new();
+            day.settings.mapping.sideways.strategy = crate::strategy::StrategyKind::OpenEntry;
+            day.write_judgments("", &["a", "b"], Regime::Sideways);
+            day.write_judgments("midday/", &["a", "b", "c"], Regime::Down);
+            // 13시부터 지수가 1% 올라 정오 기준(12:50)과 재시작 시각 지수가 다르다.
+            for b in day.broker.index_bars.lock().unwrap().iter_mut().filter(|b| b.time >= t(13, 0)) {
+                (b.open, b.high, b.low, b.close) = (1010.0, 1010.0, 1010.0, 1010.0);
+            }
+            day
+        };
+        let whole = midday_day();
+        whole.run();
+        let day = midday_day();
+        // 정오 재판단 뒤 13:00 틱에서 앱이 죽는다.
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_tx, mut rx) = mpsc::unbounded_channel();
+            day.run_on(&mut rx, |n| assert!(n < t(13, 0), "crash"))
+        }));
+        assert!(crashed.is_err());
+        day.run_from(t(13, 30));
+        let (r, w) = (day.record(), whole.record());
+        assert_eq!(w.midday_actual_regime, Some(Regime::Up));
+        assert_eq!((r.actual_regime, r.midday_actual_regime), (w.actual_regime, w.midday_actual_regime), "재시작해도 마감 채점이 같다");
     }
 
     #[test]
