@@ -678,3 +678,5 @@
     flex-wrap: wrap;
   }
 }
+
+.retro-suggestions { margin: 8px 0 0; padding-inline-start: 20px; list-style: disc; }

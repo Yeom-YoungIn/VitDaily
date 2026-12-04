@@ -14,6 +14,7 @@ import { SettingsModal } from "./components/settings/SettingsModal";
 import Dashboard from "./pages/Dashboard";
 import Holdings from "./pages/Holdings";
 import Accuracy from "./pages/Accuracy";
+import Retro from "./pages/Retro";
 import SystemLog from "./pages/SystemLog";
 import Trades from "./pages/Trades";
 import { MarketContext, marketFormat, marketLabel } from "./market";
@@ -218,6 +219,7 @@ export default function App() {
           {page === "trades" && <Trades key={viewKey} market={market} mode={mode} />}
           {page === "holdings" && <Holdings key={holdingsKey} market={market} mode={mode} />}
           {page === "accuracy" && <Accuracy key={viewKey} market={market} mode={mode} />}
+          {page === "retro" && <Retro key={viewKey} market={market} mode={mode} />}
           {page === "systemLog" && <SystemLog key={viewKey} market={market} mode={mode} />}
         </MarketContext.Provider>
       </main>

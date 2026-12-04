@@ -13,6 +13,7 @@ pub mod judgment;
 pub mod kis;
 pub mod kis_us;
 pub mod migrate;
+pub mod retro;
 pub mod risk;
 pub mod runtime;
 pub mod scoring;
@@ -63,6 +64,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_dashboard,
             commands::get_trades,
+            commands::get_retro,
             commands::get_accuracy,
             commands::get_holdings,
             commands::get_system_log,

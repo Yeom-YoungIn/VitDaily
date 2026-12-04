@@ -181,3 +181,17 @@ export interface AccuracyReport {
   confidence: { label: string; hits: number; total: number }[];
   days: AccuracyDay[];
 }
+
+export interface BestTrade { buy_time: string; buy_price: number; sell_time: string; sell_price: number; return_pct: number }
+export interface ActualTrade {
+  entry_time: string; entry_price: number; exit_time: string | null; exit_price: number | null;
+  return_pct: number | null; exit_reason: string | null; pnl_krw: number;
+}
+export interface RuleResult { label: string; pnl_krw: number; exit_reason: string | null }
+export interface Retro {
+  date: string; code: string | null; name: string; regime: Regime | null;
+  bars: ChartView["bars"]; fills: ChartView["fills"];
+  best: BestTrade | null; actual: ActualTrade | null; missed_pct: number | null; rules: RuleResult[];
+}
+export interface RetroNote { model: string; written_at: string; summary: string; buy_reason: string; sell_reason: string; suggestions: string[] }
+export interface RetroView { retro: Retro; notes: RetroNote[] }

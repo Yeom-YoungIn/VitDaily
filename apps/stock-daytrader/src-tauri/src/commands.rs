@@ -258,6 +258,32 @@ pub fn get_trades(market: Market, mode: TradingMode, from: NaiveDate, to: NaiveD
 }
 
 #[tauri::command]
+pub fn get_retro(market: Market, mode: TradingMode, date: NaiveDate, engines: State<Shared>) -> Result<Option<crate::retro::RetroView>, String> {
+    let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_market(market);
+    let dir = engine_dir(market, mode);
+    let live = engines.lock().unwrap().handle((market, mode)).and_then(|h| h.view.lock().unwrap().day_record.clone());
+    let live = live.filter(|day| day.mode == mode && day.date == date);
+    let Some(record) = live.map_or_else(|| journal::load_day(&dir, date), |day| Ok(Some(day))).map_err(|e| format!("{e:#}"))? else {
+        return Ok(None);
+    };
+    let read_bars = |name: &str| -> Result<Vec<crate::strategy::Bar>, String> {
+        let path = dir.join("bars").join(date.to_string()).join(format!("{name}.json"));
+        Ok(crate::storage::read_json(&path).map_err(|e| format!("{e:#}"))?.unwrap_or_default())
+    };
+    let bars = match crate::retro::retro_plan(&record, &settings.mapping).0 {
+        Some(i) => read_bars(&i.code)?,
+        None => Vec::new(),
+    };
+    let index = read_bars(crate::runtime::index_bars_name(market))?;
+    let mut retro = crate::retro::compute(&record, &bars, &index, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate);
+    let m = &settings.mapping;
+    if let Some(i) = [&m.up, &m.down, &m.sideways].into_iter().find(|i| Some(&i.code) == retro.code.as_ref() && !i.name.is_empty()) {
+        retro.name.clone_from(&i.name);
+    }
+    Ok(Some(crate::retro::RetroView { retro, notes: crate::retro::load_notes(&data_dir(), mode, date) }))
+}
+
+#[tauri::command]
 pub fn get_accuracy(market: Market, mode: TradingMode) -> Result<crate::accuracy::AccuracyReport, String> {
     let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_market(market);
     let records = journal::load_all(&engine_dir(market, mode)).map_err(|e| format!("{e:#}"))?;
