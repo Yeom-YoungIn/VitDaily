@@ -76,6 +76,10 @@ pub trait Broker: Send + Sync {
     fn api_latency_ms(&self) -> Option<u64> {
         None
     }
+    /// 현재가. 기본은 받은 분봉의 마지막 종가다.
+    fn last_price(&self, code: &str) -> impl Future<Output = anyhow::Result<f64>> + Send {
+        async move { self.minute_bars(code).await?.last().map(|b| b.close).ok_or_else(|| anyhow::anyhow!("{code} 현재가 없음")) }
+    }
     fn today_fills(&self) -> impl Future<Output = anyhow::Result<Vec<Fill>>> + Send;
 }
 
@@ -104,6 +108,9 @@ impl<B: Broker> Broker for std::sync::Arc<B> {
     }
     fn api_latency_ms(&self) -> Option<u64> {
         (**self).api_latency_ms()
+    }
+    fn last_price(&self, code: &str) -> impl Future<Output = anyhow::Result<f64>> + Send {
+        (**self).last_price(code)
     }
     fn today_fills(&self) -> impl Future<Output = anyhow::Result<Vec<Fill>>> + Send {
         (**self).today_fills()

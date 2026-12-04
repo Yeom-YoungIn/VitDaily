@@ -1,22 +1,32 @@
 use serde::{de::DeserializeOwned, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::config::{Market, TradingMode};
+
 pub fn data_dir() -> PathBuf {
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("stock-daytrader")
 }
 
-/// 엔진 전용 폴더(state·journal·bars·kis_token). 설정·판단·컨텍스트는 `data_dir()`에 둔다.
-pub fn engine_dir(mode: crate::config::TradingMode) -> PathBuf {
-    engine_dir_in(&data_dir(), mode)
+/// 시장 폴더(판단·컨텍스트·엔진 폴더의 부모). 국장은 기존 루트 그대로, 미장은 `us/`다.
+pub fn market_dir_in(root: &Path, market: Market) -> PathBuf {
+    match market {
+        Market::Kr => root.to_path_buf(),
+        Market::Us => root.join("us"),
+    }
 }
 
-/// `root` 아래 모드별 엔진 폴더
-pub fn engine_dir_in(root: &Path, mode: crate::config::TradingMode) -> PathBuf {
-    root.join(match mode {
-        crate::config::TradingMode::Paper => "paper",
-        crate::config::TradingMode::Live => "live",
+/// 엔진 전용 폴더(state·journal·bars·events). 설정은 `data_dir()`, 판단·컨텍스트는 `market_dir_in`에 둔다.
+pub fn engine_dir(market: Market, mode: TradingMode) -> PathBuf {
+    engine_dir_in(&data_dir(), market, mode)
+}
+
+/// `root` 아래 시장·모드별 엔진 폴더
+pub fn engine_dir_in(root: &Path, market: Market, mode: TradingMode) -> PathBuf {
+    market_dir_in(root, market).join(match mode {
+        TradingMode::Paper => "paper",
+        TradingMode::Live => "live",
     })
 }
 
@@ -41,6 +51,14 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn us_data_lives_under_us_and_kr_paths_stay() {
+        let root = Path::new("/d");
+        assert_eq!(engine_dir_in(root, Market::Kr, TradingMode::Paper), Path::new("/d/paper"));
+        assert_eq!(engine_dir_in(root, Market::Us, TradingMode::Live), Path::new("/d/us/live"));
+        assert_eq!(market_dir_in(root, Market::Us), Path::new("/d/us"));
+    }
 
     #[test]
     fn atomic_write_leaves_no_tmp() {

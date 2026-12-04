@@ -1,4 +1,4 @@
-use crate::clock::kst;
+use crate::config::Market;
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -56,8 +56,10 @@ fn append_line(dir: &Path, event: &Event) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 날짜는 그 시장 현지 날짜로 거르고, 시각도 현지 시각으로 바꿔 돌려준다.
 pub fn query(
     dir: &Path,
+    market: Market,
     from: NaiveDate,
     to: NaiveDate,
     level: Option<Level>,
@@ -72,14 +74,14 @@ pub fn query(
             return Vec::new();
         }
     };
-    let kst = kst();
     let text = text.map(|text| text.trim().to_lowercase());
     let mut events: Vec<Event> = BufReader::new(file)
         .split(b'\n')
         .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_slice(&line).ok())
+        .filter_map(|line| serde_json::from_slice::<Event>(&line).ok())
+        .map(|event| Event { at: market.localize(event.at), ..event })
         .filter(|event: &Event| {
-            let date = event.at.with_timezone(&kst).date_naive();
+            let date = event.at.date_naive();
             (from..=to).contains(&date)
                 && level.is_none_or(|level| event.level == level)
                 && service
@@ -168,6 +170,7 @@ mod tests {
         assert_eq!(
             query(
                 dir.path(),
+                Market::Kr,
                 day,
                 day,
                 Some(Level::Warn),
@@ -176,9 +179,19 @@ mod tests {
             ),
             vec![expected]
         );
-        let all = query(dir.path(), day, day, None, None, None);
+        let all = query(dir.path(), Market::Kr, day, day, None, None, None);
         assert_eq!(all.len(), 4);
         assert_eq!(all[0].message, "한도 도달");
+    }
+
+    #[test]
+    fn us_query_uses_new_york_date_and_time() {
+        let dir = tempfile::tempdir().unwrap();
+        append(dir.path(), &event("2026-12-03T01:00:00+09:00", Level::Info, "Scheduler", "계획 확정", ""));
+        let us_day = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let found = query(dir.path(), Market::Us, us_day, us_day, None, None, None);
+        assert_eq!(found.iter().map(|e| e.at.to_rfc3339()).collect::<Vec<_>>(), ["2026-12-02T11:00:00-05:00"]);
+        assert!(query(dir.path(), Market::Kr, us_day, us_day, None, None, None).is_empty(), "국장 날짜로는 다음 날이다");
     }
 
     #[test]
@@ -196,7 +209,7 @@ mod tests {
         append(dir.path(), &expected);
 
         assert_eq!(
-            query(dir.path(), day, day, None, None, None),
+            query(dir.path(), Market::Kr, day, day, None, None, None),
             vec![expected]
         );
     }

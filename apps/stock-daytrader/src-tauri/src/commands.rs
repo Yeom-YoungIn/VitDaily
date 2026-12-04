@@ -5,18 +5,18 @@ use serde::Serialize;
 use std::sync::Mutex;
 use tauri::{AppHandle, State};
 
-use crate::clock::{now_kst, parse_hm};
-use crate::config::{self, Instrument, Settings, TradingMode};
+use crate::clock::parse_hm;
+use crate::config::{self, Instrument, Market, Settings, TradingMode};
 use crate::journal::{self, DayRecord};
 use crate::judgment::{load_judgments, regime_ko};
 use crate::broker::Balance;
 use crate::dashboard::{self, DashboardDetails, DashboardInput};
-use crate::engine::{self, EngineHandle, EngineManager, EngineStatus, Shared};
+use crate::engine::{self, EngineHandle, EngineKey, EngineManager, EngineStatus, Shared};
 use crate::events::{self, Event, Level};
 use crate::kis::{key_name, KeyStore, Keychain, KEY_FIELDS};
 use crate::risk::{exit_ko, ExitReason};
 use crate::runtime::{Request, RuntimeView};
-use crate::storage::{data_dir, engine_dir};
+use crate::storage::{data_dir, engine_dir, market_dir_in};
 use crate::vote::{rest_ko, Decision};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -60,6 +60,12 @@ pub struct DashboardView {
     pub days: Vec<DayRow>,
     pub last_error: Option<String>,
     pub chart: Option<crate::runtime::ChartView>,
+    /// 미장: 달러 → 원 당일 환율(잔고 응답). 화면 환산용.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fx_krw: Option<f64>,
+    /// 미장: 현지 시각에 더하면 한국 시간이 되는 분(서머타임이면 780, 아니면 840).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kst_offset_minutes: Option<i32>,
 }
 
 fn day_pnl_krw(r: &DayRecord) -> f64 {
@@ -119,7 +125,7 @@ fn build_today(dir: &Path, settings: &Settings, view: &Mutex<RuntimeView>, today
     }
     let reasons = match &plan.decision {
         Decision::Trade { voters, .. } => {
-            let deadline = today.and_time(parse_hm(&settings.times.judge_deadline).ok()?).and_local_timezone(crate::clock::kst()).single()?;
+            let deadline = settings.market.at(today, parse_hm(&settings.times.judge_deadline).ok()?);
             let top = voters.first();
             load_judgments(dir, today, deadline)
                 .into_iter()
@@ -134,14 +140,16 @@ fn build_today(dir: &Path, settings: &Settings, view: &Mutex<RuntimeView>, today
 }
 
 #[tauri::command]
-pub fn get_dashboard(mode: TradingMode, engines: State<Shared>) -> Result<DashboardView, String> {
-    let dir = data_dir();
+pub fn get_dashboard(market: Market, mode: TradingMode, engines: State<Shared>) -> Result<DashboardView, String> {
+    let root = data_dir();
+    let dir = market_dir_in(&root, market);
     let err = |e: anyhow::Error| format!("{e:#}");
-    let settings = config::load_settings(&dir).map_err(err)?;
-    let snapshot = now_kst();
+    let settings = config::load_settings(&root).map_err(err)?.for_market(market);
+    let snapshot = market.now();
+    let key = (market, mode);
     let (handle, status) = {
         let m = engines.lock().unwrap();
-        (m.handle(mode), m.status(mode))
+        (m.handle(key), m.status(key))
     };
     let view = handle.as_ref().map(|h| h.view.clone()).unwrap_or_default();
     let running_mode = matches!(status, EngineStatus::Running | EngineStatus::Stopping).then_some(mode);
@@ -156,7 +164,7 @@ pub fn get_dashboard(mode: TradingMode, engines: State<Shared>) -> Result<Dashbo
         let chart = view.chart.clone().filter(|_| status == EngineStatus::Running);
         (view.last_error.clone(), view.broker_ok, view.day_record.clone(), balance, chart)
     };
-    let edir = engine_dir(mode);
+    let edir = engine_dir(market, mode);
     let state = config::load_state(&edir).map_err(err)?;
     let records = journal::load_all(&edir).map_err(err)?;
     let today = snapshot.date_naive();
@@ -186,24 +194,26 @@ pub fn get_dashboard(mode: TradingMode, engines: State<Shared>) -> Result<Dashbo
         days: dashboard_rows_from_journal(&records),
         last_error,
         chart,
+        fx_krw: balance.as_ref().and_then(|b| b.fx_krw),
+        kst_offset_minutes: (market == Market::Us).then(|| (9 * 3600 - snapshot.offset().local_minus_utc()) / 60),
     })
 }
 
 #[tauri::command]
-pub fn stop_today(mode: TradingMode, engines: State<Shared>) -> Result<(), String> {
-    engines.lock().unwrap().send(mode, Request::Stop)
+pub fn stop_today(market: Market, mode: TradingMode, engines: State<Shared>) -> Result<(), String> {
+    engines.lock().unwrap().send((market, mode), Request::Stop)
 }
 
-fn balance_handle(engines: &EngineManager, mode: TradingMode) -> Result<EngineHandle, String> {
-    engines.handle(mode).filter(|h| h.status == EngineStatus::Running).ok_or_else(|| "엔진 꺼짐".into())
+fn balance_handle(engines: &EngineManager, key: EngineKey) -> Result<EngineHandle, String> {
+    engines.handle(key).filter(|h| h.status == EngineStatus::Running).ok_or_else(|| "엔진 꺼짐".into())
 }
 
-async fn request_balance(engines: &Shared, mode: TradingMode) -> Result<Balance, String> {
-    let handle = balance_handle(&engines.lock().unwrap(), mode)?;
+async fn request_balance(engines: &Shared, key: EngineKey) -> Result<Balance, String> {
+    let handle = balance_handle(&engines.lock().unwrap(), key)?;
     let (send, recv) = tokio::sync::oneshot::channel();
     handle.requests.send(Request::Balance(Some(send))).map_err(|_| "엔진 꺼짐")?;
     let balance = recv.await.map_err(|_| "엔진 꺼짐")?;
-    let current = balance_handle(&engines.lock().unwrap(), mode)?;
+    let current = balance_handle(&engines.lock().unwrap(), key)?;
     if !std::sync::Arc::ptr_eq(&handle.view, &current.view) {
         return Err("엔진 꺼짐".into());
     }
@@ -213,18 +223,17 @@ async fn request_balance(engines: &Shared, mode: TradingMode) -> Result<Balance,
 pub type HoldingsView = Balance;
 
 #[tauri::command]
-pub async fn get_holdings(mode: TradingMode, engines: State<'_, Shared>) -> Result<HoldingsView, String> {
-    request_balance(&engines, mode).await
+pub async fn get_holdings(market: Market, mode: TradingMode, engines: State<'_, Shared>) -> Result<HoldingsView, String> {
+    request_balance(&engines, (market, mode)).await
 }
 
 #[tauri::command]
-pub fn get_trades(mode: TradingMode, from: NaiveDate, to: NaiveDate, engines: State<Shared>) -> Result<Vec<journal::TradeRow>, String> {
-    let dir = data_dir();
-    let settings = config::load_settings(&dir).map_err(|e| format!("{e:#}"))?;
-    let handle = engines.lock().unwrap().handle(mode);
+pub fn get_trades(market: Market, mode: TradingMode, from: NaiveDate, to: NaiveDate, engines: State<Shared>) -> Result<Vec<journal::TradeRow>, String> {
+    let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_market(market);
+    let handle = engines.lock().unwrap().handle((market, mode));
     // 일지 파일을 읽는 동안 엔진이 화면 상태를 못 쓰지 않게 복사해 두고 잠금을 푼다.
     let live = handle.as_ref().and_then(|h| h.view.lock().unwrap().day_record.clone()).filter(|day| day.mode == mode);
-    let mut rows = journal::trades(&engine_dir(mode), from, to, settings.fee_rate, live.as_ref()).map_err(|e| format!("{e:#}"))?;
+    let mut rows = journal::trades(&engine_dir(market, mode), from, to, settings.fee_rate, live.as_ref()).map_err(|e| format!("{e:#}"))?;
     let view = handle.as_ref().map(|h| h.view.lock().unwrap());
     let positions = view.as_ref().and_then(|v| v.balance.as_ref())
         .and_then(|(_, value)| value.as_ref().ok()).map(|b| &b.positions);
@@ -280,21 +289,22 @@ pub struct SystemLogView {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn get_system_log(
-    mode: TradingMode, from: NaiveDate, to: NaiveDate, level: Option<Level>,
+    market: Market, mode: TradingMode, from: NaiveDate, to: NaiveDate, level: Option<Level>,
     service: Option<String>, text: Option<String>, engines: State<Shared>,
 ) -> SystemLogView {
-    let dir = engine_dir(mode);
-    let today = now_kst().date_naive();
-    let today_events = events::query(&dir, today, today, None, None, None);
-    let mut events = events::query(&dir, from, to, None, service, text);
+    let dir = engine_dir(market, mode);
+    let today = market.now().date_naive();
+    let today_events = events::query(&dir, market, today, today, None, None, None);
+    let mut events = events::query(&dir, market, from, to, None, service, text);
     let counts = EventCounts::from_events(&events);
     if let Some(level) = level {
         events.retain(|event| event.level == level);
     }
     let (engine_status, handle) = {
         let engines = engines.lock().unwrap();
-        (engines.status(mode), engines.handle(mode))
+        (engines.status((market, mode)), engines.handle((market, mode)))
     };
     let running = matches!(engine_status, EngineStatus::Running | EngineStatus::Stopping);
     let (api_latency_ms, broker_ok, market_data_ok) = handle.filter(|_| running).map_or((None, None, None), |handle| {
@@ -332,8 +342,8 @@ pub(crate) async fn resume_now(h: &EngineHandle) -> Result<String, String> {
 
 /// 모의 전용 거래 재개(설계 4.6)
 #[tauri::command]
-pub async fn resume_trading_now(mode: TradingMode, engines: State<'_, Shared>) -> Result<String, String> {
-    let h = engines.lock().unwrap().handle(mode).ok_or("자동매매가 실행 중이 아닙니다")?;
+pub async fn resume_trading_now(market: Market, mode: TradingMode, engines: State<'_, Shared>) -> Result<String, String> {
+    let h = engines.lock().unwrap().handle((market, mode)).ok_or("자동매매가 실행 중이 아닙니다")?;
     resume_now(&h).await
 }
 
@@ -346,12 +356,13 @@ pub(crate) fn resume_in(dir: &Path) -> anyhow::Result<()> {
 }
 
 #[tauri::command]
-pub fn resume_trading(mode: TradingMode) -> Result<(), String> {
-    resume_in(&engine_dir(mode)).map_err(|e| format!("정지 상태를 해제하지 못했습니다: {e:#}"))
+pub fn resume_trading(market: Market, mode: TradingMode) -> Result<(), String> {
+    resume_in(&engine_dir(market, mode)).map_err(|e| format!("정지 상태를 해제하지 못했습니다: {e:#}"))
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineInfo {
+    pub market: Market,
     pub mode: TradingMode,
     pub enabled: bool,
     pub status: EngineStatus,
@@ -361,16 +372,21 @@ pub struct EngineInfo {
 #[tauri::command]
 pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
     let s = config::load_settings(&data_dir()).map_err(|e| format!("설정을 읽지 못했습니다: {e:#}"))?;
-    let modes = {
+    let modes: Vec<_> = {
         let m = engines.lock().unwrap();
-        [
-            (TradingMode::Paper, s.engines.paper.enabled, m.status(TradingMode::Paper)),
-            (TradingMode::Live, s.engines.live.enabled, m.status(TradingMode::Live)),
-        ]
+        [Market::Kr, Market::Us]
+            .into_iter()
+            .flat_map(|market| {
+                let e = s.for_market(market).engines;
+                [(TradingMode::Paper, e.paper.enabled), (TradingMode::Live, e.live.enabled)].map(|(mode, on)| (market, mode, on, m.status((market, mode))))
+            })
+            .collect()
     };
+    // 키는 시장과 상관없이 모드별 하나다.
     Ok(modes
         .into_iter()
-        .map(|(mode, enabled, status)| EngineInfo {
+        .map(|(market, mode, enabled, status)| EngineInfo {
+            market,
             mode,
             enabled,
             status,
@@ -381,10 +397,11 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
 
 /// 실전 켜기는 `confirmed`가 true여야 한다. 끌 때 장 밖 보유분이 있으면 경고 문구를 돌려준다.
 #[tauri::command]
-pub async fn set_engine_enabled(app: AppHandle, engines: State<'_, Shared>, mode: TradingMode, enabled: bool, confirmed: bool) -> Result<Option<String>, String> {
+pub async fn set_engine_enabled(app: AppHandle, engines: State<'_, Shared>, market: Market, mode: TradingMode, enabled: bool, confirmed: bool) -> Result<Option<String>, String> {
     let shared = engines.inner().clone();
     let s2 = shared.clone();
-    engine::set_enabled(&shared, &data_dir(), mode, enabled, confirmed, now_kst(), move |view, rx| engine::launch_kis(app, s2, mode, view, rx)).await
+    let key = (market, mode);
+    engine::set_enabled(&shared, &data_dir(), key, enabled, confirmed, market.now(), move |view, rx| engine::launch_kis(app, s2, key, view, rx)).await
 }
 
 #[tauri::command]
@@ -427,14 +444,21 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
         return Err("최소 득표율은 0 초과 1 이하여야 합니다".into());
     }
     validate_times(&settings.times)?;
+    validate_times(&settings.us.times).map_err(|e| format!("미장 {e}"))?;
+    if !(settings.us.limit_offset_pct > 0.0 && settings.us.limit_offset_pct < 100.0) {
+        return Err("미장 지정가 여유는 0 초과 100 미만이어야 합니다".into());
+    }
     save_keeping_enabled(&data_dir(), settings).map_err(|e| format!("설정을 저장하지 못했습니다: {e:#}"))
 }
 
 /// 엔진 켜기·끄기는 `set_engine_enabled`만 바꾼다. 화면이 들고 있던 오래된 값으로 덮지 않는다.
 fn save_keeping_enabled(dir: &Path, mut settings: Settings) -> anyhow::Result<()> {
-    let cur = config::load_settings(dir)?.engines;
-    settings.engines.paper.enabled = cur.paper.enabled;
-    settings.engines.live.enabled = cur.live.enabled;
+    let cur = config::load_settings(dir)?;
+    for market in [Market::Kr, Market::Us] {
+        let (from, to) = (cur.for_market(market).engines, settings.engines_mut(market));
+        to.paper.enabled = from.paper.enabled;
+        to.live.enabled = from.live.enabled;
+    }
     config::save_settings(dir, &settings)
 }
 
@@ -454,7 +478,7 @@ fn validate_credentials(app_key: &str, app_secret: &str, account_no: &str) -> Re
 /// 모드별 키체인 키에만 저장한다. 값은 로그·반환에 쓰지 않는다.
 #[tauri::command]
 pub fn save_kis_credentials(mode: TradingMode, app_key: String, app_secret: String, account_no: String) -> Result<(), String> {
-    store_credentials(&Keychain, &engine_dir(mode), mode, &app_key, &app_secret, &account_no)
+    store_credentials(&Keychain, &engine_dir(Market::Kr, mode), mode, &app_key, &app_secret, &account_no)
 }
 
 /// 키를 바꾸면 예전 키로 받은 토큰(`kis_token.json`)도 지워 연결 확인·주문이 새 키로 다시 인증하게 한다.
@@ -477,16 +501,16 @@ mod tests {
     #[test]
     fn balance_request_refused_when_engine_off() {
         let mut engines = EngineManager::default();
-        assert_eq!(balance_handle(&engines, TradingMode::Paper).err().as_deref(), Some("엔진 꺼짐"));
+        assert_eq!(balance_handle(&engines, (Market::Kr, TradingMode::Paper)).err().as_deref(), Some("엔진 꺼짐"));
         let (requests, _rx) = tokio::sync::mpsc::unbounded_channel();
-        engines.handles.insert(TradingMode::Paper, EngineHandle {
+        engines.handles.insert((Market::Kr, TradingMode::Paper), EngineHandle {
             view: Default::default(),
             requests,
             status: EngineStatus::Starting,
         });
-        assert_eq!(balance_handle(&engines, TradingMode::Paper).err().as_deref(), Some("엔진 꺼짐"));
-        engines.handles.get_mut(&TradingMode::Paper).unwrap().status = EngineStatus::Running;
-        assert!(balance_handle(&engines, TradingMode::Paper).is_ok());
+        assert_eq!(balance_handle(&engines, (Market::Kr, TradingMode::Paper)).err().as_deref(), Some("엔진 꺼짐"));
+        engines.handles.get_mut(&(Market::Kr, TradingMode::Paper)).unwrap().status = EngineStatus::Running;
+        assert!(balance_handle(&engines, (Market::Kr, TradingMode::Paper)).is_ok());
     }
     use crate::journal::tests::record;
     use crate::judgment::Regime;

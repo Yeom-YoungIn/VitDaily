@@ -244,6 +244,10 @@ impl Broker for KisUs {
         self.kis.api_latency_ms()
     }
 
+    async fn last_price(&self, code: &str) -> anyhow::Result<f64> {
+        KisUs::last_price(self, code).await
+    }
+
     async fn today_fills(&self) -> anyhow::Result<Vec<Fill>> {
         let (cano, prdt) = self.kis.account();
         let ymd = Market::Us.now().format("%Y%m%d").to_string();
