@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { ChartView } from "../../types";
 import { number, signedPct, tone, won } from "../../pages/screenControls";
 import { Card } from "../common/Card";
@@ -13,12 +14,13 @@ const minutes = (time: string) => Number(time.slice(0, 2)) * 60 + Number(time.sl
 const x = (time: string) => left + (Math.min(Math.max(minutes(time), open), close) - open) / (close - open) * (right - left);
 const hours = [9, 11, 13, 15];
 
-export function MinuteChart({ chart }: { chart: ChartView | null }) {
+export function MinuteChart({ chart, action }: { chart: ChartView | null; action?: ReactNode }) {
   const bars = chart?.bars ?? [];
   const heading = (
     <div className="dashboard-card-heading">
       <h2 className="card-heading">{chart ? `${chart.name || chart.code} 분봉` : "오늘 분봉"}</h2>
       {chart && <span className="dashboard-caption">마지막 갱신 {chart.updated_at.slice(0, 5)}</span>}
+      {action}
     </div>
   );
   if (!chart || bars.length === 0) {

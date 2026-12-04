@@ -1,6 +1,6 @@
 import type { Page } from "./navigation";
 
-type Name = Page | "logo" | "settings" | "pause" | "play";
+type Name = Page | "logo" | "settings" | "pause" | "play" | "refresh";
 
 const paths: Record<Name, string> = {
   dashboard: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
@@ -11,6 +11,7 @@ const paths: Record<Name, string> = {
   settings: "M9 5 10 2h4l1 3 2 1 3-.5 2 3.5-2 2v2l2 2-2 3.5-3-.5-2 1-1 3h-4l-1-3-2-1-3 .5L2 15l2-2v-2L2 9l2-3.5 3 .5zM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z",
   pause: "M9 5v14m6-14v14",
   play: "m7 4 13 8-13 8z",
+  refresh: "M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5",
 };
 
 export function Icon({ name }: { name: Name }) {
