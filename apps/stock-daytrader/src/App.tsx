@@ -3,6 +3,7 @@ import { api, errorText, isMock } from "./api";
 import { kstTime } from "./clock";
 import { Button } from "./components/common/Button";
 import { Modal } from "./components/common/Modal";
+import { RefreshControl, initialRefreshSeconds } from "./components/dashboard/RefreshControl";
 import { Header } from "./components/layout/Header";
 import { Icon } from "./components/layout/Icons";
 import { MobileHeader } from "./components/layout/MobileHeader";
@@ -60,6 +61,9 @@ export default function App() {
   const [confirmation, setConfirmation] = useState<{ action: Action; mode: Mode } | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<{ mode: Mode; message: string } | null>(null);
+  const [refreshSeconds, setRefreshSeconds] = useState(initialRefreshSeconds);
+  const [dashboardLoading, setDashboardLoading] = useState(false);
+  const [dashboardTick, setDashboardTick] = useState(0);
 
   const refresh = () => setRevision((value) => value + 1);
   useEffect(() => {
@@ -97,13 +101,17 @@ export default function App() {
     let active = true;
     let timer: number;
     async function load() {
+      setDashboardLoading(true);
       try {
         const data = await api.getDashboard(mode);
         if (active) setLoaded({ mode, data, error: null });
       } catch (cause) {
         if (active) setLoaded((prior) => ({ mode, data: prior?.mode === mode ? prior.data : null, error: errorText(cause) }));
       } finally {
-        if (active) timer = window.setTimeout(load, 5000);
+        if (active) {
+          setDashboardLoading(false);
+          timer = window.setTimeout(load, refreshSeconds * 1000);
+        }
       }
     }
     void load();
@@ -111,7 +119,7 @@ export default function App() {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [page, mode, revision]);
+  }, [page, mode, revision, refreshSeconds, dashboardTick]);
 
   const view = loaded?.mode === mode ? loaded : null;
   const dashboard = view?.data ?? null;
@@ -176,7 +184,10 @@ export default function App() {
           {dashboard?.halted && <div className="notice halt-banner" role="alert">
             <span>월 손실 한도에 도달해 자동 거래가 중지됐습니다.</span><Button disabled={busy} onClick={() => begin("unhalt")}>정지 해제</Button>
           </div>}
-          <Dashboard key={mode} dashboard={dashboard} error={view?.error ?? null} />
+          <Dashboard key={mode} dashboard={dashboard} error={view?.error ?? null} refreshAction={
+            <RefreshControl seconds={refreshSeconds} onSeconds={setRefreshSeconds} loading={dashboardLoading}
+              onRefresh={() => setDashboardTick((value) => value + 1)} />
+          } />
         </>}
         {page === "trades" && <Trades key={mode} mode={mode} />}
         {page === "holdings" && <Holdings key={holdingsKey} mode={mode} />}

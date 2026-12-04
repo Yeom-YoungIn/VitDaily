@@ -1,0 +1,8 @@
+.dashboard-card-heading:has(> .refresh-control) > h2 { margin-inline-end: auto; }
+.refresh-control { display: flex; flex: none; gap: 6px; }
+.refresh-control .button { min-block-size: 36px; inline-size: 36px; padding: 0; }
+.refresh-control .screen-field { height: 36px; }
+.refresh-loading { cursor: progress; }
+.refresh-loading svg { animation: refresh-spin .8s linear infinite; }
+@keyframes refresh-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .refresh-loading svg { animation: none; opacity: .5; } }

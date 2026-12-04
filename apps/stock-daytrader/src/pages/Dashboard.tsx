@@ -5,10 +5,11 @@ import { MetricCards } from "../components/dashboard/MetricCards";
 import { RecentTrades } from "../components/dashboard/RecentTrades";
 import { TodayTrades } from "../components/dashboard/TodayTrades";
 import { TradingPlan } from "../components/dashboard/TradingPlan";
+import type { ReactNode } from "react";
 import type { DashboardView } from "../types";
 import "./dashboard.css";
 
-export default function Dashboard({ dashboard, error }: { dashboard: DashboardView | null; error: string | null }) {
+export default function Dashboard({ dashboard, error, refreshAction }: { dashboard: DashboardView | null; error: string | null; refreshAction?: ReactNode }) {
   if (!dashboard) {
     return (
       <Card>
@@ -29,7 +30,7 @@ export default function Dashboard({ dashboard, error }: { dashboard: DashboardVi
       {detail && <p className="notice notice-error dashboard-error" role="alert">{detail}</p>}
       <MetricCards metrics={dashboard.metrics} running={dashboard.running_mode !== null} />
       <div className="dashboard-panels">
-        <MinuteChart chart={dashboard.chart} />
+        <MinuteChart chart={dashboard.chart} action={refreshAction} />
         <TradingPlan steps={dashboard.plan_steps} today={dashboard.today} />
         <DailyPnlChart rows={dashboard.daily_pnl} />
         <TodayTrades trades={dashboard.today_trades} />

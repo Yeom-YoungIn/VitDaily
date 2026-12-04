@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import {
   CandlestickSeries, createChart, createSeriesMarkers, HistogramSeries, LineSeries, LineStyle,
   type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type Time, type UTCTimestamp,
@@ -29,7 +30,7 @@ const hhmm = (time: Time) => {
 };
 const css = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
-export function MinuteChart({ chart }: { chart: ChartView | null }) {
+export function MinuteChart({ chart, action }: { chart: ChartView | null; action?: ReactNode }) {
   const [kind, setKind] = useState(initialKind);
   const bars = chart?.bars ?? [];
   const title = chart ? (chart.name ? `${chart.name} (${chart.code})` : chart.code) : "오늘";
@@ -37,6 +38,7 @@ export function MinuteChart({ chart }: { chart: ChartView | null }) {
     <div className="dashboard-card-heading">
       <h2 className="card-heading">{title} 분봉</h2>
       {chart && <span className="dashboard-caption">마지막 갱신 {chart.updated_at.slice(0, 5)}</span>}
+      {action}
     </div>
   );
   if (!chart || bars.length === 0) {
