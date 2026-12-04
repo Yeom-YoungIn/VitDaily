@@ -113,7 +113,7 @@
   min-width: 100%;
   gap: 8px;
   padding: 12px;
-  border: 1px solid var(--line, #e9edf2);
+  border: 1px solid var(--line);
   border-radius: 12px;
   color: var(--text);
   background: var(--surface);
@@ -204,7 +204,7 @@
 .screen-table-scroll {
   overflow-x: auto;
   border-radius: 8px 8px 0 0;
-  scrollbar-color: var(--line, #e9edf2) var(--surface);
+  scrollbar-color: var(--line) var(--surface);
 }
 
 .screen-table {
@@ -231,7 +231,7 @@
 
 .screen-table td {
   height: 44px;
-  border-bottom: 1px solid var(--line, #e9edf2);
+  border-bottom: 1px solid var(--line);
 }
 
 .screen-table .screen-numeric {
@@ -314,26 +314,26 @@
 
 .screen-pill-success,
 .screen-success {
-  color: var(--success, #087653);
+  color: var(--success);
 }
 
 .screen-pill-success {
-  background: #e3f7ef;
+  background: var(--success-soft);
 }
 
 .screen-pill-info {
-  color: #1759b8;
-  background: #e5f0ff;
+  color: var(--primary-text);
+  background: var(--primary-soft);
 }
 
 .screen-pill-warn {
-  color: #89530b;
-  background: #fff2d9;
+  color: var(--warning);
+  background: var(--warning-soft);
 }
 
 .screen-pill-error {
-  color: #b32536;
-  background: #ffedef;
+  color: var(--gain-text);
+  background: var(--gain-soft);
 }
 
 .screen-gain { color: var(--gain-text); }
@@ -360,7 +360,7 @@
 
 .screen-pagination span,
 .screen-pagination button:hover:not(:disabled) {
-  background: #e5f0ff;
+  background: var(--primary-soft);
 }
 
 .screen-holdings-charts {
@@ -400,7 +400,7 @@
 
 .screen-composition > span + span,
 .screen-dot-light {
-  background: #b5d2fc;
+  background: var(--blue-2);
 }
 
 .screen-composition-key {
@@ -548,8 +548,8 @@
 }
 
 .screen-levels button[aria-pressed="true"] {
-  color: #1759b8;
-  background: #e5f0ff;
+  color: var(--primary-text);
+  background: var(--primary-soft);
 }
 
 .log-table td {

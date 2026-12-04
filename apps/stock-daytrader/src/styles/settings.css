@@ -11,7 +11,7 @@
   background: var(--surface);
   overflow-y: auto;
 }
-.modal::backdrop { background: rgb(25 31 40 / 46%); }
+.modal::backdrop { background: var(--backdrop); }
 .modal-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-block-end: 12px; }
 .modal-heading h2 { font-size: 24px; font-weight: 750; letter-spacing: -.025em; }
 .modal-heading .icon-button { margin-inline-end: -9px; }
@@ -36,3 +36,4 @@
   .modal { padding: 14px 16px 18px; }
   .settings-fields { grid-template-columns: minmax(0, 1fr); }
 }
+.settings-section > .mode-tabs { justify-self: start; grid-template-columns: repeat(3, 1fr); }
