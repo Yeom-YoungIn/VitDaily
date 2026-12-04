@@ -11,6 +11,14 @@ pub enum TradingMode {
     Live,
 }
 
+/// 거래 시장. 국장(KOSPI200 ETF)과 미장(나스닥)은 투입금·상태·일지·판단을 따로 둔다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Market {
+    #[default]
+    Kr,
+    Us,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Times {
     pub judge_deadline: String,
@@ -86,7 +94,7 @@ pub struct ContextSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineSettings {
     pub enabled: bool,
-    /// 0 = 거래 안 함
+    /// 0 = 거래 안 함. 시장 통화 단위(국장 원, 미장 달러)다.
     pub daily_budget_krw: u64,
 }
 
@@ -146,6 +154,80 @@ pub struct Settings {
     /// 추정 수수료율(매수·매도 각각)
     #[serde(default = "default_fee_rate")]
     pub fee_rate: f64,
+    #[serde(default)]
+    pub us: UsSettings,
+    /// 런타임·화면이 쓰는 시장(`for_market`이 정한다). 저장하지 않는다.
+    #[serde(skip)]
+    pub market: Market,
+}
+
+/// 미장(나스닥) 엔진 설정. 시각은 미국 동부 시간, 투입금(`daily_budget_krw` 키)은 달러다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsSettings {
+    pub engines: Engines,
+    pub times: Times,
+    pub mapping: Mapping,
+    /// 장 유형 판단에 쓰는 지수 대용 종목(KOSPI200 지수 역할)
+    pub index_code: String,
+    /// KIS 주문 거래소 코드. 매핑 종목과 지수 종목이 모두 이 거래소에 상장돼 있어야 한다.
+    pub exchange: String,
+    /// 즉시 체결용 지정가 여유(%). 매수는 현재가보다 높게, 매도는 낮게 낸다.
+    pub limit_offset_pct: f64,
+}
+
+impl Default for UsSettings {
+    fn default() -> Self {
+        let s = |v: &str| v.to_string();
+        // 국장 매핑과 같은 장 유형 전략
+        let kr = kr_mapping();
+        let inst = |code: &str, name: &str, from: &Instrument| Instrument { code: s(code), name: s(name), strategy: from.strategy.clone() };
+        let off = EngineSettings { enabled: false, daily_budget_krw: 0 };
+        Self {
+            engines: Engines { paper: off.clone(), live: off },
+            // 진입 시작·무효화 종료는 국장의 개장 대비 간격(+5분, +60분)을 09:30 개장에 옮긴 값이다.
+            times: Times {
+                judge_deadline: s("09:05"),
+                plan: s("09:10"),
+                entry_start: s("09:35"),
+                invalidation_until: s("10:30"),
+                force_close: s("15:45"),
+                day_close: s("16:00"),
+                midday_context: s("10:40"),
+                midday_deadline: s("11:25"),
+                midday_plan: s("11:30"),
+            },
+            mapping: Mapping {
+                up: inst("TQQQ", "ProShares UltraPro QQQ", &kr.up),
+                down: inst("SQQQ", "ProShares UltraPro Short QQQ", &kr.down),
+                sideways: inst("QQQ", "Invesco QQQ Trust", &kr.sideways),
+            },
+            index_code: s("QQQ"),
+            exchange: s("NASD"),
+            limit_offset_pct: 0.3,
+        }
+    }
+}
+
+impl Settings {
+    /// 그 시장 엔진이 쓰는 설정. 미장이면 시각·종목 매핑·엔진(투입금)을 `us` 값으로 바꾼다.
+    pub fn for_market(&self, market: Market) -> Settings {
+        let mut s = self.clone();
+        s.market = market;
+        if market == Market::Us {
+            s.times = self.us.times.clone();
+            s.mapping = self.us.mapping.clone();
+            s.engines = self.us.engines.clone();
+        }
+        s
+    }
+
+    pub fn engines_mut(&mut self, market: Market) -> &mut Engines {
+        match market {
+            Market::Kr => &mut self.engines,
+            Market::Us => &mut self.us.engines,
+        }
+    }
 }
 
 fn default_fee_rate() -> f64 {
@@ -164,10 +246,19 @@ fn default_three() -> u32 {
     3
 }
 
+fn kr_mapping() -> Mapping {
+    let s = |v: &str| v.to_string();
+    let open_entry = |code: &str, name: &str| Instrument { code: s(code), name: s(name), strategy: StrategyKind::OpenEntry };
+    Mapping {
+        up: open_entry("122630", "KODEX 레버리지"),
+        down: open_entry("252670", "KODEX 200선물인버스2X"),
+        sideways: Instrument { code: s("069500"), name: s("KODEX 200"), strategy: StrategyKind::RangeRevert { band_pct: 0.3 } },
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         let s = |v: &str| v.to_string();
-        let open_entry = |code: &str, name: &str| Instrument { code: s(code), name: s(name), strategy: StrategyKind::OpenEntry };
         Self {
             mode: TradingMode::Paper,
             daily_budget_krw: 0,
@@ -192,15 +283,7 @@ impl Default for Settings {
                 monthly_loss_pct: 8.0,
                 max_entries_per_day: 3,
             },
-            mapping: Mapping {
-                up: open_entry("122630", "KODEX 레버리지"),
-                down: open_entry("252670", "KODEX 200선물인버스2X"),
-                sideways: Instrument {
-                    code: s("069500"),
-                    name: s("KODEX 200"),
-                    strategy: StrategyKind::RangeRevert { band_pct: 0.3 },
-                },
-            },
+            mapping: kr_mapping(),
             context: ContextSettings { recent_days: 10, history_days: 60 },
             kis_min_interval_ms: default_kis_min_interval_ms(),
             kis_rate_limit_retries: default_three(),
@@ -209,6 +292,8 @@ impl Default for Settings {
             sell_fail_alert: default_three(),
             engines: Engines::default(),
             fee_rate: default_fee_rate(),
+            us: UsSettings::default(),
+            market: Market::Kr,
         }
     }
 }
@@ -269,6 +354,37 @@ mod tests {
         std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
         let s = load_settings(dir.path()).unwrap();
         assert_eq!((s.times.midday_context.as_str(), s.times.midday_deadline.as_str(), s.times.midday_plan.as_str()), ("12:00", "12:45", "12:50"));
+    }
+
+    #[test]
+    fn settings_without_us_section_load_us_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut().unwrap().remove("us");
+        std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
+        let s = load_settings(dir.path()).unwrap();
+        assert_eq!(s.us, UsSettings::default());
+        let t = &s.us.times;
+        assert_eq!(
+            [&t.judge_deadline, &t.plan, &t.entry_start, &t.invalidation_until, &t.midday_context, &t.midday_deadline, &t.midday_plan, &t.force_close, &t.day_close].map(String::as_str),
+            ["09:05", "09:10", "09:35", "10:30", "10:40", "11:25", "11:30", "15:45", "16:00"]
+        );
+        assert_eq!([s.us.mapping.up.code.as_str(), s.us.mapping.down.code.as_str(), s.us.mapping.sideways.code.as_str()], ["TQQQ", "SQQQ", "QQQ"]);
+        assert_eq!((s.us.limit_offset_pct, s.us.index_code.as_str(), s.us.exchange.as_str()), (0.3, "QQQ", "NASD"));
+        assert!(!s.us.engines.paper.enabled && !s.us.engines.live.enabled, "기존 사용자에게 미장 엔진이 저절로 켜지지 않는다");
+
+        v["us"] = serde_json::json!({ "times": 1 });
+        std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
+        assert!(load_settings(dir.path()).is_err(), "형식이 틀린 미장 설정은 기본값으로 덮지 않고 실패한다");
+    }
+
+    #[test]
+    fn for_market_projects_us_times_mapping_and_engines() {
+        let mut s = Settings::default();
+        s.us.engines.paper.daily_budget_krw = 1_000;
+        let us = s.for_market(Market::Us);
+        assert_eq!((us.market, &us.times, &us.mapping, &us.engines), (Market::Us, &s.us.times, &s.us.mapping, &s.us.engines));
+        assert_eq!(s.for_market(Market::Kr), s, "국장 설정은 그대로다");
     }
 
     #[test]
