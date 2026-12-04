@@ -4,6 +4,8 @@ export type ThemePref = "light" | "dark" | "system";
 
 const storageKey = "autotrade.theme";
 const changeEvent = "autotrade-themechange";
+const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
+let current: ThemePref = "system";
 
 export function loadTheme(): ThemePref {
   try {
@@ -14,11 +16,17 @@ export function loadTheme(): ThemePref {
   }
 }
 
-/** 시스템이면 속성을 지워 CSS의 prefers-color-scheme가 정하게 한다. */
-export function applyTheme(pref: ThemePref) {
-  if (pref === "system") delete document.documentElement.dataset.theme;
-  else document.documentElement.dataset.theme = pref;
+/** 시스템이어도 실제 테마를 data-theme에 넣는다. CSS는 이 속성만 보고 다크 색을 고른다. */
+function paint() {
+  document.documentElement.dataset.theme = current === "system" ? (systemDark.matches ? "dark" : "light") : current;
   window.dispatchEvent(new Event(changeEvent));
+}
+
+systemDark.addEventListener("change", () => { if (current === "system") paint(); });
+
+export function applyTheme(pref: ThemePref) {
+  current = pref;
+  paint();
 }
 
 export function saveTheme(pref: ThemePref) {
@@ -31,15 +39,8 @@ export function useThemeVersion() {
   const [version, setVersion] = useState(0);
   useEffect(() => {
     const bump = () => setVersion((v) => v + 1);
-    // 라이트·다크를 직접 고른 상태면 OS 외관이 바뀌어도 색이 그대로다.
-    const bumpIfSystem = () => { if (!document.documentElement.dataset.theme) bump(); };
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
     window.addEventListener(changeEvent, bump);
-    media.addEventListener("change", bumpIfSystem);
-    return () => {
-      window.removeEventListener(changeEvent, bump);
-      media.removeEventListener("change", bumpIfSystem);
-    };
+    return () => window.removeEventListener(changeEvent, bump);
   }, []);
   return version;
 }

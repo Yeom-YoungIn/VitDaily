@@ -95,55 +95,6 @@
   color-scheme: dark;
 }
 
-/* 시스템 테마(속성 없음)일 때만 OS 설정을 따른다. 위 블록과 값을 같이 고친다. */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme]) {
-    --background: #101317;
-    --surface: #1b1f25;
-    --primary: #3182f6;
-    --primary-text: #6ea8ff;
-    --primary-soft: #1e2f4a;
-    --text: #e9edf2;
-    --secondary: #9aa4b1;
-    --gain: #f25f6c;
-    --gain-text: #ff7b86;
-    --loss: #4c93f8;
-    --success: #3cc596;
-    --warning: #e0b25a;
-    --line: #2a3038;
-    --surface-sunken: #262b33;
-    --hover: #2c323b;
-    --tab-text: #a3acb8;
-    --primary-strong: #2a6fd6;
-  --primary-hover: #3a7fe4;
-    --gain-soft: #3a2226;
-    --gain-soft-hover: #47282d;
-    --success-soft: #1c3a31;
-    --warning-soft: #3d321c;
-    --chart-zero: #4e5763;
-    --chart-gain: #f2707b;
-    --chart-loss: #5f9cf8;
-    --blue-1: #4d83d6;
-    --blue-2: #3b67ad;
-    --blue-3: #2c4d82;
-    --tab-hover: #2c323b;
-    --info-text: #6ea8ff;
-    --info-soft: #1e2f4a;
-    --pill-warn-text: #e0b25a;
-    --pill-warn-soft: #3d321c;
-    --pill-error-text: #ff7b86;
-    --pill-error-soft: #3a2226;
-    --composition-light: #3b67ad;
-    --chip-hover: #2c323b;
-    --pill-success-soft: #1c3a31;
-    --market-tab-line: #2a3038;
-    --example-bg: #2c323b;
-    --example-text: #a3acb8;
-    --backdrop: rgb(0 0 0 / 60%);
-    color-scheme: dark;
-  }
-}
-
 body {
   margin: 0;
   min-inline-size: 0;
