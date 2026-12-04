@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use crate::broker::{Balance, Broker, Fill, Position, Rejected, Side};
+use crate::broker::{Balance, Broker, Fill, MinuteBars, Position, Rejected, Side};
 use crate::clock::{is_weekend, now_kst};
 use crate::config::TradingMode;
 use crate::strategy::Bar;
@@ -331,7 +331,7 @@ impl Broker for KisClient {
         parse_holiday(&v, date)
     }
 
-    async fn minute_bars(&self, code: &str) -> anyhow::Result<Vec<Bar>> {
+    async fn minute_bars(&self, code: &str) -> anyhow::Result<MinuteBars> {
         let now = now_kst();
         let q = [
             ("FID_COND_MRKT_DIV_CODE", "J".to_string()),
@@ -342,7 +342,7 @@ impl Broker for KisClient {
         ];
         let path = "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice";
         let (v, _) = self.get(self.base(), path, "FHKST03010200", &q, "").await?;
-        parse_minute_bars(&v, now.date_naive(), STOCK_KEYS)
+        Ok(MinuteBars { name: parse_item_name(&v), bars: parse_minute_bars(&v, now.date_naive(), STOCK_KEYS)? })
     }
 
     async fn index_minute_bars(&self) -> anyhow::Result<Vec<Bar>> {
@@ -589,6 +589,11 @@ pub(crate) fn parse_minute_bars(v: &Value, date: NaiveDate, keys: BarKeys) -> an
     Ok(bars.into_values().collect())
 }
 
+/// 종목 분봉 응답 output1의 종목명. 없으면 빈 값.
+pub(crate) fn parse_item_name(v: &Value) -> String {
+    v["output1"]["hts_kor_isnm"].as_str().unwrap_or_default().trim().to_string()
+}
+
 /// 업종 일봉의 오늘 행을 09:00 봉 하나로 만든다(시가 = 오늘 시가, 종가 = 현재 지수).
 pub(crate) fn parse_index_daily(v: &Value, date: NaiveDate) -> anyhow::Result<Bar> {
     check(v)?;
@@ -673,6 +678,7 @@ mod tests {
         let bars = parse_minute_bars(&fixture("minute_bars.json"), d("20220902"), STOCK_KEYS).unwrap();
         assert_eq!(bars.iter().map(|b| b.time).collect::<Vec<_>>(), [t("095900"), t("100000")], "전일 행 제외, 오름차순");
         assert_eq!((bars[1].open, bars[1].close, bars[1].volume), (92_400.0, 92_500.0, 1383));
+        assert_eq!(parse_item_name(&fixture("minute_bars.json")), "SK하이닉스");
         let idx = parse_minute_bars(&fixture("index_minute_bars.json"), d("20240129"), INDEX_KEYS).unwrap();
         assert_eq!(idx.last().unwrap().close, 833.56);
         let day = parse_index_daily(&fixture("index_daily.json"), d("20220509")).unwrap();

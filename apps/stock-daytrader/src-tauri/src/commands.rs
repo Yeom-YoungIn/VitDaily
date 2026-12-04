@@ -167,6 +167,7 @@ pub fn get_dashboard(mode: TradingMode, engines: State<Shared>) -> Result<Dashbo
         records: &records,
         live_day: live_day.as_ref(),
         balance: balance.as_ref(),
+        chart: chart.as_ref(),
         engine: &status,
         state: &state,
         now: snapshot,
@@ -175,6 +176,12 @@ pub fn get_dashboard(mode: TradingMode, engines: State<Shared>) -> Result<Dashbo
         last_error: last_error.as_deref(),
         shared_dir: &dir,
     }).map_err(err)?;
+    let mut today_view = build_today(&dir, &settings, &view, today);
+    if let (Some(i), Some(c)) = (today_view.as_mut().and_then(|t| t.instrument.as_mut()), chart.as_ref()) {
+        if i.name.is_empty() && i.code == c.code {
+            i.name.clone_from(&c.name);
+        }
+    }
     Ok(DashboardView {
         details,
         mode,
@@ -182,7 +189,7 @@ pub fn get_dashboard(mode: TradingMode, engines: State<Shared>) -> Result<Dashbo
         total_value_krw,
         month_return_pct,
         halted: state.halted,
-        today: build_today(&dir, &settings, &view, today),
+        today: today_view,
         days: dashboard_rows_from_journal(&records),
         last_error,
         chart,
