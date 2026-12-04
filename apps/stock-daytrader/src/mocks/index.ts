@@ -1,5 +1,5 @@
-import { kstDate, kstTime, shiftDate } from "../clock";
-import type { ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Mode, PlanStep, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
+import { kstDate, kstTime, marketDate, marketTime, shiftDate, shiftHm } from "../clock";
+import type { ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Market, Mode, PlanStep, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
 
 let settings: Settings = {
   mode: "Paper",
@@ -17,12 +17,117 @@ let settings: Settings = {
     per_trade_stop_pct: 1.5, daily_loss_pct: 2, invalidation_move_pct: 0.7,
     sideways_invalidation_pct: 1, monthly_loss_pct: 8, max_entries_per_day: 3,
   },
+  us: {
+    engines: { paper: { enabled: true, daily_budget_krw: 1_000 }, live: { enabled: false, daily_budget_krw: 500 } },
+    times: {
+      judge_deadline: "09:05", plan: "09:10", entry_start: "09:35", invalidation_until: "10:30",
+      force_close: "15:45", day_close: "16:00", midday_context: "10:40", midday_deadline: "11:25", midday_plan: "11:30",
+    },
+    index_code: "QQQ", exchange: "NASD", limit_offset_pct: 0.3,
+  },
 };
+/** 예시 환율(브라우저 예시 화면 전용) */
+const mockFx = 1385.2;
+/** 예시 화면은 미국 표준시(서머타임 아님) 기준으로 한국 시간을 보인다 */
+const mockShift = 840;
 
 const modes = ["Paper", "Live"] as const;
-const getConfig = (mode: Mode) => settings.engines[mode === "Paper" ? "paper" : "live"];
+const markets = ["Kr", "Us"] as const;
+const getConfig = (mode: Mode, market: Market = "Kr") => (market === "Us" ? settings.us.engines : settings.engines)[mode === "Paper" ? "paper" : "live"];
 const hasKeys = { Paper: true, Live: true };
-const stopped = { Paper: true, Live: false };
+const stopped: Record<string, boolean> = { "Kr/Paper": true, "Kr/Live": false, "Us/Paper": false, "Us/Live": false };
+
+const usInstruments = [
+  { name: "ProShares UltraPro QQQ", code: "TQQQ", price: 82.41 },
+  { name: "ProShares UltraPro Short QQQ", code: "SQQQ", price: 9.87 },
+  { name: "Invesco QQQ Trust", code: "QQQ", price: 521.3 },
+];
+
+function usTrades(mode: Mode, date = marketDate("Us")): TradeRow[] {
+  const row = (time: string, index: number, side: TradeRow["side"], qty: number, pnl: number | null = null): TradeRow => {
+    const { code, name, price } = usInstruments[index];
+    return { at: `${date}T${time}:00`, code, name, side, qty, price, amount: Math.round(price * qty * 100) / 100, realized_pnl: pnl, status: "체결" };
+  };
+  if (mode === "Live") return [];
+  return [row("11:31", 0, "Sell", 12, 18.36), row("09:35", 0, "Buy", 12)];
+}
+
+function usHoldings(mode: Mode): HoldingsView {
+  const positions = mode === "Paper" ? [{ code: "QQQ", name: "Invesco QQQ Trust", qty: 1, avg_price: 518.2, current_price: 521.3, eval_krw: 521.3 }] : [];
+  const cash_krw = mode === "Paper" ? 4_478.7 : 1_200;
+  return { positions, cash_krw, total_eval_krw: cash_krw + positions.reduce((sum, p) => sum + p.eval_krw, 0), fx_krw: mockFx };
+}
+
+function usSteps(): PlanStep[] {
+  const panel: NonNullable<PlanStep["judgments"]> = {
+    decision_label: "상승", share: 0.67,
+    models: [
+      { model_id: "Sonnet", regime: "up", confidence: 0.62, reasons: ["간밤 반도체 강세가 이어질 가능성이 커요.", "QQQ 프리마켓이 +0.6%예요."] },
+      { model_id: "Sol", regime: "sideways", confidence: 0.48, reasons: ["CPI 발표 전 관망세가 예상돼요."] },
+    ],
+  };
+  const step = (key: string, title: string, time: string, state: PlanStep["state"], judgments: PlanStep["judgments"] = null): PlanStep =>
+    ({ key, title, time, state, judgments, kst_time: shiftHm(time, mockShift) });
+  return [
+    step("judgment", "AI 시장 판단", "08:50", "Done", panel),
+    step("plan", "오늘 계획 확정", "09:10", "Done"),
+    step("trade", "장중 매매", "09:30", "Running"),
+    step("midday", "정오 재판단", "11:30", "Done", panel),
+    step("close", "전량 정리", "15:45", "Pending"),
+    step("journal", "일지·채점", "16:00", "Pending"),
+  ];
+}
+
+function usChart(): ChartView {
+  const [hh, mm] = marketTime("Us").split(":").map(Number);
+  const until = Math.min(Math.max(hh * 60 + mm, 10 * 60 + 30), 16 * 60);
+  const bars = Array.from({ length: until - (9 * 60 + 30) + 1 }, (_, i) => {
+    const close = Math.round((82.1 + Math.sin(i / 20) * 0.6 + i * 0.002) * 100) / 100;
+    const m = 9 * 60 + 30 + i;
+    const time = `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}:00`;
+    return { time, open: close, high: close + 0.05, low: close - 0.05, close, volume: 10_000 };
+  });
+  return {
+    code: "TQQQ", name: "ProShares UltraPro QQQ", updated_at: bars[bars.length - 1].time, bars,
+    lines: [{ label: "손절선", price: 80.94 }],
+    fills: [{ side: "Buy", code: "TQQQ", qty: 12, price: 82.17, time: "09:35:00" }],
+  };
+}
+
+async function usDashboard(mode: Mode): Promise<DashboardView> {
+  const date = marketDate("Us");
+  const fills = usTrades(mode, date);
+  const hourly = Array.from({ length: 8 }, (_, i) => ({ hour: 9 + i, buy: 0, sell: 0 }));
+  for (const row of fills) hourly[Number(row.at.slice(11, 13)) - 9][row.side === "Buy" ? "buy" : "sell"] += row.amount;
+  const buys = fills.filter((row) => row.side === "Buy");
+  const sells = fills.filter((row) => row.side === "Sell");
+  const daily_pnl = [12.4, -6.1, 0, 21.8, 9.3, -14.2, 18.36]
+    .map((pnl, i, all) => ({ date: shiftDate(date, (i - all.length + 1) * 2), pnl, no_trade: pnl === 0 ? "투입금이 1주 가격보다 작음" : null }));
+  const enabled = getConfig(mode, "Us").enabled;
+  const { cash_krw, total_eval_krw } = usHoldings(mode);
+  const today_realized = sells.reduce((sum, row) => sum + (row.realized_pnl ?? 0), 0);
+  const month_pnl = daily_pnl.reduce((sum, day) => sum + day.pnl, 0);
+  return {
+    mode, running_mode: enabled ? mode : null, halted: false, last_error: null, days: [], chart: enabled ? usChart() : null,
+    total_value_krw: enabled ? total_eval_krw : null, month_return_pct: month_pnl / total_eval_krw * 100,
+    fx_krw: enabled ? mockFx : undefined, kst_offset_minutes: mockShift,
+    today: {
+      date, status: "보유 중", can_resume: false, resume_block: null, unrealized_pct: 0.29, afternoon: "오전 계획 유지(오전과 같은 장 유형)",
+      decision: { Trade: { regime: "up", share: 0.67, voters: ["Sonnet", "Opus"] } },
+      instrument: { code: "TQQQ", name: "ProShares UltraPro QQQ", strategy: "OpenEntry" },
+      reasons: ["간밤 반도체 강세가 이어질 가능성이 커요."],
+    },
+    metrics: {
+      total_eval: enabled ? total_eval_krw : null, total_eval_delta: enabled ? month_pnl : null, month_return_pct: month_pnl / total_eval_krw * 100, month_pnl,
+      today_realized, today_realized_pct: today_realized / getConfig(mode, "Us").daily_budget_krw * 100,
+      cash: enabled ? cash_krw : null, cash_ratio: enabled ? cash_krw / total_eval_krw * 100 : null,
+    },
+    daily_pnl, plan_steps: usSteps(),
+    today_trades: { buy_count: buys.length, sell_count: sells.length, buy_amount: buys.reduce((a, r) => a + r.amount, 0), sell_amount: sells.reduce((a, r) => a + r.amount, 0), hourly },
+    recent_trades: fills.slice(0, 4),
+    connection: { system_ok: true, broker_ok: enabled ? true : null, detail: null },
+  };
+}
 
 const instruments = [
   { name: "삼성전자", code: "005930", price: 75_000 },
@@ -83,6 +188,19 @@ function events(mode: Mode): SystemEvent[] {
   ];
 }
 
+function usEvents(mode: Mode): SystemEvent[] {
+  const prefix = mode === "Paper" ? "[미장 모의]" : "[미장 실전]";
+  const event = (time: string, level: EventLevel, service: string, message: string, detail: string | null = null): SystemEvent =>
+    ({ at: `${marketDate("Us")}T${time}-05:00`, level, service, message: `${prefix} ${message}`, detail });
+  return [
+    event("11:30:03", "INFO", "Strategy Engine", "정오 재판단", "오전 계획 유지(오전과 같은 장 유형)"),
+    event("09:35:12", "INFO", "Order Worker", "주문 체결", "TQQQ 12주 @ $82.17"),
+    event("09:35:02", "INFO", "Order Worker", "주문 접수", "지정가 $82.42 (현재가 +0.3%)"),
+    event("09:10:04", "INFO", "Strategy Engine", "오늘 계획: Up (득표 67%) → TQQQ OpenEntry, 투입금 1000"),
+    event("08:50:01", "INFO", "Trading Engine", "거래 엔진 시작"),
+  ];
+}
+
 function counts(events: SystemEvent[]): EventCounts {
   return {
     info: events.filter(({ level }) => level === "INFO").length,
@@ -102,7 +220,7 @@ function steps(mode: Mode): PlanStep[] {
   return [
     { key: "judgment", title: "AI 시장 판단", time: "08:20", state: "Done", judgments: panel },
     { key: "plan", title: "오늘 계획 확정", time: "08:50", state: "Done", judgments: null },
-    { key: "trade", title: "장중 매매", time: "09:00", state: stopped[mode] ? "Stopped" : "Running", judgments: null },
+    { key: "trade", title: "장중 매매", time: "09:00", state: stopped[`Kr/${mode}`] ? "Stopped" : "Running", judgments: null },
     { key: "midday", title: "정오 재판단", time: "12:50", state: "Done", judgments: panel },
     { key: "close", title: "전량 정리", time: "15:15", state: "Pending", judgments: null },
     { key: "journal", title: "일지·채점", time: "15:30", state: "Pending", judgments: null },
@@ -112,20 +230,24 @@ function steps(mode: Mode): PlanStep[] {
 function chart(): ChartView {
   const [hh, mm] = kstTime().split(":").map(Number);
   const until = Math.min(Math.max(hh * 60 + mm, 9 * 60 + 30), 15 * 60 + 30);
+  const price = (i: number) => Math.round((84_135 + Math.sin(i / 18) * 180 - i * 0.4) / 5) * 5;
+  const at = (i: number) => `${String(9 + Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00`;
   const bars = Array.from({ length: until - 9 * 60 + 1 }, (_, i) => {
-    const close = Math.round((84_135 + Math.sin(i / 18) * 180 - i * 0.4) / 5) * 5;
-    const time = `${String(9 + Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00`;
-    return { time, open: close, high: close + 10, low: close - 10, close, volume: 1_000 };
+    const open = i ? price(i - 1) : 84_135;
+    const close = price(i);
+    return { time: at(i), open, high: Math.max(open, close) + 10, low: Math.min(open, close) - 10, close, volume: 800 + (i * 37) % 900 };
   });
+  const fill = (side: "Buy" | "Sell", i: number) => ({ side, code: "069500", qty: 12, price: price(i), time: at(i) });
   return {
     code: "069500", name: "KODEX 200", updated_at: bars[bars.length - 1].time, bars,
-    lines: [{ label: "매수 기준", price: 83_882.6 }, { label: "매도 기준", price: 84_135 }],
-    fills: [],
+    lines: [{ label: "매수 기준", price: 83_882.6 }, { label: "매도 기준", price: 84_135 }, { label: "손절선", price: 83_700 }],
+    fills: [fill("Buy", 25), fill("Sell", 55)].filter((f) => f.time <= bars[bars.length - 1].time),
   };
 }
 
 export const mockApi = {
-  async getDashboard(mode: Mode): Promise<DashboardView> {
+  async getDashboard(market: Market, mode: Mode): Promise<DashboardView> {
+    if (market === "Us") return usDashboard(mode);
     const date = kstDate();
     const fills = trades(mode, date);
     const today_trades: TodayTradesView = {
@@ -155,7 +277,7 @@ export const mockApi = {
       mode, running_mode: enabled ? mode : null, halted: false, last_error: null, days: [], chart: enabled ? chart() : null,
       total_value_krw: enabled ? total_eval_krw : null, month_return_pct,
       today: {
-        date, status: stopped[mode] ? "종료(사용자 중지)" : "대기", can_resume: enabled && stopped[mode] && mode === "Paper",
+        date, status: stopped[`Kr/${mode}`] ? "종료(사용자 중지)" : "대기", can_resume: enabled && stopped[`Kr/${mode}`] && mode === "Paper",
         resume_block: null, unrealized_pct: null, afternoon: "오전 계획 유지",
         decision: { Trade: { regime: "sideways", share: 0.75, voters: ["Sonnet", "Opus", "Astra"] } },
         instrument: { code: "069500", name: "KODEX 200", strategy: { RangeRevert: { band_pct: 0.3 } } },
@@ -170,19 +292,20 @@ export const mockApi = {
       connection: { system_ok: true, broker_ok: enabled ? true : null, detail: null },
     };
   },
-  async getTrades(mode: Mode, from: string, to: string) {
-    return [kstDate(), shiftDate(kstDate(), -1), shiftDate(kstDate(), -2)]
-      .filter((date) => from <= date && date <= to).flatMap((date) => trades(mode, date));
+  async getTrades(market: Market, mode: Mode, from: string, to: string) {
+    const today = marketDate(market);
+    return [today, shiftDate(today, -1), shiftDate(today, -2)]
+      .filter((date) => from <= date && date <= to).flatMap((date) => market === "Us" ? usTrades(mode, date) : trades(mode, date));
   },
-  async getHoldings(mode: Mode) {
-    if (!getConfig(mode).enabled) throw new Error("엔진 꺼짐");
-    return holdings(mode);
+  async getHoldings(market: Market, mode: Mode) {
+    if (!getConfig(mode, market).enabled) throw new Error("엔진 꺼짐");
+    return market === "Us" ? usHoldings(mode) : holdings(mode);
   },
-  async getSystemLog(mode: Mode, from: string, to: string, level?: EventLevel, service?: string, search?: string): Promise<SystemLogView> {
-    const today = events(mode);
+  async getSystemLog(market: Market, mode: Mode, from: string, to: string, level?: EventLevel, service?: string, search?: string): Promise<SystemLogView> {
+    const today = market === "Us" ? usEvents(mode) : events(mode);
     const inRange = today.filter(({ at }) => from <= at.slice(0, 10) && at.slice(0, 10) <= to);
     const term = search?.trim().toLowerCase();
-    const enabled = getConfig(mode).enabled;
+    const enabled = getConfig(mode, market).enabled;
     return {
       events: inRange.filter((v) => (!level || v.level === level) && (!service || v.service === service)
         && (!term || `${v.message} ${v.detail ?? ""} ${v.service}`.toLowerCase().includes(term))),
@@ -198,36 +321,39 @@ export const mockApi = {
     };
   },
   async getEngines(): Promise<EngineInfo[]> {
-    return modes.map((mode) => {
-      const { enabled } = getConfig(mode);
-      return { mode, enabled, status: enabled ? "Running" : "Off", has_keys: hasKeys[mode] };
-    });
+    return markets.flatMap((market) => modes.map((mode) => {
+      const { enabled } = getConfig(mode, market);
+      return { market, mode, enabled, status: enabled ? "Running" : "Off", has_keys: hasKeys[mode] } as EngineInfo;
+    }));
   },
-  async setEngineEnabled(mode: Mode, enabled: boolean, confirmed: boolean) {
+  async setEngineEnabled(market: Market, mode: Mode, enabled: boolean, confirmed: boolean) {
     if (mode === "Live" && enabled && !confirmed) throw new Error("확인 필요");
-    getConfig(mode).enabled = enabled;
+    getConfig(mode, market).enabled = enabled;
     return null;
   },
   async getSettings() { return structuredClone(settings); },
   async saveSettings(next: Settings) {
-    const { paper, live } = settings.engines;
+    const kr = { paper: settings.engines.paper.enabled, live: settings.engines.live.enabled };
+    const us = { paper: settings.us.engines.paper.enabled, live: settings.us.engines.live.enabled };
     settings = structuredClone(next);
-    settings.engines.paper.enabled = paper.enabled;
-    settings.engines.live.enabled = live.enabled;
+    settings.engines.paper.enabled = kr.paper;
+    settings.engines.live.enabled = kr.live;
+    settings.us.engines.paper.enabled = us.paper;
+    settings.us.engines.live.enabled = us.live;
   },
   async saveKisCredentials(mode: Mode, key: string, secret: string, account: string) {
     if (!key.trim() || !secret.trim() || !/^\d{8}-\d{2}$/.test(account)) throw new Error("키와 계좌번호(12345678-01)를 확인해 주세요");
     hasKeys[mode] = true;
   },
-  async stopToday(mode: Mode) {
-    if (!getConfig(mode).enabled) throw new Error("엔진 꺼짐");
-    stopped[mode] = true;
+  async stopToday(market: Market, mode: Mode) {
+    if (!getConfig(mode, market).enabled) throw new Error("엔진 꺼짐");
+    stopped[`${market}/${mode}`] = true;
   },
-  async resumeTrading(_mode: Mode) {},
-  async resumeTradingNow(mode: Mode) {
+  async resumeTrading(_market: Market, _mode: Mode) {},
+  async resumeTradingNow(market: Market, mode: Mode) {
     if (mode !== "Paper") throw new Error("실전 모드에서는 사용할 수 없습니다");
-    if (!getConfig(mode).enabled || !stopped[mode]) throw new Error("거래를 재개할 수 없습니다");
-    stopped[mode] = false;
+    if (!getConfig(mode, market).enabled || !stopped[`${market}/${mode}`]) throw new Error("거래를 재개할 수 없습니다");
+    stopped[`${market}/${mode}`] = false;
     return "오늘 거래를 재개했습니다";
   },
 };

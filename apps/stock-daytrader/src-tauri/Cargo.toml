@@ -26,6 +26,7 @@ dirs = "6"
 reqwest = { version = "0.12", features = ["json"] }
 keyring = { version = "3", features = ["apple-native"] }
 tokio = { version = "1", features = ["time", "sync", "macros", "rt"] }
+chrono-tz = "0.10.4"
 
 [dev-dependencies]
 tempfile = "3"

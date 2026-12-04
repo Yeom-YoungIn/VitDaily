@@ -8,15 +8,9 @@
   grid-template-areas: "minute minute minute" "pnl pnl plan" "today recent recent";
 }
 .dashboard-minute { grid-area: minute; display: flex; flex-direction: column; }
-.dashboard-minute-chart { margin-block-start: 12px; }
-.minute-price { fill: none; stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
-.minute-gain { stroke: var(--gain); }
-.minute-loss { stroke: var(--loss); }
-.minute-neutral { stroke: var(--secondary); }
-.minute-threshold line { stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; }
-.minute-buy line { stroke: var(--gain); }
-.minute-sell line { stroke: var(--loss); }
-.minute-stop line { stroke: var(--secondary); }
+.minute-summary { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
+.minute-summary > div:first-child { display: flex; flex-direction: column; }
+.minute-canvas { block-size: 300px; margin-block-start: 12px; }
 .dashboard-plan { grid-area: plan; }
 .dashboard-pnl { grid-area: pnl; }
 .dashboard-today { grid-area: today; }

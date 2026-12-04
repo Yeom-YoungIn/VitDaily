@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { errorText } from "../api";
-import { kstDate, shiftDate } from "../clock";
+import { marketDate, shiftDate } from "../clock";
+import { useMarket } from "../market";
+import type { Market } from "../types";
 
 export type DateRange = { from: string; to: string };
 
-export function todayRange(): DateRange {
-  const today = kstDate();
+export function todayRange(market: Market): DateRange {
+  const today = marketDate(market);
   return { from: today, to: today };
 }
 
@@ -64,6 +66,7 @@ export function Glyph({ name }: { name: "down" | "left" | "right" | "download" |
 
 export function RangeField({ range, onChange }: { range: DateRange; onChange: (range: DateRange) => void }) {
   const popup = useRef<HTMLDetailsElement>(null);
+  const { market } = useMarket();
   const [draft, setDraft] = useState(range);
   const valid = draft.from && draft.to && draft.from <= draft.to;
 
@@ -87,9 +90,9 @@ export function RangeField({ range, onChange }: { range: DateRange; onChange: (r
       </summary>
       <div className="screen-range-popover">
         <div className="screen-presets">
-          <button type="button" onClick={() => apply(todayRange())}>오늘</button>
-          <button type="button" onClick={() => { const to = kstDate(); apply({ from: shiftDate(to, -6), to }); }}>최근 7일</button>
-          <button type="button" onClick={() => { const to = kstDate(); apply({ from: shiftDate(to, -29), to }); }}>최근 30일</button>
+          <button type="button" onClick={() => apply(todayRange(market))}>오늘</button>
+          <button type="button" onClick={() => { const to = marketDate(market); apply({ from: shiftDate(to, -6), to }); }}>최근 7일</button>
+          <button type="button" onClick={() => { const to = marketDate(market); apply({ from: shiftDate(to, -29), to }); }}>최근 30일</button>
         </div>
         <label>시작일<input type="date" className="screen-field" value={draft.from} max={draft.to || undefined} onChange={(event) => setDraft({ ...draft, from: event.target.value })} /></label>
         <label>종료일<input type="date" className="screen-field" value={draft.to} min={draft.from || undefined} onChange={(event) => setDraft({ ...draft, to: event.target.value })} /></label>

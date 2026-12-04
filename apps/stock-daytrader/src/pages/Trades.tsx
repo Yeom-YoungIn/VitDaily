@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { api } from "../api";
-import { kstDate } from "../clock";
+import { marketDate } from "../clock";
+import { useMarket } from "../market";
 import { Card } from "../components/common/Card";
 import { StatCard } from "../components/common/StatCard";
-import type { Mode, TradeRow } from "../types";
-import { downloadText, formatAt, Glyph, InstrumentLabel, number, RangeField, SearchField, signedWon, TableMessage, todayRange, tone, useScreenData, won } from "./screenControls";
+import type { Market, Mode, TradeRow } from "../types";
+import { downloadText, formatAt, Glyph, InstrumentLabel, number, RangeField, SearchField, TableMessage, todayRange, tone, useScreenData } from "./screenControls";
 import "./screens.css";
 
 const PAGE_SIZE = 20;
@@ -27,18 +28,19 @@ function exportTrades(rows: TradeRow[], from: string, to: string) {
   downloadText(`거래내역_${from}_${to}.csv`, "text/csv;charset=utf-8", `\uFEFF${[heading.join(","), ...lines].join("\r\n")}`);
 }
 
-export default function Trades({ mode }: { mode: Mode }) {
-  const [range, setRange] = useState(todayRange);
+export default function Trades({ market, mode }: { market: Market; mode: Mode }) {
+  const { money: won, signedMoney: signedWon } = useMarket();
+  const [range, setRange] = useState(() => todayRange(market));
   const [side, setSide] = useState("");
   const [status, setStatus] = useState("");
   const [text, setText] = useState("");
   const [page, setPage] = useState(1);
-  const today = kstDate();
+  const today = marketDate(market);
   const todayOnly = range.from === today && range.to === today;
-  const recent = useScreenData(`${mode}/${today}`, () => api.getTrades(mode, today, today), REFRESH_MS);
-  const history = useScreenData(`${mode}/${range.from}/${range.to}`, async () => {
+  const recent = useScreenData(`${market}/${mode}/${today}`, () => api.getTrades(market, mode, today, today), REFRESH_MS);
+  const history = useScreenData(`${market}/${mode}/${range.from}/${range.to}`, async () => {
     if (todayOnly) return [];
-    return api.getTrades(mode, range.from, range.to);
+    return api.getTrades(market, mode, range.from, range.to);
   }, todayOnly ? undefined : REFRESH_MS);
   const { data, error } = todayOnly ? recent : history;
   const current = recent.data;
@@ -56,7 +58,7 @@ export default function Trades({ mode }: { mode: Mode }) {
   const shownPage = Math.min(page, pageCount);
 
   function reset() {
-    setRange(todayRange());
+    setRange(todayRange(market));
     setSide("");
     setStatus("");
     setText("");

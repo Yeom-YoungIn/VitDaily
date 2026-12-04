@@ -1,29 +1,35 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::Serialize;
 use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::config::{self, TradingMode};
+use crate::config::{self, Market, TradingMode};
 use crate::broker::Broker;
 use crate::events::Level;
 use crate::kis::KisClient;
+use crate::kis_us::KisUs;
 use crate::runtime::{self, ContextWrite, Request, RuntimeView};
-use crate::storage::{data_dir, engine_dir, engine_dir_in};
+use crate::storage::{data_dir, engine_dir, engine_dir_in, market_dir_in};
+
+/// 엔진 하나 = 시장 × 모드
+pub type EngineKey = (Market, TradingMode);
 
 tokio::task_local! {
     /// 엔진 태스크 안에서 찍히는 로그의 접두어
     static ENGINE: &'static str;
 }
 
-pub fn prefix(mode: TradingMode) -> &'static str {
-    match mode {
-        TradingMode::Paper => "[모의]",
-        TradingMode::Live => "[실전]",
+pub fn prefix((market, mode): EngineKey) -> &'static str {
+    match (market, mode) {
+        (Market::Kr, TradingMode::Paper) => "[모의]",
+        (Market::Kr, TradingMode::Live) => "[실전]",
+        (Market::Us, TradingMode::Paper) => "[미장 모의]",
+        (Market::Us, TradingMode::Live) => "[미장 실전]",
     }
 }
 
@@ -33,12 +39,12 @@ pub fn log_prefix() -> &'static str {
 }
 
 /// 엔진 알림. 본문과 로그 모두 `[모의]`/`[실전]`으로 시작한다.
-pub fn notify(app: &AppHandle, mode: TradingMode, msg: &str) {
-    ENGINE.sync_scope(prefix(mode), || {
+pub fn notify(app: &AppHandle, key: EngineKey, msg: &str) {
+    ENGINE.sync_scope(prefix(key), || {
         log::warn!("notify: {msg}");
-        runtime::record_event(&engine_dir(mode), Level::Info, "Trading Engine", "알림", Some(msg.into()));
+        runtime::record_event(&engine_dir(key.0, key.1), Level::Info, "Trading Engine", "알림", Some(msg.into()));
     });
-    let body = format!("{} {msg}", prefix(mode));
+    let body = format!("{} {msg}", prefix(key));
     if let Err(e) = app.notification().builder().title("Stock Daytrader").body(body).show() {
         log::error!("notification failed: {e}");
     }
@@ -63,67 +69,70 @@ pub struct EngineHandle {
 
 #[derive(Default)]
 pub struct EngineManager {
-    pub handles: HashMap<TradingMode, EngineHandle>,
+    pub handles: HashMap<EngineKey, EngineHandle>,
+    /// 모드별 KIS 클라이언트. 같은 앱 키를 쓰는 국장·미장 엔진이 토큰 캐시와 호출 간격을 같이 쓴다.
+    /// 쓰는 엔진이 모두 끝나면 사라지고, 다음 시작 때 키체인에서 다시 만든다.
+    pub kis: HashMap<TradingMode, Weak<KisClient>>,
 }
 
 /// `app.manage`로 두는 공유 관리자
 pub type Shared = Arc<Mutex<EngineManager>>;
 
 impl EngineManager {
-    pub fn status(&self, mode: TradingMode) -> EngineStatus {
-        self.handles.get(&mode).map_or(EngineStatus::Off, |h| h.status.clone())
+    pub fn status(&self, key: EngineKey) -> EngineStatus {
+        self.handles.get(&key).map_or(EngineStatus::Off, |h| h.status.clone())
     }
 
-    /// 실행 중인 엔진 중 실전 우선. 컨텍스트 파일은 기준 엔진만 쓴다.
-    pub fn is_base(&self, mode: TradingMode) -> bool {
-        let running = |m| self.status(m) == EngineStatus::Running;
+    /// 같은 시장에서 실행 중인 엔진 중 실전 우선. 컨텍스트 파일은 시장마다 기준 엔진만 쓴다.
+    pub fn is_base(&self, (market, mode): EngineKey) -> bool {
+        let running = |m| self.status((market, m)) == EngineStatus::Running;
         running(mode) && (mode == TradingMode::Live || !running(TradingMode::Live))
     }
 
     /// 컨텍스트 파일 작성자. latest.json은 기준 엔진이, midday.json은 쓸 자격이 있는 실행 중 엔진 중 실전 우선으로 쓴다.
     /// 정오 파일은 자격(정오 재판단 대상)이 있는 엔진만 묻는다. 상대 자격은 그 엔진 화면 상태로 본다.
-    pub fn may_write(&self, mode: TradingMode, kind: ContextWrite) -> bool {
+    pub fn may_write(&self, (market, mode): EngineKey, kind: ContextWrite) -> bool {
         match kind {
-            ContextWrite::Latest => self.is_base(mode),
+            ContextWrite::Latest => self.is_base((market, mode)),
             ContextWrite::Midday => {
-                let running = |m| self.status(m) == EngineStatus::Running;
-                let live_writes = || running(TradingMode::Live) && self.handles[&TradingMode::Live].view.lock().unwrap().midday_eligible;
+                let running = |m| self.status((market, m)) == EngineStatus::Running;
+                let live_writes = || running(TradingMode::Live) && self.handles[&(market, TradingMode::Live)].view.lock().unwrap().midday_eligible;
                 running(mode) && (mode == TradingMode::Live || !live_writes())
             }
         }
     }
 
-    pub fn handle(&self, mode: TradingMode) -> Option<EngineHandle> {
-        self.handles.get(&mode).cloned()
+    pub fn handle(&self, key: EngineKey) -> Option<EngineHandle> {
+        self.handles.get(&key).cloned()
     }
 
     /// 그 엔진에만 요청을 보낸다.
-    pub fn send(&self, mode: TradingMode, r: Request) -> Result<(), String> {
+    pub fn send(&self, key: EngineKey, r: Request) -> Result<(), String> {
         let not_running = || "자동매매가 실행 중이 아닙니다".to_string();
-        self.handles.get(&mode).ok_or_else(not_running)?.requests.send(r).map_err(|_| not_running())
+        self.handles.get(&key).ok_or_else(not_running)?.requests.send(r).map_err(|_| not_running())
     }
 }
 
 /// `launch`가 브로커를 만들고 연결을 확인한 뒤 런타임 future를 돌려준다. 실패하면 그 엔진만 `Failed`로 둔다.
-pub async fn start<F, L, Fut>(shared: &Shared, mode: TradingMode, launch: F) -> Result<(), String>
+pub async fn start<F, L, Fut>(shared: &Shared, key: EngineKey, launch: F) -> Result<(), String>
 where
     F: FnOnce(Arc<Mutex<RuntimeView>>, mpsc::UnboundedReceiver<Request>) -> L,
     L: Future<Output = anyhow::Result<Fut>>,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let (tx, rx) = mpsc::unbounded_channel();
-    let view = Arc::new(Mutex::new(RuntimeView { mode: Some(mode), ..Default::default() }));
+    let view = Arc::new(Mutex::new(RuntimeView { mode: Some(key.1), ..Default::default() }));
     {
         let mut m = shared.lock().unwrap();
-        match m.status(mode) {
+        match m.status(key) {
             EngineStatus::Running | EngineStatus::Starting => return Ok(()),
             EngineStatus::Stopping => return Err("보유분을 정리하며 끄는 중입니다. 끝난 뒤 다시 켜세요".into()),
             EngineStatus::Off | EngineStatus::Failed(_) => {}
         }
-        m.handles.insert(mode, EngineHandle { view: view.clone(), requests: tx, status: EngineStatus::Starting });
+        m.handles.insert(key, EngineHandle { view: view.clone(), requests: tx, status: EngineStatus::Starting });
     }
     let set = |status| {
-        if let Some(h) = shared.lock().unwrap().handles.get_mut(&mode) {
+        if let Some(h) = shared.lock().unwrap().handles.get_mut(&key) {
             h.status = status;
         }
     };
@@ -139,7 +148,7 @@ where
     {
         // 시작하는 사이 끄기가 들어왔으면 Stopping을 덮지 않는다.
         let mut m = shared.lock().unwrap();
-        if let Some(h) = m.handles.get_mut(&mode).filter(|h| h.status == EngineStatus::Starting) {
+        if let Some(h) = m.handles.get_mut(&key).filter(|h| h.status == EngineStatus::Starting) {
             h.status = EngineStatus::Running;
         }
     }
@@ -150,17 +159,17 @@ where
             Ok(()) => EngineStatus::Off,
             Err(e) => EngineStatus::Failed(format!("엔진이 비정상 종료됨: {e}")),
         };
-        log::warn!("{} 엔진 종료: {end:?}", prefix(mode));
-        if let Some(h) = shared.lock().unwrap().handles.get_mut(&mode) {
+        log::warn!("{} 엔진 종료: {end:?}", prefix(key));
+        if let Some(h) = shared.lock().unwrap().handles.get_mut(&key) {
             h.status = end;
         }
     });
     Ok(())
 }
 
-fn persist_enabled(dir: &Path, mode: TradingMode, enabled: bool) -> Result<(), String> {
+fn persist_enabled(dir: &Path, (market, mode): EngineKey, enabled: bool) -> Result<(), String> {
     let saved = config::load_settings(dir).and_then(|mut s| {
-        s.engines.get_mut(mode).enabled = enabled;
+        s.engines_mut(market).get_mut(mode).enabled = enabled;
         config::save_settings(dir, &s)
     });
     saved.map_err(|e| format!("설정을 저장하지 못했습니다(앱을 다시 켜면 이전 상태로 돌아갑니다): {e:#}"))
@@ -173,12 +182,12 @@ fn ran_today(edir: &Path, today: chrono::NaiveDate) -> bool {
 
 /// 켜기는 시작에 성공해 Running일 때만, 끄기는 바로 settings.json에 반영한다. 끌 때 남은 보유분 경고를 돌려준다.
 /// `dir`은 설정 폴더이고 엔진 폴더는 그 아래 모드별 폴더다.
-/// `now`는 KST 현재 시각(테스트에서 주입).
+/// `now`는 그 시장 현지 현재 시각(테스트에서 주입).
 #[allow(clippy::too_many_arguments)]
 pub async fn set_enabled<F, L, Fut>(
     shared: &Shared,
     dir: &Path,
-    mode: TradingMode,
+    key: EngineKey,
     enabled: bool,
     confirmed: bool,
     now: chrono::DateTime<chrono::FixedOffset>,
@@ -190,27 +199,28 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     if enabled {
+        let (market, mode) = key;
         if mode == TradingMode::Live && !confirmed {
             return Err("확인 필요".into());
         }
-        let status = shared.lock().unwrap().status(mode);
+        let status = shared.lock().unwrap().status(key);
         // 장 마감 뒤에 시작한 실행은 오늘 마감 처리를 하지 않으므로 오늘 기록을 덮지 않는다. 마감 시각을 모르면 막는 쪽으로 본다.
-        let before_close = config::load_settings(dir).ok().and_then(|s| crate::clock::parse_hm(&s.times.day_close).ok()).is_none_or(|close| now.time() < close);
-        if before_close && !matches!(status, EngineStatus::Running | EngineStatus::Starting) && ran_today(&engine_dir_in(dir, mode), now.date_naive()) {
+        let before_close = config::load_settings(dir).ok().and_then(|s| crate::clock::parse_hm(&s.for_market(market).times.day_close).ok()).is_none_or(|close| now.time() < close);
+        if before_close && !matches!(status, EngineStatus::Running | EngineStatus::Starting) && ran_today(&engine_dir_in(dir, market, mode), now.date_naive()) {
             return Err("오늘 이미 중지된 엔진입니다. 다음 거래일부터 다시 켤 수 있습니다".into());
         }
-        start(shared, mode, launch).await?;
+        start(shared, key, launch).await?;
         // 시작하는 사이 끄기가 들어왔으면(Stopping) 켜짐을 저장하지 않는다.
-        if shared.lock().unwrap().status(mode) != EngineStatus::Running {
+        if shared.lock().unwrap().status(key) != EngineStatus::Running {
             return Ok(None);
         }
-        return Ok(persist_enabled(dir, mode, true).err());
+        return Ok(persist_enabled(dir, key, true).err());
     }
     // 저장이 실패해도 끄기는 진행한다(실제 주문을 멈추는 쪽이 우선).
-    let saved = persist_enabled(dir, mode, false).err();
+    let saved = persist_enabled(dir, key, false).err();
     let requests = {
         let mut m = shared.lock().unwrap();
-        match m.handles.get_mut(&mode) {
+        match m.handles.get_mut(&key) {
             Some(h) if matches!(h.status, EngineStatus::Running | EngineStatus::Starting) => {
                 h.status = EngineStatus::Stopping;
                 Some(h.requests.clone())
@@ -229,34 +239,58 @@ where
     Ok((!joined.is_empty()).then(|| joined.join("\n")))
 }
 
+/// 같은 모드의 실행 중 엔진이 쓰는 KIS 클라이언트를 돌려주고, 없으면 `build`로 만들어 등록한다.
+fn shared_client(shared: &Shared, mode: TradingMode, build: impl FnOnce() -> anyhow::Result<KisClient>) -> anyhow::Result<Arc<KisClient>> {
+    let mut m = shared.lock().unwrap();
+    if let Some(c) = m.kis.get(&mode).and_then(Weak::upgrade) {
+        return Ok(c);
+    }
+    let c = Arc::new(build()?);
+    m.kis.insert(mode, Arc::downgrade(&c));
+    Ok(c)
+}
+
+type EngineRun = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
 /// 실제 KIS 런타임. 키가 없거나 설정을 못 읽거나 KIS 인증에 실패하면 알리고 Err.
 pub async fn launch_kis(
     app: AppHandle,
     shared: Shared,
-    mode: TradingMode,
+    key: EngineKey,
     view: Arc<Mutex<RuntimeView>>,
     rx: mpsc::UnboundedReceiver<Request>,
-) -> anyhow::Result<impl Future<Output = ()> + Send + 'static> {
+) -> anyhow::Result<EngineRun> {
+    let (market, mode) = key;
     let dir = data_dir();
-    let edir = engine_dir(mode);
-    let built = config::load_settings(&dir).and_then(|s| {
-        use std::time::Duration;
-        KisClient::from_keyring(mode, &edir, Duration::from_millis(s.kis_min_interval_ms), s.kis_rate_limit_retries, Duration::from_millis(s.kis_rate_limit_backoff_ms))
-    });
+    let edir = engine_dir(market, mode);
     let fail = |e: &anyhow::Error| {
         runtime::record_event(&edir, Level::Error, "Broker API", "KIS 초기 연결 실패", Some(format!("{e:#}")));
-        notify(&app, mode, &format!("자동매매가 시작되지 않았습니다(설정 또는 KIS 자격증명 확인): {e:#}"));
+        notify(&app, key, &format!("자동매매가 시작되지 않았습니다(설정 또는 KIS 자격증명 확인): {e:#}"));
     };
-    let kis = built.inspect_err(fail)?;
-    ENGINE.scope(prefix(mode), kis.check_connection()).await.inspect_err(fail)?;
+    let settings = config::load_settings(&dir).inspect_err(fail)?;
+    // 토큰 파일은 모드별 한 곳(국장 엔진 폴더의 kis_token.json)에 둔다.
+    let kis = shared_client(&shared, mode, || {
+        use std::time::Duration;
+        KisClient::from_keyring(mode, &engine_dir(Market::Kr, mode), Duration::from_millis(settings.kis_min_interval_ms), settings.kis_rate_limit_retries, Duration::from_millis(settings.kis_rate_limit_backoff_ms))
+    })
+    .inspect_err(fail)?;
+    ENGINE.scope(prefix(key), kis.check_connection()).await.inspect_err(fail)?;
     runtime::record_event(&edir, Level::Info, "Broker API", "KIS 인증 확인", None);
     {
         let mut view = view.lock().unwrap();
         view.api_latency_ms = kis.api_latency_ms();
         view.broker_ok = view.api_latency_ms.map(|_| true);
     }
-    let may_write = move |kind| shared.lock().unwrap().may_write(mode, kind);
-    Ok(ENGINE.scope(prefix(mode), runtime::run(app, kis, mode, edir, dir, view, rx, may_write)))
+    let may_write = move |kind| shared.lock().unwrap().may_write(key, kind);
+    let market_dir = market_dir_in(&dir, market);
+    Ok(match market {
+        Market::Kr => Box::pin(ENGINE.scope(prefix(key), runtime::run(app, kis, market, mode, edir, market_dir, dir, view, rx, may_write))),
+        Market::Us => {
+            let us = &settings.us;
+            let broker = KisUs::new(kis, edir.clone(), us.exchange.clone(), us.index_code.clone(), us.limit_offset_pct);
+            Box::pin(ENGINE.scope(prefix(key), runtime::run(app, broker, market, mode, edir, market_dir, dir, view, rx, may_write)))
+        }
+    })
 }
 
 /// 앱 시작 때 enabled인 엔진을 켠다. 실전이 다시 켜지면 반드시 알린다.
@@ -264,7 +298,7 @@ pub fn start_enabled(app: &AppHandle, shared: &Shared) {
     let s = match config::load_settings(&data_dir()) {
         Ok(s) => s,
         Err(e) => {
-            // 어느 엔진을 켤지 모르므로 둘 다 켜지 않는다.
+            // 어느 엔진을 켤지 모르므로 모두 켜지 않는다.
             log::error!("engines not started: {e:#}");
             if let Err(n) = app.notification().builder().title("Stock Daytrader").body(format!("자동매매가 시작되지 않았습니다(설정 확인): {e:#}")).show() {
                 log::error!("notification failed: {n}");
@@ -274,13 +308,17 @@ pub fn start_enabled(app: &AppHandle, shared: &Shared) {
     };
     let (app, shared) = (app.clone(), shared.clone());
     tauri::async_runtime::spawn(async move {
-        for (mode, on) in [(TradingMode::Paper, s.engines.paper.enabled), (TradingMode::Live, s.engines.live.enabled)] {
-            if !on {
-                continue;
-            }
-            let started = start(&shared, mode, |view, rx| launch_kis(app.clone(), shared.clone(), mode, view, rx)).await;
-            if started.is_ok() && mode == TradingMode::Live {
-                notify(&app, mode, "앱 재시작으로 실전 엔진이 다시 켜졌습니다");
+        for market in [Market::Kr, Market::Us] {
+            let e = &s.for_market(market).engines;
+            for (mode, on) in [(TradingMode::Paper, e.paper.enabled), (TradingMode::Live, e.live.enabled)] {
+                if !on {
+                    continue;
+                }
+                let key = (market, mode);
+                let started = start(&shared, key, |view, rx| launch_kis(app.clone(), shared.clone(), key, view, rx)).await;
+                if started.is_ok() && mode == TradingMode::Live {
+                    notify(&app, key, "앱 재시작으로 실전 엔진이 다시 켜졌습니다");
+                }
             }
         }
     });
@@ -325,7 +363,7 @@ mod tests {
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(f)
     }
 
-    fn wait_status(shared: &Shared, mode: TradingMode, want: EngineStatus) {
+    fn wait_status(shared: &Shared, mode: EngineKey, want: EngineStatus) {
         for _ in 0..200 {
             if shared.lock().unwrap().status(mode) == want {
                 return;
@@ -338,36 +376,61 @@ mod tests {
     #[test]
     fn live_missing_keys_fails_only_live() {
         let shared = Shared::default();
-        assert_eq!(block_on(start(&shared, TradingMode::Paper, fake_launch(None))), Ok(()));
-        assert!(block_on(start(&shared, TradingMode::Live, failing_launch("키체인 stock-daytrader/live/app_key 없음"))).is_err());
+        assert_eq!(block_on(start(&shared, (Market::Kr, TradingMode::Paper), fake_launch(None))), Ok(()));
+        assert!(block_on(start(&shared, (Market::Kr, TradingMode::Live), failing_launch("키체인 stock-daytrader/live/app_key 없음"))).is_err());
         let m = shared.lock().unwrap();
-        assert_eq!(m.status(TradingMode::Live), EngineStatus::Failed("키체인 stock-daytrader/live/app_key 없음".into()));
-        assert_eq!(m.status(TradingMode::Paper), EngineStatus::Running);
-        assert!(m.is_base(TradingMode::Paper), "실전이 실패하면 모의가 기준 엔진이다");
-        assert!(m.send(TradingMode::Live, Request::Stop).is_err(), "실패한 엔진에는 요청이 가지 않는다");
+        assert_eq!(m.status((Market::Kr, TradingMode::Live)), EngineStatus::Failed("키체인 stock-daytrader/live/app_key 없음".into()));
+        assert_eq!(m.status((Market::Kr, TradingMode::Paper)), EngineStatus::Running);
+        assert!(m.is_base((Market::Kr, TradingMode::Paper)), "실전이 실패하면 모의가 기준 엔진이다");
+        assert!(m.send((Market::Kr, TradingMode::Live), Request::Stop).is_err(), "실패한 엔진에는 요청이 가지 않는다");
     }
 
     #[test]
     fn is_base_prefers_running_live() {
         let mut m = EngineManager::default();
         let handle = |status| EngineHandle { view: Default::default(), requests: mpsc::unbounded_channel().0, status };
-        m.handles.insert(TradingMode::Paper, handle(EngineStatus::Running));
-        m.handles.insert(TradingMode::Live, handle(EngineStatus::Running));
-        assert!(m.is_base(TradingMode::Live) && !m.is_base(TradingMode::Paper));
-        m.handles.insert(TradingMode::Live, handle(EngineStatus::Stopping));
-        assert!(!m.is_base(TradingMode::Live) && m.is_base(TradingMode::Paper), "끄는 중인 실전은 기준이 아니다");
+        m.handles.insert((Market::Kr, TradingMode::Paper), handle(EngineStatus::Running));
+        m.handles.insert((Market::Kr, TradingMode::Live), handle(EngineStatus::Running));
+        assert!(m.is_base((Market::Kr, TradingMode::Live)) && !m.is_base((Market::Kr, TradingMode::Paper)));
+        m.handles.insert((Market::Kr, TradingMode::Live), handle(EngineStatus::Stopping));
+        assert!(!m.is_base((Market::Kr, TradingMode::Live)) && m.is_base((Market::Kr, TradingMode::Paper)), "끄는 중인 실전은 기준이 아니다");
     }
 
     #[test]
     fn midday_writer_is_first_eligible_running_engine() {
         let mut m = EngineManager::default();
         let handle = |status| EngineHandle { view: Default::default(), requests: mpsc::unbounded_channel().0, status };
-        m.handles.insert(TradingMode::Paper, handle(EngineStatus::Running));
-        m.handles.insert(TradingMode::Live, handle(EngineStatus::Running));
-        assert!(m.may_write(TradingMode::Paper, ContextWrite::Midday), "중지·정지로 자격 없는 실전이 모의의 정오 파일을 막지 않는다");
-        assert!(!m.may_write(TradingMode::Paper, ContextWrite::Latest), "latest.json은 실행 중인 실전이 쓴다");
-        m.handles[&TradingMode::Live].view.lock().unwrap().midday_eligible = true;
-        assert!(m.may_write(TradingMode::Live, ContextWrite::Midday) && !m.may_write(TradingMode::Paper, ContextWrite::Midday), "작성자는 하나");
+        m.handles.insert((Market::Kr, TradingMode::Paper), handle(EngineStatus::Running));
+        m.handles.insert((Market::Kr, TradingMode::Live), handle(EngineStatus::Running));
+        assert!(m.may_write((Market::Kr, TradingMode::Paper), ContextWrite::Midday), "중지·정지로 자격 없는 실전이 모의의 정오 파일을 막지 않는다");
+        assert!(!m.may_write((Market::Kr, TradingMode::Paper), ContextWrite::Latest), "latest.json은 실행 중인 실전이 쓴다");
+        m.handles[&(Market::Kr, TradingMode::Live)].view.lock().unwrap().midday_eligible = true;
+        assert!(m.may_write((Market::Kr, TradingMode::Live), ContextWrite::Midday) && !m.may_write((Market::Kr, TradingMode::Paper), ContextWrite::Midday), "작성자는 하나");
+    }
+
+    #[test]
+    fn us_engine_is_separate_from_kr_engine_of_same_mode() {
+        let shared = Shared::default();
+        let kr = (Market::Kr, TradingMode::Paper);
+        let us = (Market::Us, TradingMode::Paper);
+        block_on(start(&shared, kr, fake_launch(None))).unwrap();
+        assert!(block_on(start(&shared, us, failing_launch("키 없음"))).is_err());
+        let m = shared.lock().unwrap();
+        assert_eq!((m.status(kr), m.status(us)), (EngineStatus::Running, EngineStatus::Failed("키 없음".into())));
+        assert!(m.is_base(kr), "미장 엔진 상태가 국장 컨텍스트 작성자를 바꾸지 않는다");
+        assert!(m.send(us, Request::Stop).is_err());
+    }
+
+    #[test]
+    fn same_mode_engines_share_one_kis_client() {
+        let shared = Shared::default();
+        let dir = tempfile::tempdir().unwrap();
+        let build = || KisClient::new(TradingMode::Paper, "k".into(), "s".into(), "12345678-01".into(), dir.path(), std::time::Duration::ZERO, 0, std::time::Duration::ZERO);
+        let first = shared_client(&shared, TradingMode::Paper, build).unwrap();
+        let second = shared_client(&shared, TradingMode::Paper, || anyhow::bail!("다시 만들지 않는다")).unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "토큰·호출 간격을 같이 쓴다");
+        drop((first, second));
+        assert!(shared_client(&shared, TradingMode::Paper, || anyhow::bail!("키 없음")).is_err(), "쓰는 엔진이 없으면 새로 만든다");
     }
 
     #[test]
@@ -379,13 +442,13 @@ mod tests {
             called.store(true, Ordering::SeqCst);
             fake_launch(None)(v, rx)
         };
-        assert_eq!(block_on(set_enabled(&shared, dir.path(), TradingMode::Live, true, false, kst(10, 0), spy)), Err("확인 필요".to_string()));
+        assert_eq!(block_on(set_enabled(&shared, dir.path(), (Market::Kr, TradingMode::Live), true, false, kst(10, 0), spy)), Err("확인 필요".to_string()));
         assert!(!called.load(Ordering::SeqCst), "확인 없이는 시작하지 않는다");
         assert!(!dir.path().join("settings.json").exists(), "확인 없이는 설정을 바꾸지 않는다");
-        assert_eq!(shared.lock().unwrap().status(TradingMode::Live), EngineStatus::Off);
+        assert_eq!(shared.lock().unwrap().status((Market::Kr, TradingMode::Live)), EngineStatus::Off);
 
-        assert_eq!(block_on(set_enabled(&shared, dir.path(), TradingMode::Live, true, true, kst(10, 0), fake_launch(None))), Ok(None));
-        assert_eq!(shared.lock().unwrap().status(TradingMode::Live), EngineStatus::Running);
+        assert_eq!(block_on(set_enabled(&shared, dir.path(), (Market::Kr, TradingMode::Live), true, true, kst(10, 0), fake_launch(None))), Ok(None));
+        assert_eq!(shared.lock().unwrap().status((Market::Kr, TradingMode::Live)), EngineStatus::Running);
         assert!(config::load_settings(dir.path()).unwrap().engines.live.enabled);
     }
 
@@ -394,40 +457,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shared = Shared::default();
         let (release, rel_rx) = oneshot::channel();
-        block_on(start(&shared, TradingMode::Paper, fake_launch(Some(rel_rx)))).unwrap();
-        assert_eq!(block_on(set_enabled(&shared, dir.path(), TradingMode::Paper, false, false, kst(10, 0), fake_launch(None))), Ok(None));
+        block_on(start(&shared, (Market::Kr, TradingMode::Paper), fake_launch(Some(rel_rx)))).unwrap();
+        assert_eq!(block_on(set_enabled(&shared, dir.path(), (Market::Kr, TradingMode::Paper), false, false, kst(10, 0), fake_launch(None))), Ok(None));
         assert!(!config::load_settings(dir.path()).unwrap().engines.paper.enabled, "끄기는 바로 저장한다");
-        assert_eq!(shared.lock().unwrap().status(TradingMode::Paper), EngineStatus::Stopping);
-        assert!(block_on(start(&shared, TradingMode::Paper, fake_launch(None))).is_err(), "정리 중에는 다시 켜지 않는다");
+        assert_eq!(shared.lock().unwrap().status((Market::Kr, TradingMode::Paper)), EngineStatus::Stopping);
+        assert!(block_on(start(&shared, (Market::Kr, TradingMode::Paper), fake_launch(None))).is_err(), "정리 중에는 다시 켜지 않는다");
         release.send(()).unwrap();
-        wait_status(&shared, TradingMode::Paper, EngineStatus::Off);
+        wait_status(&shared, (Market::Kr, TradingMode::Paper), EngineStatus::Off);
     }
 
     #[test]
     fn reenable_same_day_refused() {
         let dir = tempfile::tempdir().unwrap();
         let shared = Shared::default();
-        let journal = engine_dir_in(dir.path(), TradingMode::Paper).join("journal");
+        let journal = engine_dir_in(dir.path(), Market::Kr, TradingMode::Paper).join("journal");
         std::fs::create_dir_all(&journal).unwrap();
         std::fs::write(journal.join(format!("{}.json", kst(10, 0).date_naive())), "{}").unwrap();
         assert_eq!(
-            block_on(set_enabled(&shared, dir.path(), TradingMode::Paper, true, false, kst(10, 0), fake_launch(None))),
+            block_on(set_enabled(&shared, dir.path(), (Market::Kr, TradingMode::Paper), true, false, kst(10, 0), fake_launch(None))),
             Err("오늘 이미 중지된 엔진입니다. 다음 거래일부터 다시 켤 수 있습니다".to_string())
         );
         assert!(!dir.path().join("settings.json").exists(), "거절하면 켜짐을 저장하지 않는다");
-        assert_eq!(shared.lock().unwrap().status(TradingMode::Paper), EngineStatus::Off);
+        assert_eq!(shared.lock().unwrap().status((Market::Kr, TradingMode::Paper)), EngineStatus::Off);
     }
 
     #[test]
     fn reenable_after_close_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let shared = Shared::default();
-        let journal = engine_dir_in(dir.path(), TradingMode::Paper).join("journal");
+        let journal = engine_dir_in(dir.path(), Market::Kr, TradingMode::Paper).join("journal");
         std::fs::create_dir_all(&journal).unwrap();
         std::fs::write(journal.join(format!("{}.json", kst(17, 0).date_naive())), "{}").unwrap();
         config::save_settings(dir.path(), &config::Settings { engines: config::Engines { paper: config::EngineSettings { enabled: false, daily_budget_krw: 0 }, ..Default::default() }, ..Default::default() }).unwrap();
-        assert_eq!(block_on(set_enabled(&shared, dir.path(), TradingMode::Paper, true, false, kst(17, 0), fake_launch(None))), Ok(None), "장 마감(15:30) 뒤 켜기는 오늘 기록을 건드리지 않는다");
-        assert_eq!(shared.lock().unwrap().status(TradingMode::Paper), EngineStatus::Running);
+        assert_eq!(block_on(set_enabled(&shared, dir.path(), (Market::Kr, TradingMode::Paper), true, false, kst(17, 0), fake_launch(None))), Ok(None), "장 마감(15:30) 뒤 켜기는 오늘 기록을 건드리지 않는다");
+        assert_eq!(shared.lock().unwrap().status((Market::Kr, TradingMode::Paper)), EngineStatus::Running);
         assert!(config::load_settings(dir.path()).unwrap().engines.paper.enabled);
     }
 
@@ -435,11 +498,11 @@ mod tests {
     fn connection_failure_fails_engine_without_persisting() {
         let dir = tempfile::tempdir().unwrap();
         let shared = Shared::default();
-        let res = block_on(set_enabled(&shared, dir.path(), TradingMode::Live, true, true, kst(10, 0), failing_launch("KIS 인증 확인 실패: token HTTP 403")));
+        let res = block_on(set_enabled(&shared, dir.path(), (Market::Kr, TradingMode::Live), true, true, kst(10, 0), failing_launch("KIS 인증 확인 실패: token HTTP 403")));
         assert_eq!(res, Err("KIS 인증 확인 실패: token HTTP 403".to_string()));
         let m = shared.lock().unwrap();
-        assert_eq!(m.status(TradingMode::Live), EngineStatus::Failed("KIS 인증 확인 실패: token HTTP 403".into()));
-        assert!(!m.is_base(TradingMode::Live));
+        assert_eq!(m.status((Market::Kr, TradingMode::Live)), EngineStatus::Failed("KIS 인증 확인 실패: token HTTP 403".into()));
+        assert!(!m.is_base((Market::Kr, TradingMode::Live)));
         assert!(!dir.path().join("settings.json").exists(), "연결 실패면 켜짐을 저장하지 않는다");
     }
 }

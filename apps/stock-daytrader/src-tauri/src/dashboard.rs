@@ -11,7 +11,8 @@ use crate::engine::EngineStatus;
 use crate::journal::{trades_for_day, DayRecord, MiddayOutcome, TradeRow};
 use crate::judgment::{load_judgments, regime_ko, Judgment, Regime};
 use crate::risk::ExitReason;
-use crate::runtime::market_open;
+use crate::config::Market;
+use crate::runtime::ChartView;
 use crate::vote::{rest_ko, Decision, RestReason};
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +57,8 @@ pub struct DashboardInput<'a> {
     pub records: &'a [DayRecord],
     pub live_day: Option<&'a DayRecord>,
     pub balance: Option<&'a Balance>,
+    /// 설정에 종목명이 없을 때 분봉 응답의 종목명을 빌려 쓴다
+    pub chart: Option<&'a ChartView>,
     pub engine: &'a EngineStatus,
     pub state: &'a RuntimeState,
     pub now: DateTime<FixedOffset>,
@@ -71,6 +74,7 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
         records,
         live_day,
         balance,
+        chart,
         engine,
         state,
         now,
@@ -79,7 +83,8 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
         last_error,
         shared_dir,
     } = input;
-    let now = now.with_timezone(&kst());
+    let market = settings.market;
+    let now = market.localize(now);
     let date = now.date_naive();
     let saved_day = records
         .iter()
@@ -148,6 +153,7 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
                 .into_iter()
                 .find(|item| item.code == row.code && !item.name.is_empty())
                 .map(|item| &item.name)
+                .or_else(|| chart.filter(|c| c.code == row.code && !c.name.is_empty()).map(|c| &c.name))
                 .or_else(|| {
                     balance?
                         .positions
@@ -192,16 +198,13 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
         });
     let stopped = state.halted || state.stopped_on == Some(date);
     let morning_judgments = if day.is_none() && !market_closed {
-        let deadline = date
-            .and_time(parse_hm(&settings.times.judge_deadline)?)
-            .and_local_timezone(kst())
-            .single()
-            .expect("KST fixed offset");
+        let deadline = market.at(date, parse_hm(&settings.times.judge_deadline)?);
         load_judgments(shared_dir, date, deadline.min(now))
     } else {
         Vec::new()
     };
-    let plan_steps = plan_steps(
+    let mut plan_steps = plan_steps(
+        market,
         &settings.times,
         now.time(),
         PlanProgress {
@@ -213,7 +216,13 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
             morning_judgments: &morning_judgments,
         },
     )?;
-    let today_trades = today_trades(&today_rows, parse_hm(&settings.times.day_close)?.hour());
+    if market == Market::Us {
+        // 미장 화면은 단계 시각 옆에 한국 시간을 함께 보인다.
+        for step in &mut plan_steps {
+            step.kst_time = parse_hm(&step.time).ok().map(|t| market.at(date, t).with_timezone(&kst()).format("%H:%M").to_string());
+        }
+    }
+    let today_trades = today_trades(&today_rows, market.open().hour(), parse_hm(&settings.times.day_close)?.hour());
     let connection = Connection {
         system_ok: Some(active),
         broker_ok: active.then_some(broker_ok).flatten(),
@@ -280,6 +289,9 @@ pub struct PlanStep {
     pub time: String,
     pub state: PlanState,
     pub judgments: Option<JudgmentPanel>,
+    /// 미장 단계 시각의 한국 시간
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kst_time: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -298,8 +310,7 @@ pub struct TodayTrades {
     pub hourly: Vec<HourlyTrades>,
 }
 
-fn today_trades(rows: &[TradeRow], close_hour: u32) -> TodayTrades {
-    let open_hour = market_open().hour();
+fn today_trades(rows: &[TradeRow], open_hour: u32, close_hour: u32) -> TodayTrades {
     let mut summary = TodayTrades {
         hourly: (open_hour..=close_hour)
             .map(|hour| HourlyTrades {
@@ -346,6 +357,7 @@ struct PlanProgress<'a> {
 }
 
 fn plan_steps(
+    market: Market,
     times: &Times,
     now: NaiveTime,
     progress: PlanProgress<'_>,
@@ -360,10 +372,10 @@ fn plan_steps(
         morning_judgments,
     } = progress;
     // AI 판정 시작은 앱이 아닌 Orca 자동화의 운영 시간이다.
-    let judgment_at = parse_hm("08:20")?;
+    let judgment_at = market.judgment_start();
     let judge_deadline = parse_hm(&times.judge_deadline)?;
     let plan_at = parse_hm(&times.plan)?;
-    let open_at = market_open();
+    let open_at = market.open();
     let midday_at = parse_hm(&times.midday_plan)?;
     let close_at = parse_hm(&times.force_close)?;
     let journal_at = parse_hm(&times.day_close)?;
@@ -478,6 +490,7 @@ fn plan_steps(
         time: time.format("%H:%M").to_string(),
         state,
         judgments,
+        kst_time: None,
     })
     .collect())
 }
@@ -563,6 +576,7 @@ mod tests {
         let mut record = journal::tests::record(date, None, vec![]);
         let step = |at, record: &DayRecord, stopped, key| {
             plan_steps(
+                Market::Kr,
                 &times,
                 parse_hm(at).unwrap(),
                 PlanProgress {
@@ -632,7 +646,7 @@ mod tests {
             time: parse_hm(at).unwrap(),
         })
         .collect();
-        let result = today_trades(&journal::trades_for_day(&record, 0.00015), 15);
+        let result = today_trades(&journal::trades_for_day(&record, 0.00015), 9, 15);
         assert_eq!(
             (
                 result.buy_count,
@@ -701,6 +715,7 @@ mod tests {
             records: &[saved],
             live_day: Some(&live),
             balance: None,
+            chart: None,
             engine: &EngineStatus::Running,
             state: &RuntimeState::default(),
             now,
@@ -718,5 +733,32 @@ mod tests {
         );
         assert_eq!(view.recent_trades.len(), 2);
         assert_eq!(view.plan_steps[2].state, PlanState::Running);
+    }
+
+    #[test]
+    fn recent_trades_borrow_chart_name_when_settings_lack_it() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let mut live = journal::tests::record(date, None, vec![]);
+        live.fills.push(Fill { side: Side::Buy, code: "069500".into(), qty: 2, price: 100.0, time: parse_hm("09:05").unwrap() });
+        let mut settings = Settings::default();
+        settings.mapping.sideways.name.clear();
+        let chart = ChartView { code: "069500".into(), name: "KODEX 200".into(), updated_at: parse_hm("09:05").unwrap(), bars: vec![], lines: vec![], fills: vec![] };
+        let dir = tempfile::tempdir().unwrap();
+        let view = build(DashboardInput {
+            settings: &settings,
+            records: &[],
+            live_day: Some(&live),
+            balance: None,
+            chart: Some(&chart),
+            engine: &EngineStatus::Running,
+            state: &RuntimeState::default(),
+            now: date.and_time(parse_hm("13:00").unwrap()).and_local_timezone(kst()).unwrap(),
+            mode: TradingMode::Paper,
+            broker_ok: Some(true),
+            last_error: None,
+            shared_dir: dir.path(),
+        })
+        .unwrap();
+        assert_eq!(view.recent_trades[0].name, "KODEX 200");
     }
 }

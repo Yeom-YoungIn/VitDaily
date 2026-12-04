@@ -10,12 +10,13 @@ interface Props {
   onMode: (mode: Mode) => void;
   onSettings: () => void;
   status: { label: string; active: boolean };
-  kst: string;
+  /** 예: "09:31 ET · 23:31 KST" */
+  clock: string;
   example: boolean;
   actions?: ReactNode;
 }
 
-export function Header({ page, mode, onMode, onSettings, status, kst, example, actions }: Props) {
+export function Header({ page, mode, onMode, onSettings, status, clock, example, actions }: Props) {
   const current = pages.find(({ id }) => id === page) ?? pages[0];
   return (
     <header className="page-header">
@@ -35,7 +36,7 @@ export function Header({ page, mode, onMode, onSettings, status, kst, example, a
       <button type="button" className="icon-button header-settings" aria-label="설정" onClick={onSettings}><Icon name="settings" /></button>
       <p className="header-meta">
         {example && <span className="example-label">예시 데이터</span>}
-        <span>{mode === "Paper" ? "DEMO" : "LIVE"} · <time>{kst} KST</time></span>
+        <span>{mode === "Paper" ? "DEMO" : "LIVE"} · <time>{clock}</time></span>
       </p>
     </header>
   );

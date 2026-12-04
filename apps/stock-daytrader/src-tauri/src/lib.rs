@@ -9,6 +9,7 @@ pub mod events;
 pub mod journal;
 pub mod judgment;
 pub mod kis;
+pub mod kis_us;
 pub mod migrate;
 pub mod risk;
 pub mod runtime;

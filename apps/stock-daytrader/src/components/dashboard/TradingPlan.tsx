@@ -15,7 +15,7 @@ function StepRow({ step }: { step: PlanStep }) {
       </span>
       <span className="plan-step-name">
         <strong>{step.title}</strong>
-        <span>{step.time}</span>
+        <span>{step.kst_time ? `${step.time} ET (${step.kst_time} KST)` : step.time}</span>
       </span>
       <span className="plan-state">{stateLabels[step.state]}</span>
       {step.judgments && <svg className="plan-arrow" viewBox="0 0 20 20" aria-hidden="true"><path d="m5 8 5 5 5-5" /></svg>}
