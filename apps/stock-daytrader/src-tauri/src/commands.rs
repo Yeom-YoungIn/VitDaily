@@ -493,10 +493,15 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
 /// 위험 한도는 네 엔진(국장·미장 × 모의·실전) 모두 본다.
 fn validate_risk(settings: &Settings) -> Result<(), String> {
     let (kr, us) = (&settings.engines, &settings.us.engines);
-    for (name, r) in [("국장 모의", &kr.paper.risk), ("국장 실전", &kr.live.risk), ("미장 모의", &us.paper.risk), ("미장 실전", &us.live.risk)] {
+    for (market, mode, r) in [
+        ("국장", "모의 투자", &kr.paper.risk),
+        ("국장", "실전 투자", &kr.live.risk),
+        ("미장", "모의 투자", &us.paper.risk),
+        ("미장", "실전 투자", &us.live.risk),
+    ] {
         let pcts = [r.per_trade_stop_pct, r.daily_loss_pct, r.invalidation_move_pct, r.sideways_invalidation_pct, r.monthly_loss_pct];
         if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 {
-            return Err(format!("{name} 위험 한도는 0보다 커야 합니다"));
+            return Err(format!("{market} {mode} 위험 한도는 0보다 커야 합니다. {market} 화면의 설정에서 ‘{mode}’ 탭을 확인하세요."));
         }
     }
     if settings.pending_ticks == 0 || settings.sell_fail_alert == 0 {
@@ -611,7 +616,8 @@ mod tests {
         assert_eq!(validate_risk(&Settings::default()), Ok(()));
         let mut s = Settings::default();
         s.us.engines.live.risk.max_entries_per_day = 0;
-        assert!(validate_risk(&s).is_err(), "미장 실전 엔진의 위험 한도도 검증한다");
+        let error = validate_risk(&s).unwrap_err();
+        assert!(error.contains("미장 화면") && error.contains("실전 투자"));
         let mut s = Settings::default();
         s.engines.paper.risk.daily_loss_pct = 0.0;
         assert!(validate_risk(&s).is_err(), "국장 모의 엔진의 위험 한도도 검증한다");

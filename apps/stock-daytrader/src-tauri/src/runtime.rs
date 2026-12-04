@@ -359,9 +359,8 @@ pub async fn run<B: Broker>(
                 view.lock().unwrap().last_error = Some(format!("{e:#}"));
             }
             Ok((settings, (plan, day_close))) if now.time() < day_close => {
-                // 주문은 시작할 때 만든 클라이언트 모드로 나가므로 기록·월 기준도 그 모드로 하고, 투입금은 그 엔진 설정을 쓴다.
-                let mut settings = Settings { mode, ..settings };
-                settings.daily_budget_krw = settings.engines.get_mut(mode).daily_budget_krw;
+                // 주문은 시작할 때 만든 클라이언트 모드로 나가므로 기록·월 기준도 그 모드를 쓴다.
+                let settings = Settings { mode, ..settings };
                 while let Some(r) = sleep_until(market.at(date, market.awake_from()), now_local, WALL_STEP, Some(&mut requests)).await {
                     // 장 시작 전 눌린 중지는 버리고, 끄기는 바로 끝낸다
                     if let Some(reply) = idle_request(r, &broker, &view, &dir).await {
@@ -515,6 +514,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         carryover: carry.is_some(),
         carry_fill_costs: BTreeMap::new(),
         prior_record: journal::load_day(dir, date),
+        journal_read_error_reported: false,
         session,
         feed_code,
         feed_name: String::new(),
@@ -807,6 +807,7 @@ struct DayRun<'a, B, N> {
     carry_fill_costs: BTreeMap<usize, f64>,
     /// 시작할 때 읽은 오늘 일지. 못 읽었으면 장중에도 덮어쓰지 않는다.
     prior_record: anyhow::Result<Option<journal::DayRecord>>,
+    journal_read_error_reported: bool,
     session: DaySession,
     feed_code: Option<String>,
     /// 분봉 응답이 알려준 feed_code의 종목명
@@ -1562,8 +1563,11 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
     }
 
-    /// 시작 때 읽은 앞 기록에 이번 실행을 합쳐 저장한다. 앞 기록이 고정이라 여러 번 불러도 중복되지 않는다.
-    fn save_journal(&self, at_close: bool) -> Option<journal::DayRecord> {
+    /// 첫 읽기에 성공한 앞 기록을 고정해 저장을 반복해도 체결이 중복되지 않는다.
+    fn save_journal(&mut self, at_close: bool) -> Option<journal::DayRecord> {
+        if self.prior_record.is_err() {
+            self.prior_record = journal::load_day(self.dir, self.date);
+        }
         let mut current = self.record();
         if !at_close {
             // 장중 저장은 마지막 분봉을 종가로 채점하지 않는다(정오 채점이 일지를 읽는다).
@@ -1573,8 +1577,11 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             Ok(Some(prev)) => journal::merge_same_day(prev.clone(), current),
             Ok(None) => current,
             Err(e) => {
-                record_event(self.dir, Level::Error, "Storage", "기존 일지 조회 실패", Some(format!("{e:#}")));
-                (self.notify)(&format!("오늘 일지를 읽지 못해 덮어쓰지 않았습니다. 직접 확인하세요: {e:#}"));
+                if !self.journal_read_error_reported {
+                    self.journal_read_error_reported = true;
+                    record_event(self.dir, Level::Error, "Storage", "기존 일지 조회 실패", Some(format!("{e:#}")));
+                    (self.notify)(&format!("오늘 일지를 읽지 못했습니다. 다음 저장 때 다시 읽습니다: {e:#}"));
+                }
                 return None;
             }
         };
@@ -2150,6 +2157,46 @@ mod tests {
         assert_eq!(at_ten.actual_regime, None, "장중 저장은 실제 장 유형을 채점하지 않는다");
         let fills = at_ten.fills;
         assert_eq!(fills.iter().map(|f| (f.side, f.time)).collect::<Vec<_>>(), [(Side::Buy, t(9, 5))], "체결 직후 일지에 남는다");
+    }
+
+    #[test]
+    fn journal_retries_read_and_keeps_previous_fills() {
+        let previous = Day::new();
+        previous.run();
+        let mut record = previous.record();
+        record.fills.truncate(1);
+        record.fills[0].time = t(9, 0);
+
+        let day = Day { broker: carry_broker(), ..Day::new() };
+        let path = day.dir.path().join(format!("journal/{}.json", date()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{bad").unwrap();
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        day.run_on(&mut rx, |n| {
+            if n == t(15, 29) {
+                journal::save_day(day.dir.path(), &record).unwrap();
+            }
+        });
+        let fills = day.record().fills;
+        assert_eq!(fills.iter().map(|f| f.side).collect::<Vec<_>>(), [Side::Buy, Side::Sell]);
+        assert_eq!(fills[0].time, t(9, 0));
+        assert_eq!(fills[1].qty, 10);
+    }
+
+    #[test]
+    fn unreadable_journal_notifies_once_and_preserves_file() {
+        let day = Day { broker: carry_broker(), ..Day::new() };
+        let path = day.dir.path().join(format!("journal/{}.json", date()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{bad").unwrap();
+        day.run();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{bad");
+        let today = now_kst().date_naive();
+        let errors = events::query(day.dir.path(), Market::Kr, today.pred_opt().unwrap(), today.succ_opt().unwrap(),
+            Some(Level::Error), Some("Storage".into()), Some("기존 일지 조회 실패".into()));
+        assert_eq!(errors.len(), 1);
+        let notes = day.notes.lock().unwrap();
+        assert_eq!(notes.iter().filter(|n| n.starts_with("오늘 일지를 읽지 못")).count(), 1);
     }
 
     #[test]

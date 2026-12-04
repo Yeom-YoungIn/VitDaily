@@ -3,7 +3,7 @@
 
 사용: python3 scripts/kis_history.py [--dry-run] [--force]
 """
-import argparse, datetime as dt, json, os, subprocess, sys, time, urllib.request
+import argparse, datetime as dt, http.client, json, os, subprocess, sys, time, urllib.request
 
 KST = dt.timezone(dt.timedelta(hours=9))
 BASE = "https://openapivts.koreainvestment.com:29443"
@@ -21,18 +21,23 @@ def in_market_hours(now):
     return n.weekday() < 5 and MARKET_OPEN <= n.time() < MARKET_CLOSE
 
 
-def dates_to_fetch(manifest, now):
-    """마지막 날짜 다음 날부터 오늘까지의 평일. 오늘은 15:45 이후에만 넣는다."""
+def dates_to_fetch(manifest, now, codes=BASE_CODES):
+    """수집 시작일 이후 분봉이 빠진 평일. 오늘은 15:45 이후에만 넣는다."""
     n = now.astimezone(KST)
-    known = set(manifest.get("days", {})) | set(manifest.get("non_trading", []))
+    days = manifest.get("days", {})
+    non_trading = set(manifest.get("non_trading", []))
+    known = set(days) | non_trading
     if not known:
         return []
-    d = dt.date.fromisoformat(max(known)) + dt.timedelta(days=1)
+    d = dt.date.fromisoformat(min(known))
     end = n.date() if n.time() >= MARKET_CLOSE else n.date() - dt.timedelta(days=1)
     out = []
     while d <= end:
-        if d.weekday() < 5 and str(d) not in known:
-            out.append(d)
+        day = str(d)
+        if d.weekday() < 5 and day not in non_trading:
+            saved = days.get(day, {})
+            if any(saved.get(code, {}).get("bars", 0) < MIN_BARS for code in codes):
+                out.append(d)
         d += dt.timedelta(days=1)
     return out
 
@@ -55,7 +60,8 @@ def secrets():
 
 
 def cached_token(now):
-    t = json.load(open(f"{DATA}/paper/kis_token.json"))
+    with open(f"{DATA}/paper/kis_token.json") as file:
+        t = json.load(file)
     if dt.datetime.fromisoformat(t["expires_at"]).replace(tzinfo=KST) <= now + dt.timedelta(minutes=5):
         sys.exit("토큰 캐시가 만료됐다. 앱을 실행해 토큰을 갱신한 뒤 다시 실행한다.")
     return t["access_token"]
@@ -77,7 +83,12 @@ class Kis:
                 with urllib.request.urlopen(req, timeout=15) as r:
                     v = json.loads(r.read())
             except urllib.error.HTTPError as e:
-                v = json.loads(e.read() or b"{}")
+                with e:
+                    body = e.read()
+                try:
+                    v = json.loads(body or b"{}")
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    return {"msg_cd": f"HTTP {e.code}", "msg1": e.reason}
             if v.get("msg_cd") in ("EGW00215", "EGW00201") and attempt < 3:
                 time.sleep(2)
                 continue
@@ -87,18 +98,23 @@ class Kis:
 
 def wjson(p, obj):
     tmp = p + ".tmp"
-    json.dump(obj, open(tmp, "w"), ensure_ascii=False)
+    with open(tmp, "w") as file:
+        json.dump(obj, file, ensure_ascii=False)
     os.replace(tmp, p)
 
 
 def day_bars(kis, code, ymd, errors):
     bars, hour = {}, "160000"
     for _ in range(8):
-        v = kis.get("/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice", "FHKST03010230",
-                    f"?FID_COND_MRKT_DIV_CODE=J&FID_INPUT_ISCD={code}&FID_INPUT_HOUR_1={hour}&FID_INPUT_DATE_1={ymd}&FID_PW_DATA_INCU_YN=Y&FID_FAKE_TICK_INCU_YN=")
+        try:
+            v = kis.get("/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice", "FHKST03010230",
+                        f"?FID_COND_MRKT_DIV_CODE=J&FID_INPUT_ISCD={code}&FID_INPUT_HOUR_1={hour}&FID_INPUT_DATE_1={ymd}&FID_PW_DATA_INCU_YN=Y&FID_FAKE_TICK_INCU_YN=")
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as e:
+            errors.append(f"{ymd} {code} {e}")
+            return []
         if v.get("rt_cd") != "0":
             errors.append(f"{ymd} {code} {v.get('msg_cd')} {v.get('msg1')}")
-            break
+            return []
         rows = [r for r in v.get("output2") or [] if r.get("stck_bsop_date") == ymd and r.get("stck_cntg_hour")]
         if not rows:
             break
@@ -131,7 +147,10 @@ def summarize(bars):
 def append_index(kis, start, end, errors):
     """지수 일봉을 start~end 구간만 받아 기존 파일에 덧붙인다."""
     path = f"{HISTORY}/kospi200_daily.json"
-    rows = {r["date"]: r for r in json.load(open(path))} if os.path.exists(path) else {}
+    rows = {}
+    if os.path.exists(path):
+        with open(path) as file:
+            rows = {r["date"]: r for r in json.load(file)}
     cur = end
     while cur >= start:
         v = kis.get("/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice", "FHKUP03500100",
@@ -161,9 +180,13 @@ def main(argv=None):
         print("장중(평일 08:00-15:45)에는 KIS를 호출하지 않는다. --force로만 넘길 수 있다.", file=sys.stderr)
         return 2
     mpath = f"{HISTORY}/manifest.json"
-    manifest = json.load(open(mpath)) if os.path.exists(mpath) else {"days": {}, "non_trading": []}
-    codes = codes_union(json.load(open(f"{DATA}/settings.json")))
-    dates = dates_to_fetch(manifest, now)
+    manifest = {"days": {}, "non_trading": []}
+    if os.path.exists(mpath):
+        with open(mpath) as file:
+            manifest = json.load(file)
+    with open(f"{DATA}/settings.json") as file:
+        codes = codes_union(json.load(file))
+    dates = dates_to_fetch(manifest, now, codes)
     if args.dry_run:
         print("dates", [str(d) for d in dates])
         print("codes", codes)
@@ -175,7 +198,10 @@ def main(argv=None):
     kis = Kis(key, sec, cached_token(now))
     errors = []
     ipath = f"{HISTORY}/kospi200_daily.json"
-    last_index = max((r["date"] for r in json.load(open(ipath))), default=None) if os.path.exists(ipath) else None
+    last_index = None
+    if os.path.exists(ipath):
+        with open(ipath) as file:
+            last_index = max((r["date"] for r in json.load(file)), default=None)
     try:
         append_index(kis, dt.date.fromisoformat(last_index) + dt.timedelta(days=1) if last_index else INDEX_START, dates[-1], errors)
     except Exception as e:
@@ -184,14 +210,21 @@ def main(argv=None):
         ymd, ddir = d.strftime("%Y%m%d"), f"{HISTORY}/{d}"
         for code in codes:
             p = f"{ddir}/{code}.json"
-            if os.path.exists(p) and len(json.load(open(p))) >= MIN_BARS:
-                manifest["days"].setdefault(str(d), {}).setdefault(code, summarize(json.load(open(p))))
-                continue
+            saved = []
+            if os.path.exists(p):
+                with open(p) as file:
+                    saved = json.load(file)
+                manifest["days"].setdefault(str(d), {})[code] = summarize(saved)
+                if len(saved) >= MIN_BARS:
+                    continue
+            error_count = len(errors)
             bars = day_bars(kis, code, ymd, errors)
             if not bars:
-                if code == "069500" and not any(e.startswith(ymd) for e in errors):
+                if code == "069500" and str(d) not in manifest["days"] and len(errors) == error_count:
                     manifest["non_trading"].append(str(d))
                     break
+                continue
+            if len(bars) <= len(saved):
                 continue
             os.makedirs(ddir, exist_ok=True)
             wjson(p, bars)

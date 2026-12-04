@@ -255,11 +255,11 @@ impl Settings {
         s
     }
 
-    /// 그 엔진이 쓰는 설정. `for_market` 결과의 종목 매핑·위험 한도를 그 엔진 값으로 바꾼다.
+    /// 그 엔진이 쓰는 설정. `for_market` 결과의 종목 매핑·위험 한도·투입금을 그 엔진 값으로 바꾼다.
     pub fn for_engine(&self, market: Market, mode: TradingMode) -> Settings {
         let mut s = self.for_market(market);
         let e = s.engines.get_mut(mode).clone();
-        (s.mapping, s.risk) = (e.mapping, e.risk);
+        (s.mapping, s.risk, s.daily_budget_krw) = (e.mapping, e.risk, e.daily_budget_krw);
         s
     }
 
@@ -570,12 +570,14 @@ mod tests {
     }
 
     #[test]
-    fn for_engine_projects_engine_mapping_and_risk() {
+    fn for_engine_projects_engine_settings() {
         let mut s = Settings::default();
         s.us.engines.live.mapping.up.code = "SOXL".into();
         s.us.engines.live.risk.trailing_pct = 4.0;
+        s.us.engines.live.daily_budget_krw = 123;
         let us_live = s.for_engine(Market::Us, TradingMode::Live);
         assert_eq!((&us_live.mapping, &us_live.risk, &us_live.times), (&s.us.engines.live.mapping, &s.us.engines.live.risk, &s.us.times));
+        assert_eq!(us_live.daily_budget_krw, 123);
         let us_paper = s.for_engine(Market::Us, TradingMode::Paper);
         assert_eq!((&us_paper.mapping, &us_paper.risk), (&s.us.engines.paper.mapping, &s.us.engines.paper.risk));
     }
