@@ -2,6 +2,7 @@ import type { PlanStep, TodayView } from "../../types";
 import { Card } from "../common/Card";
 import { signedPct } from "../../pages/screenControls";
 
+const strategyLabels = { OpenEntry: "시가 돌파", RangeRevert: "구간 반복", OpeningRangeBreakout: "개장 구간 돌파" };
 const stateLabels = { Done: "완료", Running: "진행 중", Stopped: "중지", Pending: "예정" };
 export const regimes = { up: "상승", down: "하락", sideways: "횡보" };
 
@@ -43,7 +44,7 @@ export function TradingPlan({ steps, today }: { steps: PlanStep[]; today: TodayV
                   <div className="plan-judgments">
                     <p><strong>{panel.decision_label}</strong>{panel.share !== null && ` · 득표율 ${Math.round(panel.share * 100)}%`}</p>
                     {step.key === "judgment" && today?.instrument && <p>
-                      {today.instrument.name || today.instrument.code} · {today.instrument.strategy.kind === "OpenEntry" ? "시가 돌파" : "구간 반복"}
+                      {today.instrument.name || today.instrument.code} · {strategyLabels[today.instrument.strategy.kind]}
                     </p>}
                     <ul>
                       {panel.models.map((model) => (

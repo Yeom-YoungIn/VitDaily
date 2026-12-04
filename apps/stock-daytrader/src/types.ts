@@ -9,7 +9,7 @@ export type Decision =
   | { Trade: { regime: Regime; share: number; voters: string[] } }
   | { Rest: { reason: RestReason } };
 // Rust `StrategyKind`가 `#[serde(tag = "kind")]`로 직렬화되는 모양
-export type Strategy = { kind: "OpenEntry" } | { kind: "RangeRevert"; band_pct: number };
+export type Strategy = { kind: "OpenEntry" } | { kind: "RangeRevert"; band_pct: number } | { kind: "OpeningRangeBreakout"; minutes: number };
 export interface Instrument { code: string; name: string; strategy: Strategy }
 
 export interface TodayView {
