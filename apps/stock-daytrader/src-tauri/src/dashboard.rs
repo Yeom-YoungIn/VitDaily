@@ -11,7 +11,7 @@ use crate::engine::EngineStatus;
 use crate::journal::{trades_for_day, DayRecord, MiddayOutcome, TradeRow};
 use crate::judgment::{load_judgments, regime_ko, Judgment, Regime};
 use crate::risk::ExitReason;
-use crate::runtime::market_open;
+use crate::runtime::{market_open, ChartView};
 use crate::vote::{rest_ko, Decision, RestReason};
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +56,8 @@ pub struct DashboardInput<'a> {
     pub records: &'a [DayRecord],
     pub live_day: Option<&'a DayRecord>,
     pub balance: Option<&'a Balance>,
+    /// 설정에 종목명이 없을 때 분봉 응답의 종목명을 빌려 쓴다
+    pub chart: Option<&'a ChartView>,
     pub engine: &'a EngineStatus,
     pub state: &'a RuntimeState,
     pub now: DateTime<FixedOffset>,
@@ -71,6 +73,7 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
         records,
         live_day,
         balance,
+        chart,
         engine,
         state,
         now,
@@ -148,6 +151,7 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
                 .into_iter()
                 .find(|item| item.code == row.code && !item.name.is_empty())
                 .map(|item| &item.name)
+                .or_else(|| chart.filter(|c| c.code == row.code && !c.name.is_empty()).map(|c| &c.name))
                 .or_else(|| {
                     balance?
                         .positions
@@ -701,6 +705,7 @@ mod tests {
             records: &[saved],
             live_day: Some(&live),
             balance: None,
+            chart: None,
             engine: &EngineStatus::Running,
             state: &RuntimeState::default(),
             now,
@@ -718,5 +723,32 @@ mod tests {
         );
         assert_eq!(view.recent_trades.len(), 2);
         assert_eq!(view.plan_steps[2].state, PlanState::Running);
+    }
+
+    #[test]
+    fn recent_trades_borrow_chart_name_when_settings_lack_it() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let mut live = journal::tests::record(date, None, vec![]);
+        live.fills.push(Fill { side: Side::Buy, code: "069500".into(), qty: 2, price: 100.0, time: parse_hm("09:05").unwrap() });
+        let mut settings = Settings::default();
+        settings.mapping.sideways.name.clear();
+        let chart = ChartView { code: "069500".into(), name: "KODEX 200".into(), updated_at: parse_hm("09:05").unwrap(), bars: vec![], lines: vec![], fills: vec![] };
+        let dir = tempfile::tempdir().unwrap();
+        let view = build(DashboardInput {
+            settings: &settings,
+            records: &[],
+            live_day: Some(&live),
+            balance: None,
+            chart: Some(&chart),
+            engine: &EngineStatus::Running,
+            state: &RuntimeState::default(),
+            now: date.and_time(parse_hm("13:00").unwrap()).and_local_timezone(kst()).unwrap(),
+            mode: TradingMode::Paper,
+            broker_ok: Some(true),
+            last_error: None,
+            shared_dir: dir.path(),
+        })
+        .unwrap();
+        assert_eq!(view.recent_trades[0].name, "KODEX 200");
     }
 }

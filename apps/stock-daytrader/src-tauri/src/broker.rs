@@ -49,11 +49,18 @@ impl std::fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
+/// 종목 분봉과 같은 응답에 실린 종목명(없으면 빈 값)
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MinuteBars {
+    pub name: String,
+    pub bars: Vec<Bar>,
+}
+
 // `async fn` 대신 `+ Send` future를 명시해야 런타임이 tokio::spawn 할 수 있다. 제네릭으로만 쓴다(dyn 금지).
 pub trait Broker: Send + Sync {
     fn is_trading_day(&self, date: NaiveDate) -> impl Future<Output = anyhow::Result<bool>> + Send;
     /// 당일 분봉(오름차순). 최근 일부만 줄 수 있으므로 호출자가 누적한다.
-    fn minute_bars(&self, code: &str) -> impl Future<Output = anyhow::Result<Vec<Bar>>> + Send;
+    fn minute_bars(&self, code: &str) -> impl Future<Output = anyhow::Result<MinuteBars>> + Send;
     /// KOSPI200 지수 당일 분봉(오름차순). 최근 일부만 줄 수 있다.
     fn index_minute_bars(&self) -> impl Future<Output = anyhow::Result<Vec<Bar>>> + Send;
     /// 주문번호를 돌려준다
@@ -101,6 +108,8 @@ pub(crate) mod fake {
         pub fail_next_fills: AtomicU32,
         /// 이 종목들은 분봉을 돌려주지 않는다(새 종목 분봉이 끝내 오지 않는 경우 재생용).
         pub silent_codes: Mutex<Vec<String>>,
+        /// 분봉 응답에 실어 줄 종목명
+        pub name: String,
     }
 
     impl FakeBroker {
@@ -118,6 +127,7 @@ pub(crate) mod fake {
                 unknown_next_buys: AtomicU32::new(0),
                 fail_next_fills: AtomicU32::new(0),
                 silent_codes: Mutex::new(Vec::new()),
+                name: String::new(),
             }
         }
 
@@ -165,11 +175,11 @@ pub(crate) mod fake {
         async fn is_trading_day(&self, _date: NaiveDate) -> anyhow::Result<bool> {
             Ok(self.trading_day)
         }
-        async fn minute_bars(&self, code: &str) -> anyhow::Result<Vec<Bar>> {
+        async fn minute_bars(&self, code: &str) -> anyhow::Result<MinuteBars> {
             if self.silent_codes.lock().unwrap().iter().any(|c| c == code) {
-                return Ok(vec![]);
+                return Ok(MinuteBars::default());
             }
-            Ok(self.visible(&self.bars.lock().unwrap()))
+            Ok(MinuteBars { name: self.name.clone(), bars: self.visible(&self.bars.lock().unwrap()) })
         }
         async fn index_minute_bars(&self) -> anyhow::Result<Vec<Bar>> {
             Ok(self.visible(&self.index_bars.lock().unwrap()))

@@ -98,7 +98,7 @@ pub struct ChartLine {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChartView {
     pub code: String,
-    /// 계획 종목일 때만 이름, 이월분이면 빈 값
+    /// 설정의 종목명, 없으면 분봉 응답의 종목명. 둘 다 없으면 빈 값
     pub name: String,
     pub updated_at: NaiveTime,
     pub bars: Vec<Bar>,
@@ -519,6 +519,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         prior_record: journal::load_day(dir, date).ok().flatten(),
         session,
         feed_code,
+        feed_name: String::new(),
         bars: BTreeMap::new(),
         index: BTreeMap::new(),
         fed_until: None,
@@ -791,6 +792,8 @@ struct DayRun<'a, B, N> {
     prior_record: Option<journal::DayRecord>,
     session: DaySession,
     feed_code: Option<String>,
+    /// 분봉 응답이 알려준 feed_code의 종목명
+    feed_name: String,
     bars: BTreeMap<NaiveTime, Bar>,
     index: BTreeMap<NaiveTime, Bar>,
     fed_until: Option<NaiveTime>,
@@ -1031,7 +1034,12 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         };
         if let Some(code) = self.feed_code.clone() {
             match self.broker.minute_bars(&code).await {
-                Ok(bars) => self.bars.extend(bars.into_iter().map(|b| (b.time, b))),
+                Ok(m) => {
+                    if !m.name.is_empty() {
+                        self.feed_name = m.name;
+                    }
+                    self.bars.extend(m.bars.into_iter().map(|b| (b.time, b)));
+                }
                 Err(e) => {
                     self.error("Market Data", format!("{code} 분봉 조회 실패: {e:#}"));
                     market_data_ok = false;
@@ -1196,6 +1204,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                 save_bars(&self.dir.join("bars").join(self.date.to_string()), &old, &std::mem::take(&mut self.bars));
             }
             self.feed_code = code;
+            self.feed_name.clear();
         }
         self.execute(actions).await;
         Ok(())
@@ -1294,7 +1303,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         let instrument = self.session.plan().instrument.as_ref().filter(|i| i.code == code);
         let holding = self.session.holding().filter(|(c, _)| *c == code).map(|(_, h)| h);
         Some(ChartView {
-            name: instrument.map(|i| i.name.clone()).unwrap_or_default(),
+            name: instrument.map(|i| i.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| self.feed_name.clone()),
             // 분봉이 끊기면 엔진이 돌아도 갱신 시각이 멈춰 보이게 한다
             updated_at: self.bars.keys().next_back().copied().unwrap_or(now),
             bars: self.bars.values().cloned().collect(),
@@ -1610,6 +1619,15 @@ mod tests {
         assert_eq!((chart.code.as_str(), chart.name.as_str()), ("122630", "KODEX 레버리지"));
         assert!(!chart.bars.is_empty());
         assert_eq!(chart.fills.iter().map(|f| f.side).collect::<Vec<_>>(), [Side::Buy, Side::Sell]);
+    }
+
+    #[test]
+    fn chart_name_falls_back_to_broker_name() {
+        let mut day = Day::new();
+        day.settings.mapping.up.name.clear();
+        day.broker.name = "KODEX 레버리지(KIS)".into();
+        day.run();
+        assert_eq!(day.view.lock().unwrap().chart.as_ref().map(|c| c.name.as_str()), Some("KODEX 레버리지(KIS)"), "설정에 이름이 없으면 분봉 응답의 종목명");
     }
 
     #[test]
