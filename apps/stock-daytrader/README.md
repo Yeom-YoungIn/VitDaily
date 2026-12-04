@@ -120,13 +120,14 @@ Orca 일정은 한국 시간으로 넣는다. **미국 서머타임이 바뀌는
 
 ## 설정 (정오·호출 한도)
 
-`settings.json`에 없으면 기본값으로 로드된다. 정오 시각은 `midday_context` < `midday_deadline` < `midday_plan` < `force_close` 순서여야 저장된다. `kis_rate_limit_*`와 `kis_min_interval_ms`는 KIS 클라이언트를 만들 때만 읽으므로 앱을 재시작해야 적용된다.
+`settings.json`에 없으면 기본값으로 로드된다. 정오 시각은 `midday_context` < `midday_deadline` < `midday_plan` < `force_close` 순서여야 저장된다. `kis_rate_limit_*`와 `kis_min_interval_ms`는 KIS 클라이언트를 만들 때 읽으므로 앱을 재시작해야 적용된다. 분봉 이어받기 스크립트도 실행할 때 같은 값을 읽는다. 분봉 수집 완료 기준은 기본 375봉이며, 스크립트의 `--min-bars`로 지정할 수 있다.
 
 | 키 | 기본값 | 내용 |
 | --- | --- | --- |
 | `times.midday_context` | `"12:00"` | 정오 상황 파일(`context/midday.json`) 작성 시각 |
 | `times.midday_deadline` | `"12:45"` | 정오 판단 마감. 늦게 쓴 파일은 무시 |
 | `times.midday_plan` | `"12:50"` | 정오 판단 수집·오후 계획 시각 |
+| `kis_min_interval_ms` | `1000` | KIS 조회 호출 간격(ms) |
 | `kis_rate_limit_retries` | `3` | KIS 호출 한도 초과 시 조회 재시도 횟수 |
 | `kis_rate_limit_backoff_ms` | `1500` | 재시도 사이 대기(ms) |
 | `bars_save_interval_min` | `5` | 국장 비교용 분봉을 장중에 저장하는 간격(분). 1 이상 |

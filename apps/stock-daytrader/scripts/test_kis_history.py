@@ -6,7 +6,7 @@ import urllib.error
 from contextlib import redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from kis_history import BASE_CODES, KST, Kis, codes_union, dates_to_fetch, day_bars, in_market_hours, main
 
@@ -54,7 +54,23 @@ class DatesTest(unittest.TestCase):
         )
 
 
+    def test_min_bars_can_be_lowered_for_short_sessions(self):
+        manifest = {"days": {"2026-12-04": {code: {"bars": 320} for code in BASE_CODES}}}
+        self.assertEqual(dates_to_fetch(manifest, at("2026-12-04T16:00"), min_bars=320), [])
+
+
 class DownloadTest(unittest.TestCase):
+    def test_rate_limit_stops_at_configured_retry_count(self):
+        kis = Kis("key", "secret", "token", {"kis_rate_limit_retries": 1})
+        body = b'{"rt_cd": "1", "msg_cd": "EGW00201"}'
+        with patch("kis_history.time.sleep"), patch(
+            "kis_history.urllib.request.urlopen", side_effect=lambda *_args, **_kwargs: BytesIO(body)
+        ):
+            errors = []
+            self.assertEqual(day_bars(kis, "122630", "20261204", errors), [])
+        self.assertEqual(kis.calls, 2)
+        self.assertIn("EGW00201", errors[0])
+
     def test_network_and_non_json_http_errors_are_recorded(self):
         failures = [
             TimeoutError("timed out"),
@@ -66,7 +82,7 @@ class DownloadTest(unittest.TestCase):
                 "kis_history.urllib.request.urlopen", side_effect=failure
             ):
                 errors = []
-                self.assertEqual(day_bars(Kis("key", "secret", "token"), "122630", "20261204", errors), [])
+                self.assertEqual(day_bars(Kis("key", "secret", "token", {}), "122630", "20261204", errors), [])
                 self.assertEqual(len(errors), 1)
                 self.assertIn("20261204 122630", errors[0])
 
@@ -77,9 +93,15 @@ class DownloadTest(unittest.TestCase):
                "stck_oprc": "100", "stck_hgpr": "100", "stck_lwpr": "100",
                "stck_prpr": "100", "cntg_vol": "1"}
 
+        first_success = True
+
         def urlopen(req, **_kwargs):
+            nonlocal first_success
             if "FID_INPUT_ISCD=069500" in req.full_url:
                 raise TimeoutError("timed out")
+            if first_success:
+                first_success = False
+                return BytesIO(b'{"rt_cd": "1", "msg_cd": "EGW00215"}')
             return BytesIO(json.dumps({"rt_cd": "0", "output2": [row]}).encode())
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -88,14 +110,18 @@ class DownloadTest(unittest.TestCase):
             history.mkdir()
             manifest_path = history / "manifest.json"
             manifest_path.write_text('{"days": {}, "non_trading": ["2026-12-03"]}')
-            (root / "settings.json").write_text("{}")
+            (root / "settings.json").write_text(json.dumps({
+                "kis_min_interval_ms": 700,
+                "kis_rate_limit_retries": 1,
+                "kis_rate_limit_backoff_ms": 1200,
+            }))
             with (
                 patch.multiple("kis_history", DATA=str(root), HISTORY=str(history)),
                 patch("kis_history.dt.datetime") as clock,
                 patch("kis_history.secrets", return_value=("key", "secret")),
                 patch("kis_history.cached_token", return_value="token"),
                 patch("kis_history.append_index"),
-                patch("kis_history.time.sleep"),
+                patch("kis_history.time.sleep") as sleep,
                 patch("kis_history.urllib.request.urlopen", side_effect=urlopen),
                 redirect_stdout(StringIO()),
             ):
@@ -107,6 +133,7 @@ class DownloadTest(unittest.TestCase):
             self.assertEqual(manifest["non_trading"], ["2026-12-03"])
             self.assertEqual(len(manifest["run_stats"]["errors"]), 1)
             self.assertIn("20261204 069500", manifest["run_stats"]["errors"][0])
+            self.assertEqual(sleep.call_args_list, [call(0.7), call(0.7), call(1.2), call(0.7), call(0.7), call(0.7)])
 
 
 class CodesTest(unittest.TestCase):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """과거 분봉을 이어 받는다(모의 서버, 표준 라이브러리만). 장중에는 호출하지 않는다.
 
-사용: python3 scripts/kis_history.py [--dry-run] [--force]
+사용: python3 scripts/kis_history.py [--dry-run] [--force] [--min-bars N]
 """
 import argparse, datetime as dt, http.client, json, os, subprocess, sys, time, urllib.request
 
@@ -21,7 +21,7 @@ def in_market_hours(now):
     return n.weekday() < 5 and MARKET_OPEN <= n.time() < MARKET_CLOSE
 
 
-def dates_to_fetch(manifest, now, codes=BASE_CODES):
+def dates_to_fetch(manifest, now, codes=BASE_CODES, min_bars=MIN_BARS):
     """수집 시작일 이후 분봉이 빠진 평일. 오늘은 15:45 이후에만 넣는다."""
     n = now.astimezone(KST)
     days = manifest.get("days", {})
@@ -36,7 +36,7 @@ def dates_to_fetch(manifest, now, codes=BASE_CODES):
         day = str(d)
         if d.weekday() < 5 and day not in non_trading:
             saved = days.get(day, {})
-            if any(saved.get(code, {}).get("bars", 0) < MIN_BARS for code in codes):
+            if any(saved.get(code, {}).get("bars", 0) < min_bars for code in codes):
                 out.append(d)
         d += dt.timedelta(days=1)
     return out
@@ -68,13 +68,21 @@ def cached_token(now):
 
 
 class Kis:
-    def __init__(self, key, sec, token):
+    def __init__(self, key, sec, token, settings):
         self.key, self.sec, self.token = key, sec, token
+        interval_ms = settings.get("kis_min_interval_ms", 1000)
+        retries = settings.get("kis_rate_limit_retries", 3)
+        backoff_ms = settings.get("kis_rate_limit_backoff_ms", 1500)
+        if any(type(value) is not int or value < 0 for value in (interval_ms, retries, backoff_ms)):
+            raise ValueError("KIS 호출 간격, 재시도 횟수, 대기 시간은 0 이상의 정수여야 한다")
+        self.interval = interval_ms / 1000
+        self.retries = retries
+        self.backoff = backoff_ms / 1000
         self.calls = 0
 
     def get(self, path, tr, query):
-        for attempt in range(4):
-            time.sleep(1.6)
+        for attempt in range(self.retries + 1):
+            time.sleep(self.interval)
             self.calls += 1
             req = urllib.request.Request(BASE + path + query, headers={
                 "content-type": "application/json; charset=utf-8", "authorization": f"Bearer {self.token}",
@@ -89,8 +97,8 @@ class Kis:
                     v = json.loads(body or b"{}")
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     return {"msg_cd": f"HTTP {e.code}", "msg1": e.reason}
-            if v.get("msg_cd") in ("EGW00215", "EGW00201") and attempt < 3:
-                time.sleep(2)
+            if v.get("msg_cd") in ("EGW00215", "EGW00201") and attempt < self.retries:
+                time.sleep(self.backoff)
                 continue
             return v
         return v
@@ -174,7 +182,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="받을 날짜와 종목만 출력한다")
     ap.add_argument("--force", action="store_true", help="장중 가드를 넘긴다")
+    ap.add_argument("--min-bars", type=int, default=MIN_BARS, help=f"수집 완료 기준 분봉 수 (기본 {MIN_BARS})")
     args = ap.parse_args(argv)
+    if args.min_bars < 1:
+        ap.error("--min-bars는 1 이상이어야 한다")
     now = dt.datetime.now(KST)
     if in_market_hours(now) and not args.force and not args.dry_run:
         print("장중(평일 08:00-15:45)에는 KIS를 호출하지 않는다. --force로만 넘길 수 있다.", file=sys.stderr)
@@ -185,8 +196,9 @@ def main(argv=None):
         with open(mpath) as file:
             manifest = json.load(file)
     with open(f"{DATA}/settings.json") as file:
-        codes = codes_union(json.load(file))
-    dates = dates_to_fetch(manifest, now, codes)
+        settings = json.load(file)
+    codes = codes_union(settings)
+    dates = dates_to_fetch(manifest, now, codes, args.min_bars)
     if args.dry_run:
         print("dates", [str(d) for d in dates])
         print("codes", codes)
@@ -195,7 +207,7 @@ def main(argv=None):
         print("받을 날짜가 없다")
         return 0
     key, sec = secrets()
-    kis = Kis(key, sec, cached_token(now))
+    kis = Kis(key, sec, cached_token(now), settings)
     errors = []
     ipath = f"{HISTORY}/kospi200_daily.json"
     last_index = None
@@ -215,7 +227,7 @@ def main(argv=None):
                 with open(p) as file:
                     saved = json.load(file)
                 manifest["days"].setdefault(str(d), {})[code] = summarize(saved)
-                if len(saved) >= MIN_BARS:
+                if len(saved) >= args.min_bars:
                     continue
             error_count = len(errors)
             bars = day_bars(kis, code, ymd, errors)
