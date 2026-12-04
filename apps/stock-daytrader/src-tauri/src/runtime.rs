@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::broker::{Balance, Broker, Fill, Position, Rejected, Side};
 use crate::clock::{now_kst, parse_hm};
-use crate::config::{self, Instrument, Market, MonthlyBaseline, Settings, TradingMode};
+use crate::config::{self, Instrument, RiskSettings, Market, MonthlyBaseline, Settings, TradingMode};
 use crate::events::{self, Event, Level};
 use crate::journal::MiddayOutcome;
 use crate::judgment::{load_judgments, load_midday_judgments, regime_ko, Judgment, Regime};
@@ -108,6 +108,12 @@ fn chart_lines(strategy: Option<&StrategyKind>, day_open: Option<f64>, holding: 
         lines.push(line("손절선", h.entry_price * (100.0 - stop_pct) / 100.0));
     }
     lines
+}
+
+/// risk.rs의 트레일링 스톱 판정과 같은 식. 시작 전에는 선이 없다.
+fn trailing_line(peak: Option<f64>, h: &Holding, risk: &RiskSettings) -> Option<ChartLine> {
+    let peak = peak.filter(|p| p * 100.0 >= h.entry_price * (100.0 + risk.trailing_start_pct))?;
+    Some(ChartLine { label: "익절선".into(), price: peak * (100.0 - risk.trailing_pct) / 100.0 })
 }
 
 /// 화면(Task 11)이 읽는 오늘 상태
@@ -1318,7 +1324,10 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             // 분봉이 끊기면 엔진이 돌아도 갱신 시각이 멈춰 보이게 한다
             updated_at: self.bars.keys().next_back().copied().unwrap_or(now),
             bars: self.bars.values().cloned().collect(),
-            lines: chart_lines(instrument.map(|i| &i.strategy), self.session.day_open(), holding, self.settings.risk.per_trade_stop_pct),
+            lines: chart_lines(instrument.map(|i| &i.strategy), self.session.day_open(), holding, self.settings.risk.per_trade_stop_pct)
+                .into_iter()
+                .chain(holding.and_then(|h| trailing_line(self.session.trailing_peak(), h, &self.settings.risk)))
+                .collect(),
             fills: self.session.fills().iter().filter(|f| f.code == code).cloned().collect(),
             code,
         })
@@ -1656,6 +1665,9 @@ mod tests {
         assert_eq!(chart_lines(Some(&rr), Some(10_000.0), None, 1.5), vec![line("매수 기준", 9_970.0), line("매도 기준", 10_000.0)]);
         let h = Holding { entry_price: 10_000.0, qty: 1 };
         assert_eq!(chart_lines(Some(&StrategyKind::OpenEntry), None, Some(&h), 1.5), vec![line("손절선", 9_850.0)]);
+        let risk = Settings::default().risk;
+        assert_eq!(trailing_line(Some(10_150.0), &h, &risk), None, "시작 전에는 그리지 않는다");
+        assert_eq!(trailing_line(Some(10_300.0), &h, &risk), Some(line("익절선", 10_197.0)));
     }
 
     #[test]

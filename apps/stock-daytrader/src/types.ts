@@ -151,6 +151,8 @@ export interface Settings {
     sideways_invalidation_pct: number;
     monthly_loss_pct: number;
     max_entries_per_day: number;
+    trailing_start_pct: number;
+    trailing_pct: number;
   };
   [rest: string]: unknown;
 }

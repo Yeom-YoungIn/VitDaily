@@ -5,7 +5,7 @@ use crate::broker::{Fill, Side};
 use crate::config::{Instrument, RiskSettings};
 use crate::judgment::Regime;
 use crate::risk::{evaluate, DayTimes, ExitReason, Holding, RiskInput, RiskVerdict};
-use crate::strategy::{build_strategy, Bar, BarContext, Signal, Strategy};
+use crate::strategy::{build_strategy, Bar, BarContext, Signal, Strategy, StrategyKind};
 use crate::vote::Decision;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +54,8 @@ pub struct DaySession {
     day_open: Option<f64>,
     /// 재계획 뒤(오후)에는 판단 틀림 감지를 끈다.
     invalidation_off: bool,
+    /// OpenEntry 계획 보유분의 진입 이후 최고 종가. 보유가 없으면 None.
+    peak: Option<f64>,
     /// 재계획으로 바뀌기 전 계획 종목들. 뒤늦게 온 매수 체결도 실제 보유라 받는다.
     replaced_codes: Vec<String>,
 }
@@ -86,6 +88,7 @@ impl DaySession {
             fills: Vec::new(),
             day_open: None,
             invalidation_off: false,
+            peak: None,
             replaced_codes: Vec::new(),
         }
     }
@@ -107,6 +110,8 @@ impl DaySession {
         // 재계획으로 갈아타는 중인 옛 보유분은 이 분봉(새 종목)으로 평가하지 않는다.
         let plan_code = self.plan.instrument.as_ref().map(|i| i.code.as_str());
         let holding = self.holding.as_ref().filter(|(c, _)| Some(c.as_str()) == plan_code).map(|(_, h)| h);
+        let trailing = self.plan.instrument.as_ref().is_some_and(|i| i.strategy == StrategyKind::OpenEntry);
+        self.peak = holding.filter(|_| trailing).map(|_| self.peak.map_or(bar.close, |p| p.max(bar.close)));
         let verdict = evaluate(
             &RiskInput {
                 now: bar.time,
@@ -117,6 +122,7 @@ impl DaySession {
                 daily_budget: self.plan.budget_krw as f64,
                 index_open,
                 index_last,
+                trailing_peak: self.peak,
             },
             &self.risk,
             &self.times,
@@ -325,6 +331,11 @@ impl DaySession {
         self.holding.as_ref().map(|(c, h)| (c.as_str(), h))
     }
 
+    /// OpenEntry 계획 보유분의 진입 이후 최고 종가(트레일링 스톱 기준)
+    pub fn trailing_peak(&self) -> Option<f64> {
+        self.peak
+    }
+
     pub fn ended(&self) -> Option<ExitReason> {
         self.ended
     }
@@ -361,7 +372,6 @@ impl DaySession {
 mod tests {
     use super::*;
     use crate::config::Settings;
-    use crate::strategy::StrategyKind;
 
     const CODE: &str = "122630";
 
@@ -401,6 +411,14 @@ mod tests {
         assert_eq!(step(&mut s, t(9, 5), 10_000.0), vec![Action::Buy { code: CODE.into(), qty: 100 }]);
         s.on_fill(&fill(Side::Buy, 100, 10_000.0, t(9, 5)));
         s
+    }
+
+    #[test]
+    fn open_entry_sells_on_trailing_stop() {
+        let mut s = entered(StrategyKind::OpenEntry);
+        assert_eq!(step(&mut s, t(9, 6), 10_300.0), vec![]);
+        assert_eq!(s.trailing_peak(), Some(10_300.0));
+        assert_eq!(step(&mut s, t(9, 7), 10_190.0), vec![sell(100, Some(ExitReason::TrailingStop))]);
     }
 
     #[test]

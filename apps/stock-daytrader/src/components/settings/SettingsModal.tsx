@@ -15,6 +15,8 @@ const modeKey = { Paper: "paper", Live: "live" } as const;
 const blankCredentials = { key: "", secret: "", account: "" };
 const riskFields = [
   ["per_trade_stop_pct", "거래별 손절 (%)", false],
+  ["trailing_start_pct", "트레일링 익절 시작 (%)", false],
+  ["trailing_pct", "트레일링 되돌림 (%)", false],
   ["daily_loss_pct", "일일 손실 한도 (%)", false],
   ["monthly_loss_pct", "월 누적 손실 한도 (%)", false],
   ["max_entries_per_day", "하루 최대 진입 횟수", true],

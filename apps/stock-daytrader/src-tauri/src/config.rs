@@ -68,6 +68,20 @@ pub struct RiskSettings {
     pub sideways_invalidation_pct: f64,
     pub monthly_loss_pct: f64,
     pub max_entries_per_day: u32,
+    /// OpenEntry 보유분이 진입가 대비 이만큼(%) 오르면 트레일링 스톱을 켠다.
+    #[serde(default = "default_trailing_start_pct")]
+    pub trailing_start_pct: f64,
+    /// 트레일링 중 진입 이후 최고 종가에서 이만큼(%) 내려오면 판다.
+    #[serde(default = "default_trailing_pct")]
+    pub trailing_pct: f64,
+}
+
+fn default_trailing_start_pct() -> f64 {
+    2.0
+}
+
+fn default_trailing_pct() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -282,6 +296,8 @@ impl Default for Settings {
                 sideways_invalidation_pct: 1.0,
                 monthly_loss_pct: 8.0,
                 max_entries_per_day: 3,
+                trailing_start_pct: default_trailing_start_pct(),
+                trailing_pct: default_trailing_pct(),
             },
             mapping: kr_mapping(),
             context: ContextSettings { recent_days: 10, history_days: 60 },
