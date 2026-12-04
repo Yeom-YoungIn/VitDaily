@@ -47,7 +47,8 @@ pub fn run() {
             // 이전이 실패하면 예전 루트 데이터를 못 보는 엔진을 띄우지 않는다(원본은 그대로 남는다).
             let migrated = migrate::run(&dir, clock::now_kst().date_naive())
                 .map(|o| log::info!("데이터 폴더 이전: {o:?}"))
-                .and_then(|_| migrate::keys(&kis::Keychain));
+                .and_then(|_| migrate::keys(&kis::Keychain))
+                .and_then(|_| migrate::keys_bundle(&kis::Keychain));
             match migrated {
                 Ok(()) => engine::start_enabled(app.handle(), &shared),
                 Err(e) => {

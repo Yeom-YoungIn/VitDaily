@@ -39,6 +39,31 @@ pub fn key_name(mode: TradingMode, field: &str) -> String {
     format!("{m}/{field}")
 }
 
+/// 엔진별 키 묶음. 키체인 항목 하나(계정 `paper`/`live`)에 JSON으로 저장해 비밀번호 확인을 모드당 한 번으로 줄인다.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct KisCredentials {
+    pub app_key: String,
+    pub app_secret: String,
+    pub account_no: String,
+}
+
+/// 묶음 항목의 키체인 계정 이름.
+pub fn mode_account(mode: TradingMode) -> &'static str {
+    match mode {
+        TradingMode::Paper => "paper",
+        TradingMode::Live => "live",
+    }
+}
+
+/// 묶음이 없으면 `None`, 깨졌으면 오류(값은 오류에 넣지 않는다).
+pub fn load_credentials(store: &dyn KeyStore, mode: TradingMode) -> anyhow::Result<Option<KisCredentials>> {
+    store.get(mode_account(mode))?.map(|v| serde_json::from_str(&v).map_err(|_| anyhow!("키체인 키 묶음 형식 오류"))).transpose()
+}
+
+pub fn save_credentials(store: &dyn KeyStore, mode: TradingMode, c: &KisCredentials) -> anyhow::Result<()> {
+    store.set(mode_account(mode), &serde_json::to_string(c)?)
+}
+
 /// 키체인 접근. 테스트가 실제 키체인을 건드리지 않게 분리했다.
 pub trait KeyStore {
     fn get(&self, key: &str) -> anyhow::Result<Option<String>>;
@@ -148,11 +173,8 @@ impl KisClient {
     }
 
     pub fn from_keyring(mode: TradingMode, data_dir: &Path, min_interval: Duration, rate_limit_retries: u32, rate_limit_backoff: Duration) -> anyhow::Result<Self> {
-        let get = |field: &str| {
-            let key = key_name(mode, field);
-            Keychain.get(&key)?.with_context(|| format!("키체인 {KEYRING_SERVICE}/{key} 없음"))
-        };
-        Self::new(mode, get("app_key")?, get("app_secret")?, get("account_no")?, data_dir, min_interval, rate_limit_retries, rate_limit_backoff)
+        let c = load_credentials(&Keychain, mode)?.with_context(|| format!("키체인 {KEYRING_SERVICE}/{} 없음", mode_account(mode)))?;
+        Self::new(mode, c.app_key, c.app_secret, c.account_no, data_dir, min_interval, rate_limit_retries, rate_limit_backoff)
     }
 
     /// 엔진 시작 전 인증 확인. 캐시된 토큰이 유효하면 네트워크 호출 없이 통과한다.

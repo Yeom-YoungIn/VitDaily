@@ -4,7 +4,7 @@ use std::path::Path;
 use chrono::NaiveDate;
 
 use crate::config::TradingMode;
-use crate::kis::{key_name, KeyStore, KEY_FIELDS};
+use crate::kis::{key_name, load_credentials, mode_account, save_credentials, KeyStore, KisCredentials, KEY_FIELDS};
 
 /// 예전 루트에 있던 엔진 전용 항목. 지금 기록은 모두 모의다.
 const LEGACY: [&str; 4] = ["state.json", "journal", "bars", "kis_token.json"];
@@ -90,6 +90,38 @@ pub fn keys(store: &dyn KeyStore) -> anyhow::Result<()> {
     }
     for f in verified {
         store.delete(f)?;
+    }
+    Ok(())
+}
+
+/// 모드별 낱개 키 3개를 묶음 항목 하나로 합친다. 묶음을 읽어 같은지 확인한 뒤에만 낱개를 지운다.
+/// 모드별로 실패해도 경고만 남기고 다음 모드를 계속한다(원본 유지, 다음 실행에서 재시도).
+pub fn keys_bundle(store: &dyn KeyStore) -> anyhow::Result<()> {
+    for mode in [TradingMode::Paper, TradingMode::Live] {
+        if let Err(e) = bundle_mode(store, mode) {
+            log::warn!("키체인 {} 묶음 이전 실패(원본 유지): {e:#}", mode_account(mode));
+        }
+    }
+    Ok(())
+}
+
+fn bundle_mode(store: &dyn KeyStore, mode: TradingMode) -> anyhow::Result<()> {
+    // 낱개가 없으면 읽을 비밀 항목이 없어 키체인 비밀번호 확인도 뜨지 않는다.
+    let names = KEY_FIELDS.map(|f| key_name(mode, f));
+    let (Some(app_key), Some(app_secret), Some(account_no)) = (store.get(&names[0])?, store.get(&names[1])?, store.get(&names[2])?) else {
+        return Ok(());
+    };
+    if store.get(mode_account(mode))?.is_some() {
+        return Ok(());
+    }
+    let bundle = KisCredentials { app_key, app_secret, account_no };
+    save_credentials(store, mode, &bundle)?;
+    if !load_credentials(store, mode).is_ok_and(|c| c.is_some_and(|c| c == bundle)) {
+        let _ = store.delete(mode_account(mode)); // 방금 쓴 묶음만 치워 다음 실행에서 다시 시도한다
+        anyhow::bail!("복사 확인 실패(원본 유지)");
+    }
+    for n in &names {
+        store.delete(n)?;
     }
     Ok(())
 }
@@ -182,10 +214,13 @@ mod tests {
     struct MemStore {
         map: RefCell<HashMap<String, String>>,
         fail_read: Vec<String>,
+        /// `get`이 오류를 돌려주는 키(권한 거부·잠긴 키체인 흉내).
+        fail_get: Vec<String>,
     }
 
     impl KeyStore for MemStore {
         fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+            anyhow::ensure!(!self.fail_get.iter().any(|k| k == key), "접근 거부");
             Ok(self.map.borrow().get(key).cloned().filter(|_| !self.fail_read.iter().any(|k| k == key)))
         }
         fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
@@ -223,5 +258,60 @@ mod tests {
         for k in ["app_key", "app_secret", "account_no"] {
             assert!(s.map.borrow().contains_key(k), "원본 {k} 유지");
         }
+    }
+
+    fn old_fields(s: &MemStore, mode: &str, skip: &[&str]) {
+        for (f, v) in [("app_key", "K"), ("app_secret", "S"), ("account_no", "12345678-01")] {
+            if !skip.contains(&f) {
+                s.set(&format!("{mode}/{f}"), v).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn keys_bundle_per_mode_then_fields_deleted() {
+        let s = MemStore::default();
+        old_fields(&s, "paper", &[]);
+        old_fields(&s, "live", &[]);
+        keys_bundle(&s).unwrap();
+        let want = r#"{"app_key":"K","app_secret":"S","account_no":"12345678-01"}"#;
+        let m = s.map.borrow().clone();
+        assert_eq!(m, HashMap::from([("paper".into(), want.into()), ("live".into(), want.into())]));
+        keys_bundle(&s).unwrap();
+        assert_eq!(*s.map.borrow(), m, "두 번 돌려도 같다");
+    }
+
+    #[test]
+    fn keys_bundle_keeps_fields_when_one_missing() {
+        let s = MemStore::default();
+        old_fields(&s, "paper", &["app_secret"]);
+        keys_bundle(&s).unwrap();
+        assert!(!s.map.borrow().contains_key("paper"));
+        assert_eq!(s.map.borrow().len(), 2, "낱개 2개 그대로");
+        let s = MemStore { fail_read: vec!["paper".into()], ..Default::default() };
+        old_fields(&s, "paper", &[]);
+        keys_bundle(&s).unwrap();
+        assert_eq!(s.map.borrow().len(), 3, "확인 실패면 낱개 3개 유지, 묶음은 치운다");
+        assert!(s.map.borrow().contains_key("paper/app_key"));
+    }
+
+    #[test]
+    fn keys_bundle_live_failure_still_migrates_paper() {
+        let s = MemStore { fail_get: vec!["live/app_key".into()], ..Default::default() };
+        old_fields(&s, "paper", &[]);
+        old_fields(&s, "live", &[]);
+        keys_bundle(&s).unwrap();
+        assert!(s.map.borrow().contains_key("paper") && !s.map.borrow().contains_key("paper/app_key"));
+        assert_eq!(s.map.borrow().len(), 4, "live 낱개 3개 유지");
+    }
+
+    #[test]
+    fn credentials_load_reads_the_bundle() {
+        let s = MemStore::default();
+        assert!(load_credentials(&s, TradingMode::Live).unwrap().is_none());
+        s.set("live", r#"{"app_key":"K","app_secret":"S","account_no":"A"}"#).unwrap();
+        let c = load_credentials(&s, TradingMode::Live).unwrap().unwrap();
+        assert!(c.app_key == "K" && c.app_secret == "S" && c.account_no == "A");
+        assert!(load_credentials(&s, TradingMode::Paper).unwrap().is_none());
     }
 }
