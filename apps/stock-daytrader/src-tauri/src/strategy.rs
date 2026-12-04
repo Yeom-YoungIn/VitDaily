@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub enum StrategyKind {
     OpenEntry,
     RangeRevert { band_pct: f64 },
+    /// 첫 분봉부터 `minutes`분 동안의 고가를 그날 처음 넘는 종가에 한 번 진입한다.
+    OpeningRangeBreakout { minutes: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,8 +74,31 @@ impl Strategy for RangeRevert {
     }
 }
 
+struct OpeningRangeBreakout {
+    minutes: u32,
+    /// (구간 시작 시각, 구간 고가)
+    range: Option<(NaiveTime, f64)>,
+    entered: bool,
+}
+
+impl Strategy for OpeningRangeBreakout {
+    fn on_bar(&mut self, bar: &Bar, ctx: &BarContext) -> Signal {
+        let (start, high) = self.range.get_or_insert((bar.time, bar.high));
+        if bar.time < *start + chrono::Duration::minutes(self.minutes as i64) {
+            *high = high.max(bar.high);
+            return Signal::Hold;
+        }
+        if bar.time < ctx.entry_start || ctx.holding || self.entered || bar.close <= *high {
+            return Signal::Hold;
+        }
+        self.entered = true;
+        Signal::Enter
+    }
+}
+
 pub fn build_strategy(kind: &StrategyKind) -> Box<dyn Strategy> {
     match kind {
+        StrategyKind::OpeningRangeBreakout { minutes } => Box::new(OpeningRangeBreakout { minutes: *minutes, range: None, entered: false }),
         StrategyKind::OpenEntry => Box::new(OpenEntry { entered: false }),
         StrategyKind::RangeRevert { band_pct } => Box::new(RangeRevert {
             band_pct: *band_pct,
@@ -123,6 +148,17 @@ mod tests {
             s.on_bar(&bar(t(9, 30), 10_000.0), &ctx(false)),
             Signal::Hold
         );
+    }
+
+    #[test]
+    fn opening_range_breakout_enters_once_above_range_high() {
+        let mut s = build_strategy(&StrategyKind::OpeningRangeBreakout { minutes: 15 });
+        let c = BarContext { entry_start: t(9, 0), ..ctx(false) };
+        assert_eq!(s.on_bar(&Bar { high: 10_100.0, ..bar(t(9, 0), 10_000.0) }, &c), Signal::Hold);
+        assert_eq!(s.on_bar(&bar(t(9, 14), 10_090.0), &c), Signal::Hold, "구간 안에서는 진입하지 않는다");
+        assert_eq!(s.on_bar(&bar(t(9, 15), 10_100.0), &c), Signal::Hold, "고가와 같으면 돌파가 아니다");
+        assert_eq!(s.on_bar(&bar(t(9, 16), 10_120.0), &c), Signal::Enter);
+        assert_eq!(s.on_bar(&bar(t(9, 30), 10_200.0), &c), Signal::Hold, "하루 한 번만 진입한다");
     }
 
     #[test]
