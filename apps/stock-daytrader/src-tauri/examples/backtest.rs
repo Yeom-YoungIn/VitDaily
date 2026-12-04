@@ -2,7 +2,7 @@
 //! 실행: cargo run --release --example backtest -- [history 폴더] > result.csv
 //! AI 판단은 과거로 시험할 수 없으므로 매일 상승·하락·횡보를 각각 가정해 돌리고, 실제 장세와 맞았는지로 나눠 집계한다.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use chrono::NaiveDate;
@@ -75,7 +75,9 @@ fn main() -> anyhow::Result<()> {
         .map(|d| (d.date, d))
         .collect();
 
-    // 날짜별 (실제 장세, 지수 대용 분봉, 종목별 분봉)
+    let codes: BTreeSet<_> = PRODUCTS.iter().map(|&(_, code, _)| code).filter(|&code| code != INDEX_PROXY).collect();
+
+    // 날짜별 (실제 장세, 지수 대용 분봉, 나머지 종목 분봉)
     let mut days = Vec::new();
     let mut dates: Vec<_> = std::fs::read_dir(&history)?.flatten().filter_map(|e| e.file_name().to_str()?.parse::<NaiveDate>().ok()).collect();
     dates.sort();
@@ -84,7 +86,7 @@ fn main() -> anyhow::Result<()> {
         let Some(index) = load_bars(&d, INDEX_PROXY) else { continue };
         let (open, close) = index_days.get(&date).map_or((index[0].open, index[index.len() - 1].close), |i| (i.open, i.close));
         let actual = actual_regime(open, close, settings.scoring.regime_threshold_pct);
-        let bars: BTreeMap<String, Vec<Bar>> = PRODUCTS.iter().filter_map(|(_, c, _)| Some((c.to_string(), load_bars(&d, c)?))).collect();
+        let bars: BTreeMap<_, _> = codes.iter().filter_map(|&code| Some((code, load_bars(&d, code)?))).collect();
         days.push((date, actual, index, bars));
     }
     eprintln!("슬리피지 가정: 한쪽 체결당 {}%", settings.backtest_slippage_pct);
@@ -114,7 +116,7 @@ fn main() -> anyhow::Result<()> {
         for &(_, code, multiple) in PRODUCTS.iter().filter(|(r, _, _)| r == regime) {
             let mut stats: BTreeMap<&str, Stats> = BTreeMap::new();
             for (date, actual, index, bars) in &days {
-                let Some(b) = bars.get(code) else { continue };
+                let Some(b) = (if code == INDEX_PROXY { Some(index) } else { bars.get(code) }) else { continue };
                 let input = DayInput {
                     date: *date,
                     regime: *regime,
