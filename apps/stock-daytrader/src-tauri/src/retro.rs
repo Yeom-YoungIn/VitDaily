@@ -136,7 +136,15 @@ pub fn compute(record: &DayRecord, bars: &[Bar], index: &[Bar], mapping: &Mappin
     let actual = instrument.and_then(|i| actual_trade(record, &i.code));
     let missed_pct = best.as_ref().map(|b| b.return_pct - actual.as_ref().and_then(|a| a.return_pct).unwrap_or(0.0));
     let rules = match (instrument, regime) {
-        (Some(i), Some(regime)) => rules(record, regime, i, bars, index, risk, times, fee_rate, slippage_pct),
+        // 규칙 결과는 "현재 규칙" 기준이라 종목은 그날 것, 전략은 지금 매핑 것을 쓴다.
+        (Some(i), Some(regime)) => {
+            let strategy = match regime {
+                Regime::Up => &mapping.up,
+                Regime::Down => &mapping.down,
+                Regime::Sideways => &mapping.sideways,
+            }.strategy.clone();
+            rules(record, regime, &Instrument { strategy, ..i.clone() }, bars, index, risk, times, fee_rate, slippage_pct)
+        }
         _ => vec![],
     };
     Retro {
@@ -365,5 +373,19 @@ mod tests {
         assert_eq!(r.rules[0].label, "현재 규칙");
         assert_eq!(r.rules[1].label, "15:15까지 보유");
         assert!(r.rules[1].pnl_krw > 0.0, "{}", r.rules[1].pnl_krw);
+    }
+
+    #[test]
+    fn rules_use_current_strategy_not_recorded_one() {
+        let bars: Vec<Bar> = (9 * 60..=15 * 60 + 30)
+            .map(|m| {
+                let p = 10_000.0 + (m - 9 * 60) as f64;
+                Bar { time: NaiveTime::from_hms_opt(m / 60, m % 60, 0).unwrap(), open: p, high: p, low: p, close: p, volume: 1 }
+            })
+            .collect();
+        let recorded = Instrument { strategy: StrategyKind::RangeRevert { band_pct: 0.3 }, ..inst() };
+        let r = run(&record(trade(), Some(recorded), vec![]), &bars);
+        assert_eq!(r.code.as_deref(), Some("122630"));
+        assert_eq!(r.rules.len(), 2, "현재 매핑의 OpenEntry로 매수해야 보유 결과가 생긴다");
     }
 }
