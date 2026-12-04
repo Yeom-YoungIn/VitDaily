@@ -6,7 +6,7 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
 
 use crate::broker::{Fill, Side};
-use crate::config::TradingMode;
+use crate::config::{Instrument, TradingMode};
 use crate::judgment::{Judgment, Regime};
 use crate::risk::ExitReason;
 use crate::scoring::ScoredDay;
@@ -17,7 +17,11 @@ use crate::vote::Decision;
 /// 12:50 정오 재판단의 결과
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MiddayOutcome {
-    Applied { decision: Decision },
+    Applied {
+        decision: Decision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instrument: Option<Instrument>,
+    },
     KeptMorning { reason: String },
     Refused { reason: String },
     Skipped { reason: String },

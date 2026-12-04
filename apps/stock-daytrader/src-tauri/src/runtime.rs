@@ -1351,7 +1351,11 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         record_event(self.dir, Level::Info, "Strategy Engine", "정오 재판단", Some(label.clone()));
         (self.notify)(&format!("오후 계획: {label}"));
         self.view.lock().unwrap().afternoon = Some(label);
+        let applied = matches!(&outcome, MiddayOutcome::Applied { .. });
         self.midday_outcome = Some(outcome);
+        if applied {
+            self.save_journal(false);
+        }
     }
 
     async fn midday_decide(&mut self, now: NaiveTime) -> MiddayOutcome {
@@ -1375,7 +1379,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
         let decision = plan.decision.clone();
         match self.apply_replan(plan, now).await {
-            Ok(()) => MiddayOutcome::Applied { decision },
+            Ok(()) => MiddayOutcome::Applied { decision, instrument: self.session.plan().instrument.clone() },
             Err(ReplanRefusal::SameRegime) => MiddayOutcome::KeptMorning { reason: "오전과 같은 장 유형".into() },
             Err(ReplanRefusal::DailyLossLimit) => MiddayOutcome::Refused { reason: exit_ko(ExitReason::DailyLossLimit).into() },
         }
@@ -1609,6 +1613,8 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             let merged = journal::merge_same_day(previous.clone(), current.clone());
             current.fills = merged.fills;
             current.carry_fill_costs = merged.carry_fill_costs;
+            current.plan = merged.plan;
+            current.midday_outcome = merged.midday_outcome;
             current.realized_pnl_krw = merged.realized_pnl_krw;
             current.carryover_pnl_krw = merged.carryover_pnl_krw;
         }
@@ -1618,7 +1624,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     fn write_retro_context(&self, record: &journal::DayRecord, day_dir: &Path, now: DateTime<FixedOffset>) -> anyhow::Result<()> {
         let read_bars = |name: &str| -> anyhow::Result<Vec<Bar>> { Ok(storage::read_json(&day_dir.join(format!("{name}.json")))?.unwrap_or_default()) };
         let s = self.settings;
-        let bars = match crate::retro::retro_plan(record, &s.mapping).0 {
+        let bars = match crate::retro::retro_plan(record, &s.mapping, &s.times).0 {
             Some(i) => read_bars(&i.code)?,
             None => Vec::new(),
         };
@@ -2273,7 +2279,7 @@ mod tests {
         );
         let r = day.record();
         assert!(matches!(r.plan.decision, Decision::Trade { regime: Regime::Sideways, .. }), "오전 계획은 그대로 기록한다");
-        assert!(matches!(&r.midday_outcome, Some(MiddayOutcome::Applied { decision: Decision::Trade { regime: Regime::Down, .. } })), "{:?}", r.midday_outcome);
+        assert!(matches!(&r.midday_outcome, Some(MiddayOutcome::Applied { decision: Decision::Trade { regime: Regime::Down, .. }, .. })), "{:?}", r.midday_outcome);
         assert_eq!(r.midday_judgments.len(), 3);
         assert_eq!((r.midday_index, r.midday_actual_regime), (Some(1000.0), Some(Regime::Sideways)));
         assert!(day.dir.path().join("context/midday.json").exists());
