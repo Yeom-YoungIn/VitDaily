@@ -89,6 +89,8 @@ pub struct KisClient {
     rate_limit_backoff: Duration,
     last_call: Mutex<Option<Instant>>,
     last_latency_ms: AtomicU64,
+    /// 모의 클라이언트가 비교용 KOSPI200 분봉을 읽을 실전 키 클라이언트. 실전 엔진과 따로 두고 시세 조회에만 쓴다.
+    index_source: Option<std::sync::Arc<KisClient>>,
 }
 
 impl KisClient {
@@ -122,7 +124,27 @@ impl KisClient {
             rate_limit_backoff,
             last_call: Mutex::new(None),
             last_latency_ms: AtomicU64::new(NO_LATENCY),
+            index_source: None,
         })
+    }
+
+    pub fn with_index_source(self, index_source: Option<std::sync::Arc<KisClient>>) -> Self {
+        Self { index_source, ..self }
+    }
+
+    /// 업종 분봉조회(실전 도메인 전용). 이 클라이언트의 키로 부르고 이벤트는 `events_dir`에 남긴다.
+    async fn real_index_minute_bars(&self, events_dir: &Path) -> anyhow::Result<Vec<Bar>> {
+        let today = now_kst().date_naive();
+        let q = [
+            ("FID_COND_MRKT_DIV_CODE", "U".to_string()),
+            ("FID_ETC_CLS_CODE", "0".to_string()),
+            ("FID_INPUT_ISCD", KOSPI200.to_string()),
+            ("FID_INPUT_HOUR_1", "60".to_string()),
+            ("FID_PW_DATA_INCU_YN", "N".to_string()),
+        ];
+        let path = "/uapi/domestic-stock/v1/quotations/inquire-time-indexchartprice";
+        let (v, _) = self.get(events_dir, REAL_URL, path, "FHKUP03500200", &q, "").await?;
+        parse_minute_bars(&v, today, INDEX_KEYS)
     }
 
     pub fn from_keyring(mode: TradingMode, data_dir: &Path, min_interval: Duration, rate_limit_retries: u32, rate_limit_backoff: Duration) -> anyhow::Result<Self> {
@@ -342,11 +364,16 @@ impl Broker for KisClient {
     }
 
     async fn minute_bars(&self, code: &str) -> anyhow::Result<MinuteBars> {
+        self.minute_bars_at(code, now_kst().time()).await
+    }
+
+    /// 주식당일분봉조회는 `FID_INPUT_HOUR_1`(HHMMSS) 시각까지 최대 30건을 준다(실전·모의 같은 TR).
+    async fn minute_bars_at(&self, code: &str, end: NaiveTime) -> anyhow::Result<MinuteBars> {
         let now = now_kst();
         let q = [
             ("FID_COND_MRKT_DIV_CODE", "J".to_string()),
             ("FID_INPUT_ISCD", code.to_string()),
-            ("FID_INPUT_HOUR_1", now.format("%H%M%S").to_string()),
+            ("FID_INPUT_HOUR_1", end.format("%H%M%S").to_string()),
             ("FID_PW_DATA_INCU_YN", "Y".to_string()),
             ("FID_ETC_CLS_CODE", String::new()),
         ];
@@ -356,9 +383,9 @@ impl Broker for KisClient {
     }
 
     async fn index_minute_bars(&self) -> anyhow::Result<Vec<Bar>> {
-        let today = now_kst().date_naive();
         if self.mode == TradingMode::Paper {
             // 업종 분봉조회는 모의투자 미지원. 모의에서 되는 업종 일봉의 오늘 행을 "하루치 봉 하나"로 쓴다.
+            let today = now_kst().date_naive();
             let ymd = today.format("%Y%m%d").to_string();
             let q = [
                 ("FID_COND_MRKT_DIV_CODE", "U".to_string()),
@@ -371,16 +398,18 @@ impl Broker for KisClient {
             let (v, _) = self.get(&self.events_dir, PAPER_URL, path, "FHKUP03500100", &q, "").await?;
             return Ok(vec![parse_index_daily(&v, today)?]);
         }
-        let q = [
-            ("FID_COND_MRKT_DIV_CODE", "U".to_string()),
-            ("FID_ETC_CLS_CODE", "0".to_string()),
-            ("FID_INPUT_ISCD", KOSPI200.to_string()),
-            ("FID_INPUT_HOUR_1", "60".to_string()),
-            ("FID_PW_DATA_INCU_YN", "N".to_string()),
-        ];
-        let path = "/uapi/domestic-stock/v1/quotations/inquire-time-indexchartprice";
-        let (v, _) = self.get(&self.events_dir, REAL_URL, path, "FHKUP03500200", &q, "").await?;
-        parse_minute_bars(&v, today, INDEX_KEYS)
+        self.real_index_minute_bars(&self.events_dir).await
+    }
+
+    async fn comparison_index_bars(&self) -> Option<anyhow::Result<Vec<Bar>>> {
+        if self.mode == TradingMode::Live {
+            return None;
+        }
+        // 실전 키가 없으면 모을 분봉이 없다(엔진 시작 때 경고를 남긴다).
+        Some(match &self.index_source {
+            Some(live) => live.real_index_minute_bars(&self.events_dir).await,
+            None => Ok(Vec::new()),
+        })
     }
 
     async fn market_buy(&self, code: &str, qty: u64) -> anyhow::Result<String> {

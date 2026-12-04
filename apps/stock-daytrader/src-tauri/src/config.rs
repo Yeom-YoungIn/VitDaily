@@ -168,6 +168,12 @@ pub struct Settings {
     /// 추정 수수료율(매수·매도 각각)
     #[serde(default = "default_fee_rate")]
     pub fee_rate: f64,
+    /// 장중 비교용 분봉 파일을 저장하는 간격(분)
+    #[serde(default = "default_bars_save_interval_min")]
+    pub bars_save_interval_min: u32,
+    /// 틱마다 빠진 분봉을 거슬러 채우는 조회 최대 횟수. 0이면 채우지 않는다.
+    #[serde(default = "default_backfill_pages_per_tick")]
+    pub backfill_pages_per_tick: u32,
     #[serde(default)]
     pub us: UsSettings,
     /// 런타임·화면이 쓰는 시장(`for_market`이 정한다). 저장하지 않는다.
@@ -248,6 +254,14 @@ fn default_fee_rate() -> f64 {
     0.00015
 }
 
+fn default_bars_save_interval_min() -> u32 {
+    5
+}
+
+fn default_backfill_pages_per_tick() -> u32 {
+    10
+}
+
 fn default_kis_min_interval_ms() -> u64 {
     1000
 }
@@ -308,6 +322,8 @@ impl Default for Settings {
             sell_fail_alert: default_three(),
             engines: Engines::default(),
             fee_rate: default_fee_rate(),
+            bars_save_interval_min: default_bars_save_interval_min(),
+            backfill_pages_per_tick: default_backfill_pages_per_tick(),
             us: UsSettings::default(),
             market: Market::Kr,
         }

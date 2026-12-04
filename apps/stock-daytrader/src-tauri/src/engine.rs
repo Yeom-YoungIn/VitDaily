@@ -269,11 +269,24 @@ pub async fn launch_kis(
     };
     let settings = config::load_settings(&dir).inspect_err(fail)?;
     // 토큰 파일은 모드별 한 곳(국장 엔진 폴더의 kis_token.json)에 둔다.
-    let kis = shared_client(&shared, mode, || {
+    let build = |mode| {
         use std::time::Duration;
         KisClient::from_keyring(mode, &engine_dir(Market::Kr, mode), Duration::from_millis(settings.kis_min_interval_ms), settings.kis_rate_limit_retries, Duration::from_millis(settings.kis_rate_limit_backoff_ms))
-    })
-    .inspect_err(fail)?;
+    };
+    // 업종 분봉조회는 실전 도메인 전용이라 모의 엔진은 실전 키로 비교용 KOSPI200 분봉만 읽는다.
+    // 실전 엔진의 호출 대기열을 나눠 쓰지 않게 등록하지 않은 별도 인스턴스로 두고, 토큰 파일만 같이 써 재발급(알림톡)을 피한다.
+    let index_source = (mode == TradingMode::Paper)
+        .then(|| build(TradingMode::Live))
+        .and_then(|r| {
+            r.inspect_err(|e| {
+                if market == Market::Kr {
+                    runtime::record_event(&edir, Level::Warn, "Market Data", "실전 키가 없어 KOSPI200 비교용 분봉을 모으지 않습니다", Some(format!("{e:#}")));
+                }
+            })
+            .ok()
+        })
+        .map(Arc::new);
+    let kis = shared_client(&shared, mode, || build(mode).map(|c| c.with_index_source(index_source))).inspect_err(fail)?;
     ENGINE.scope(prefix(key), kis.check_connection()).await.inspect_err(fail)?;
     runtime::record_event(&edir, Level::Info, "Broker API", "KIS 인증 확인", None);
     {
