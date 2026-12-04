@@ -3,7 +3,7 @@ import { Card } from "../common/Card";
 import { signedPct } from "../../pages/screenControls";
 
 const stateLabels = { Done: "완료", Running: "진행 중", Stopped: "중지", Pending: "예정" };
-const regimes = { up: "상승", down: "하락", sideways: "횡보" };
+export const regimes = { up: "상승", down: "하락", sideways: "횡보" };
 
 function StepRow({ step }: { step: PlanStep }) {
   return (

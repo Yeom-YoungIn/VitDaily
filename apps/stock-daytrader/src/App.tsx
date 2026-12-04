@@ -13,6 +13,7 @@ import type { Page } from "./components/layout/navigation";
 import { SettingsModal } from "./components/settings/SettingsModal";
 import Dashboard from "./pages/Dashboard";
 import Holdings from "./pages/Holdings";
+import Accuracy from "./pages/Accuracy";
 import SystemLog from "./pages/SystemLog";
 import Trades from "./pages/Trades";
 import { MarketContext, marketFormat, marketLabel } from "./market";
@@ -216,6 +217,7 @@ export default function App() {
         <MarketContext.Provider value={marketFormat(market)}>
           {page === "trades" && <Trades key={viewKey} market={market} mode={mode} />}
           {page === "holdings" && <Holdings key={holdingsKey} market={market} mode={mode} />}
+          {page === "accuracy" && <Accuracy key={viewKey} market={market} mode={mode} />}
           {page === "systemLog" && <SystemLog key={viewKey} market={market} mode={mode} />}
         </MarketContext.Provider>
       </main>

@@ -157,3 +157,27 @@ export interface Settings {
   };
   [rest: string]: unknown;
 }
+
+export interface ModelScore { model_id: string; hits: number; total: number; accuracy: number }
+export interface AccuracyDay {
+  date: string;
+  picks: [string, Regime][];
+  /** null 이면 쉼 */
+  decision: Regime | null;
+  actual: Regime;
+  midday_picks: [string, Regime][];
+  midday_actual: Regime | null;
+}
+export interface AccuracyReport {
+  window: number;
+  scored_days: number;
+  unscored_days: number;
+  ensemble: { hits: number; total: number };
+  rest_days: number;
+  morning: ModelScore[];
+  morning_recent: ModelScore[];
+  midday: ModelScore[];
+  midday_recent: ModelScore[];
+  confidence: { label: string; hits: number; total: number }[];
+  days: AccuracyDay[];
+}
