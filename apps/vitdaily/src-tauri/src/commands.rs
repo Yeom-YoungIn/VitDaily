@@ -2083,6 +2083,14 @@ fn notify_purchase_result<R: Runtime>(app: &AppHandle<R>, log: &PurchaseLog) {
 
 fn build_legacy_schedule_live_policy_status(schedule: &Schedule) -> LegacyScheduleLivePolicyStatus {
     let gate = evaluate_live_order_gate(LiveOrderGateInput::legacy_schedule(schedule));
+    legacy_schedule_live_policy_status_with_gate(schedule, gate)
+}
+
+// 테스트에서 키체인·앱 데이터 접근 없이 호출하려고 게이트 결과를 주입받는다.
+fn legacy_schedule_live_policy_status_with_gate(
+    schedule: &Schedule,
+    gate: LiveOrderGateDecision,
+) -> LegacyScheduleLivePolicyStatus {
     LegacyScheduleLivePolicyStatus {
         schedule_id: schedule.id,
         enabled: schedule.enabled,
@@ -4887,7 +4895,18 @@ mod tests {
             updated_at: now,
         };
 
-        let status = build_legacy_schedule_live_policy_status(&schedule);
+        let settings = unlocked_settings();
+        let logs = Vec::new();
+        let gate = evaluate_live_order_gate_with_data(
+            LiveOrderGateInput::legacy_schedule(&schedule),
+            LiveOrderGateData {
+                settings: Ok(&settings),
+                credentials_available: Ok(false),
+                logs: Ok(&logs),
+            },
+        );
+
+        let status = legacy_schedule_live_policy_status_with_gate(&schedule, gate);
 
         assert_eq!(status.schedule_id, schedule.id);
         assert_eq!(
