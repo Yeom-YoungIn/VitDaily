@@ -94,17 +94,22 @@ class Kis:
             req = urllib.request.Request(BASE + path + query, headers={
                 "content-type": "application/json; charset=utf-8", "authorization": f"Bearer {self.token}",
                 "appkey": self.key, "appsecret": self.sec, "tr_id": tr, "custtype": "P"})
+            status = None
             try:
                 with urllib.request.urlopen(req, timeout=15) as r:
                     v = json.loads(r.read())
             except urllib.error.HTTPError as e:
+                status = e.code
                 with e:
                     body = e.read()
                 try:
-                    v = json.loads(body or b"{}")
+                    v = json.loads(body)
                 except (json.JSONDecodeError, UnicodeDecodeError):
-                    return {"msg_cd": f"HTTP {e.code}", "msg1": e.reason}
-            if v.get("msg_cd") in ("EGW00215", "EGW00201") and attempt < self.retries:
+                    v = None
+                if not isinstance(v, dict) or v.get("rt_cd") == "0":
+                    v = {"msg_cd": f"HTTP {e.code}", "msg1": e.reason}
+            retryable = status in (429, 502) or v.get("msg_cd") in ("EGW00215", "EGW00201")
+            if retryable and attempt < self.retries:
                 time.sleep(self.backoff)
                 continue
             return v

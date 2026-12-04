@@ -75,7 +75,7 @@ class DownloadTest(unittest.TestCase):
         failures = [
             TimeoutError("timed out"),
             urllib.error.URLError("offline"),
-            urllib.error.HTTPError("https://example.test", 502, "Bad Gateway", None, BytesIO(b"<html>")),
+            urllib.error.HTTPError("https://example.test", 400, "Bad Request", None, BytesIO(b"<html>")),
         ]
         for failure in failures:
             with self.subTest(failure=failure), patch("kis_history.time.sleep"), patch(
