@@ -150,7 +150,7 @@ def day_bars(kis, code, ymd, errors, hour=LAST_BAR_HOUR):
         if earliest <= "090000":
             hour = None
             break
-        boundary = dt.datetime.combine(dt.date.min, dt.time.fromisoformat(earliest))
+        boundary = dt.datetime.strptime(earliest, "%H%M%S")
         hour = (boundary - dt.timedelta(seconds=1)).strftime("%H%M%S")
     return [bars[k] for k in sorted(bars)], hour
 
