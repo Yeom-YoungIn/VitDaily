@@ -44,9 +44,17 @@ pub fn notify(app: &AppHandle, key: EngineKey, msg: &str) {
         log::warn!("notify: {msg}");
         runtime::record_event(&engine_dir(key.0, key.1), Level::Info, "Trading Engine", "알림", Some(msg.into()));
     });
+    slack(key, msg);
     let body = format!("{} {msg}", prefix(key));
     if let Err(e) = app.notification().builder().title("Stock Daytrader").body(body).show() {
         log::error!("notification failed: {e}");
+    }
+}
+
+/// 실전 엔진 알림만 Slack으로 보낸다.
+pub fn slack(key: EngineKey, msg: &str) {
+    if key.1 == TradingMode::Live {
+        crate::slack::send(format!("{} {msg}", prefix(key)));
     }
 }
 

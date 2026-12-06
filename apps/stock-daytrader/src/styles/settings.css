@@ -25,6 +25,7 @@
 .settings-section h3 { font-size: 18px; font-weight: 750; }
 .settings-section > p { color: var(--secondary); }
 .settings-section > .button { justify-self: end; }
+.settings-actions { display: flex; gap: 9px; justify-content: end; }
 .engine-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-inline-size: 0; }
 .engine-row > div:first-child { min-inline-size: 0; }
 .engine-name { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }

@@ -18,6 +18,7 @@ pub mod risk;
 pub mod runtime;
 pub mod scoring;
 pub mod session;
+pub mod slack;
 pub mod storage;
 pub mod strategy;
 pub mod vote;
@@ -43,6 +44,7 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .setup(|app| {
             use tauri::Manager;
+            slack::start();
             let shared = engine::Shared::default();
             app.manage(shared.clone());
             let dir = storage::data_dir();
@@ -79,6 +81,9 @@ pub fn run() {
             commands::get_settings,
             commands::save_settings,
             commands::save_kis_credentials,
+            commands::save_slack_webhook,
+            commands::get_slack_webhook_set,
+            commands::send_slack_test,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -575,6 +575,30 @@ pub fn save_kis_credentials(mode: TradingMode, app_key: String, app_secret: Stri
     store_credentials(&Keychain, &engine_dir(Market::Kr, mode), mode, &app_key, &app_secret, &account_no)
 }
 
+/// 비우고 저장하면 Slack 알림을 끈다.
+#[tauri::command]
+pub fn save_slack_webhook(url: String) -> Result<(), String> {
+    let url = url.trim();
+    let saved = if url.is_empty() {
+        Keychain.delete(crate::slack::WEBHOOK_KEY)
+            .or_else(|e| if matches!(e.downcast_ref(), Some(keyring::Error::NoEntry)) { Ok(()) } else { Err(e) })
+    } else {
+        crate::slack::validate_webhook(url)?;
+        Keychain.set(crate::slack::WEBHOOK_KEY, url)
+    };
+    saved.map_err(|e| format!("키체인 저장 실패(Slack): {e:#}"))
+}
+
+#[tauri::command]
+pub fn get_slack_webhook_set() -> Result<bool, String> {
+    crate::slack::webhook().map(|url| url.is_some()).map_err(|e| format!("키체인 읽기 실패(Slack): {e:#}"))
+}
+
+#[tauri::command]
+pub async fn send_slack_test() -> Result<(), String> {
+    crate::slack::send_now("[Stock Daytrader] 테스트 알림입니다").await
+}
+
 /// 키를 바꾸면 예전 키로 받은 토큰(`kis_token.json`)도 지워 연결 확인·주문이 새 키로 다시 인증하게 한다.
 fn store_credentials(store: &dyn KeyStore, edir: &Path, mode: TradingMode, app_key: &str, app_secret: &str, account_no: &str) -> Result<(), String> {
     validate_credentials(app_key, app_secret, account_no)?;

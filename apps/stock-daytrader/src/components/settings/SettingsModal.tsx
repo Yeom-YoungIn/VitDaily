@@ -55,6 +55,8 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
   const [credMode, setCredMode] = useState(mode);
   const [editMode, setEditMode] = useState(mode);
   const [credentials, setCredentials] = useState(blankCredentials);
+  const [webhook, setWebhook] = useState("");
+  const [slackSet, setSlackSet] = useState<boolean | null>(null);
   const [confirm, setConfirm] = useState<Action | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -66,6 +68,10 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
     let active = true;
     api.getSettings().then(
       (value) => { if (active) setSettings(value); },
+      (cause: unknown) => { if (active) setError(errorText(cause)); },
+    );
+    api.getSlackWebhookSet().then(
+      (value) => { if (active) setSlackSet(value); },
       (cause: unknown) => { if (active) setError(errorText(cause)); },
     );
     return () => { active = false; };
@@ -169,6 +175,37 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
     } finally {
       setBusy(false);
       onChanged();
+    }
+  }
+
+  async function saveWebhook(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setNote(null);
+    setError(null);
+    try {
+      await api.saveSlackWebhook(webhook);
+      setNote(webhook.trim() ? "Slack 알림을 저장했습니다. 다음 알림부터 적용됩니다." : "Slack 알림을 껐습니다.");
+      setWebhook("");
+      setSlackSet(Boolean(webhook.trim()));
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function sendSlackTest() {
+    setBusy(true);
+    setNote(null);
+    setError(null);
+    try {
+      await api.sendSlackTest();
+      setNote("Slack으로 테스트 알림을 보냈습니다.");
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -295,6 +332,20 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
               </label>
             </fieldset>
             <Button type="submit" variant="primary" disabled={busy}>API 키 저장</Button>
+          </form>
+          <form onSubmit={saveWebhook} className="settings-section">
+            <h3>Slack 알림 {slackSet !== null && <Badge tone={slackSet ? "success" : "muted"}>{slackSet ? "등록됨" : "미등록"}</Badge>}</h3>
+            <p>실전 엔진의 체결·매도 완료와 앱 알림을 Slack으로 보냅니다. URL은 키체인에 저장되고, 비우고 저장하면 알림을 끕니다.</p>
+            <fieldset className="settings-fields" disabled={busy}>
+              <label>Incoming Webhook URL
+                <input className="field" type="password" autoComplete="off" placeholder="https://hooks.slack.com/services/…"
+                  value={webhook} onChange={(event) => setWebhook(event.target.value)} />
+              </label>
+            </fieldset>
+            <div className="settings-actions">
+              <Button disabled={busy || !slackSet} onClick={() => void sendSlackTest()}>테스트 전송</Button>
+              <Button type="submit" variant="primary" disabled={busy}>Slack 알림 저장</Button>
+            </div>
           </form>
         </div>
       </Modal>

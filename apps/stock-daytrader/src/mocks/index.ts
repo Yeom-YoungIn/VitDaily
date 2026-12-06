@@ -2,6 +2,7 @@ import { kstDate, kstTime, marketDate, marketTime, shiftDate, shiftHm } from "..
 import type { AccuracyReport, ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Market, Mode, PlanStep, RetroView, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
 
 let autostart = false;
+let slackSet = false;
 const krMapping = {
   up: { code: "122630", name: "KODEX 레버리지", strategy: { kind: "OpenEntry" } },
   down: { code: "252670", name: "KODEX 200선물인버스2X", strategy: { kind: "OpenEntry" } },
@@ -419,6 +420,16 @@ export const mockApi = {
     settings.engines.live.enabled = kr.live;
     settings.us.engines.paper.enabled = us.paper;
     settings.us.engines.live.enabled = us.live;
+  },
+  async saveSlackWebhook(url: string) {
+    if (url.trim() && !url.trim().startsWith("https://hooks.slack.com/")) throw new Error("Slack Webhook URL은 https://hooks.slack.com/ 으로 시작해야 합니다");
+    slackSet = Boolean(url.trim());
+  },
+  async getSlackWebhookSet() {
+    return slackSet;
+  },
+  async sendSlackTest() {
+    if (!slackSet) throw new Error("Slack URL이 등록되지 않았습니다");
   },
   async saveKisCredentials(mode: Mode, key: string, secret: string, account: string) {
     if (!key.trim() || !secret.trim() || !/^\d{8}-\d{2}$/.test(account)) throw new Error("키와 계좌번호(12345678-01)를 확인해 주세요");
