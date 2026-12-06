@@ -1,12 +1,13 @@
 import { Fragment, useEffect, useState, type FormEvent } from "react";
 import { api, errorText, isMock } from "../../api";
 import { marketDate, marketTime } from "../../clock";
-import { marketLabel } from "../../market";
+import { marketFormat, marketLabel } from "../../market";
 import { loadTheme, saveTheme, type ThemePref } from "../../theme";
 import type { EngineInfo, Market, Mode, Settings } from "../../types";
 import { Badge } from "../common/Badge";
 import { Button } from "../common/Button";
 import { Modal } from "../common/Modal";
+import { wonUnits } from "../../wonUnits";
 
 const modes = ["Paper", "Live"] as const;
 const markets = ["Kr", "Us"] as const;
@@ -24,6 +25,13 @@ const riskFields = [
   ["monthly_loss_pct", "월 누적 손실 한도 (%)", false],
   ["max_entries_per_day", "하루 최대 진입 횟수", true],
 ] as const;
+
+/** 국장은 "1,234,567원 (123만 4,567원)", 미장은 "$1,000.00". */
+function budgetText(market: Market, value: number) {
+  const money = marketFormat(market).money(value);
+  const units = market === "Kr" ? wonUnits(value) : null;
+  return units ? `${money} (${units})` : money;
+}
 
 type Action = { market: Market; mode: Mode; enabled: boolean; detail: string };
 
@@ -267,6 +275,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                   return <label key={`${targetMarket}/${target}`}>{marketLabel[targetMarket]} {modeLabel[target]} 하루 투입금 ({currency[targetMarket]})
                     <input className="field" type="number" min="0" step="1" required value={current[key].daily_budget_krw}
                       onChange={(event) => update(Number(event.target.value))} />
+                    <small>{budgetText(targetMarket, current[key].daily_budget_krw)}</small>
                   </label>;
                 }))}
                 {riskFields.map(([key, label, integer]) => {
