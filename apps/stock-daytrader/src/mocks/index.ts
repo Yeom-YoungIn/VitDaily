@@ -125,6 +125,7 @@ async function usDashboard(mode: Mode): Promise<DashboardView> {
   const month_pnl = daily_pnl.reduce((sum, day) => sum + day.pnl, 0);
   return {
     mode, running_mode: enabled ? mode : null, halted: false, last_error: null, days: [], chart: enabled ? usChart() : null,
+    positions: enabled ? usHoldings(mode).positions : null,
     total_value_krw: enabled ? total_eval_krw : null, month_return_pct: month_pnl / total_eval_krw * 100,
     fx_krw: enabled ? mockFx : undefined, kst_offset_minutes: mockShift,
     today: {
@@ -334,6 +335,7 @@ export const mockApi = {
     const month_return_pct = month_pnl / (total_eval_krw - month_pnl) * 100;
     return {
       mode, running_mode: enabled ? mode : null, halted: false, last_error: null, days: [], chart: enabled ? chart() : null,
+      positions: enabled ? holdings(mode).positions : null,
       total_value_krw: enabled ? total_eval_krw : null, month_return_pct,
       today: {
         date, status: stopped[`Kr/${mode}`] ? "종료(사용자 중지)" : "대기", can_resume: enabled && stopped[`Kr/${mode}`] && mode === "Paper",

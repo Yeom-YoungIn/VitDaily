@@ -9,7 +9,7 @@ use crate::clock::parse_hm;
 use crate::config::{self, Instrument, Market, Settings, TradingMode};
 use crate::journal::{self, DayRecord};
 use crate::judgment::{load_judgments, regime_ko};
-use crate::broker::Balance;
+use crate::broker::{Balance, Position};
 use crate::dashboard::{self, DashboardDetails, DashboardInput};
 use crate::engine::{self, EngineHandle, EngineKey, EngineManager, EngineStatus, Shared};
 use crate::events::{self, Event, Level};
@@ -60,6 +60,8 @@ pub struct DashboardView {
     pub days: Vec<DayRow>,
     pub last_error: Option<String>,
     pub chart: Option<crate::runtime::ChartView>,
+    /// 엔진이 받아 둔 잔고의 보유 종목(수량 0 제외). 잔고를 모르면 None.
+    pub positions: Option<Vec<Position>>,
     /// 미장: 달러 → 원 당일 환율(잔고 응답). 화면 환산용.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fx_krw: Option<f64>,
@@ -202,6 +204,7 @@ pub fn get_dashboard(market: Market, mode: TradingMode, engines: State<Shared>) 
         last_error,
         chart,
         fx_krw: balance.as_ref().and_then(|b| b.fx_krw),
+        positions: held(balance.as_ref()),
         kst_offset_minutes: (market == Market::Us).then(|| (9 * 3600 - snapshot.offset().local_minus_utc()) / 60),
     })
 }
@@ -610,9 +613,21 @@ fn store_credentials(store: &dyn KeyStore, edir: &Path, mode: TradingMode, app_k
     }
 }
 
+fn held(balance: Option<&Balance>) -> Option<Vec<Position>> {
+    balance.map(|b| b.positions.iter().filter(|p| p.qty > 0).cloned().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_keeps_only_positions_with_qty() {
+        let position = |code: &str, qty| Position { code: code.into(), name: String::new(), qty, avg_price: 100.0, current_price: 110.0, eval_krw: 110.0 * qty as f64 };
+        let balance = Balance { positions: vec![position("A", 3), position("B", 0)], cash_krw: 0.0, total_eval_krw: 0.0, fx_krw: None };
+        assert_eq!(held(Some(&balance)).unwrap().iter().map(|p| p.code.as_str()).collect::<Vec<_>>(), ["A"]);
+        assert!(held(None).is_none(), "잔고를 모르면 빈 목록과 구분한다");
+    }
 
     #[test]
     fn balance_request_refused_when_engine_off() {

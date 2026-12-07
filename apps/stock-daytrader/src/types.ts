@@ -44,6 +44,8 @@ export interface DashboardView {
   today: TodayView | null;
   days: DayRow[];
   last_error: string | null;
+  /** 엔진이 받아 둔 잔고의 보유 종목. 잔고를 모르면 null */
+  positions: Position[] | null;
   /** 미장: 달러 → 원 당일 환율 */
   fx_krw?: number;
   /** 미장: 현지 시각에 더하면 한국 시간이 되는 분 */

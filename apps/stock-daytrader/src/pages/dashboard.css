@@ -5,13 +5,18 @@
 .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
 .dashboard-panels {
   grid-template-columns: minmax(0, 0.97fr) minmax(0, 0.48fr) minmax(0, 0.97fr);
-  grid-template-areas: "minute minute minute" "pnl pnl plan" "today recent recent";
+  grid-template-areas: "minute minute minute" "holdings holdings holdings" "pnl pnl plan" "today recent recent";
 }
 .dashboard-minute { grid-area: minute; display: flex; flex-direction: column; }
 .minute-summary { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
 .minute-summary > div:first-child { display: flex; flex-direction: column; }
 .minute-canvas { block-size: 300px; margin-block-start: 12px; }
 .dashboard-plan { grid-area: plan; }
+.dashboard-holdings { grid-area: holdings; }
+.holdings-now { display: grid; gap: 12px; margin-block-start: 12px; padding: 0; list-style: none; }
+.holdings-now li { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-inline-size: 0; }
+.holdings-now li > div { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
+.holdings-now-price { align-items: end; text-align: end; }
 .dashboard-pnl { grid-area: pnl; }
 .dashboard-today { grid-area: today; }
 .dashboard-recent { grid-area: recent; }
@@ -155,10 +160,10 @@
 }
 
 @media (max-width: 1050px) {
-  .dashboard-panels { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: "minute minute" "pnl plan" "today recent"; }
+  .dashboard-panels { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: "minute minute" "holdings holdings" "pnl plan" "today recent"; }
 }
 @media (max-width: 720px) {
-  .dashboard-panels { grid-template-columns: minmax(0, 1fr); grid-template-areas: "minute" "plan" "pnl" "today" "recent"; }
+  .dashboard-panels { grid-template-columns: minmax(0, 1fr); grid-template-areas: "minute" "holdings" "plan" "pnl" "today" "recent"; }
   .dashboard-card-heading { gap: 5px; }
   .dashboard-daily-chart { margin-block-start: 22px; }
   .dashboard-daily-chart text { font-size: 17px; }
