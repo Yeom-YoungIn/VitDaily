@@ -1,6 +1,6 @@
 import { Card } from "../components/common/Card";
 import { DailyPnlChart } from "../components/dashboard/DailyPnlChart";
-import { MinuteChart } from "../components/dashboard/MinuteChart";
+import { marketChartProps, MinuteChart } from "../components/dashboard/MinuteChart";
 import { HoldingsNow } from "../components/dashboard/HoldingsNow";
 import { MetricCards } from "../components/dashboard/MetricCards";
 import { RecentTrades } from "../components/dashboard/RecentTrades";
@@ -8,7 +8,6 @@ import { TodayTrades } from "../components/dashboard/TodayTrades";
 import { TradingPlan } from "../components/dashboard/TradingPlan";
 import type { ReactNode } from "react";
 import type { DashboardView, Market } from "../types";
-import { shiftHm } from "../clock";
 import { MarketContext, marketFormat } from "../market";
 import "./dashboard.css";
 
@@ -31,12 +30,7 @@ export default function Dashboard({ dashboard, error, market, refreshAction }: {
   const broker = connection.broker_ok === true ? "증권사 API 연결 정상"
     : connection.broker_ok === false ? "증권사 API 연결 실패" : "증권사 API 연결 미확인";
   const format = marketFormat(market, dashboard.fx_krw);
-  const shift = dashboard.kst_offset_minutes;
-  const usChart = market === "Us" ? {
-    session: { open: 9 * 60 + 30, close: 16 * 60, hours: [10, 12, 14, 16] },
-    price: (value: number) => value.toFixed(2),
-    hourLabel: (h: number) => shift === undefined ? `${h}시 ET` : `${h}시 ET (${shiftHm(`${String(h).padStart(2, "0")}:00`, shift).slice(0, 2)}시 KST)`,
-  } : {};
+  const usChart = marketChartProps(market, dashboard.kst_offset_minutes);
   return (
     <MarketContext.Provider value={format}>
     <div className="dashboard-grid">

@@ -305,7 +305,7 @@ pub fn get_retro(market: Market, mode: TradingMode, date: NaiveDate, engines: St
             vec![]
         }
     };
-    Ok(Some(crate::retro::RetroView { retro, notes: crate::retro::load_notes(&data_dir(), mode, date), modes }))
+    Ok(Some(crate::retro::RetroView { retro, notes: crate::retro::load_notes(&market_dir_in(&data_dir(), market), mode, date), modes }))
 }
 
 #[tauri::command]
