@@ -1,11 +1,12 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { api } from "../api";
 import { kstDate, shiftDate } from "../clock";
+import { Badge } from "../components/common/Badge";
 import { Card } from "../components/common/Card";
 import { StatCard } from "../components/common/StatCard";
 import { MinuteChart } from "../components/dashboard/MinuteChart";
 import { regimes } from "../components/dashboard/TradingPlan";
-import type { Market, Mode, Retro as RetroData, RetroNote } from "../types";
+import type { JudgmentPick, Market, Mode, ModeSummary, Regime, Retro as RetroData, RetroNote } from "../types";
 import { DateField, Glyph, signedPct, signedWon, TableMessage, tone, useScreenData } from "./screenControls";
 import "./screens.css";
 
@@ -18,7 +19,146 @@ function Note({ note }: { note: RetroNote }) {
       {note.causes.map((cause) => <p key={cause.stage + cause.text}><span className="screen-dim">{cause.stage}</span> {cause.text}</p>)}
       {note.buy_reason && <p><span className="screen-dim">매수 이유</span> {note.buy_reason}</p>}
       {note.sell_reason && <p><span className="screen-dim">매도 이유</span> {note.sell_reason}</p>}
-      {note.suggestions.length > 0 && <ul className="retro-suggestions">{note.suggestions.map((text) => <li key={text}>{text}</li>)}</ul>}
+      {note.suggestions.length > 0 && <ul className="retro-suggestions">{note.suggestions.map((text) => <Suggestion key={text} text={text} />)}</ul>}
+    </Card>
+  );
+}
+
+// 회고 프롬프트가 붙이는 [제안]/[관찰] 머리말. 없으면 옛 회고라 kind가 null이다.
+function splitSuggestion(text: string): { kind: "제안" | "관찰" | null; body: string } {
+  const m = /^\[(제안|관찰)\]\s*/.exec(text);
+  return m ? { kind: m[1] as "제안" | "관찰", body: text.slice(m[0].length) } : { kind: null, body: text };
+}
+
+function SuggestionItem({ kind, body, models }: { kind: "제안" | "관찰" | null; body: string; models?: string[] }) {
+  return (
+    <li className={kind === "관찰" ? "screen-dim" : undefined}>
+      {kind && <Badge tone={kind === "제안" ? "primary" : "muted"}>{kind}</Badge>} {body}
+      {models && <span className="screen-dim"> · {models.join(", ")}</span>}
+    </li>
+  );
+}
+
+function Suggestion({ text }: { text: string }) {
+  return <SuggestionItem {...splitSuggestion(text)} />;
+}
+
+const STAGES = ["판단", "종목", "전략", "주문"];
+
+/** 모델별 회고를 원인 단계와 제안·관찰로 묶는다. 원문은 접어 둔다. */
+function NotesSection({ notes }: { notes: RetroNote[] }) {
+  if (!notes.length) {
+    return <Card className="screen-panel screen-state"><p role="status">아직 AI 회고가 없습니다. 장 마감 후 외부 작업이 작성합니다.</p></Card>;
+  }
+  const groups = STAGES.map((stage) => ({
+    stage,
+    items: notes.flatMap((n) => n.causes.filter((c) => c.stage === stage).map((c) => ({ model: n.model, text: c.text }))),
+  })).filter((g) => g.items.length);
+  const merged = new Map<string, { kind: "제안" | "관찰" | null; body: string; models: string[] }>();
+  for (const n of notes) {
+    for (const text of n.suggestions) {
+      const { kind, body } = splitSuggestion(text);
+      const entry = merged.get(text) ?? { kind, body, models: [] };
+      if (!entry.models.includes(n.model)) entry.models.push(n.model);
+      merged.set(text, entry);
+    }
+  }
+  const order = { 제안: 0, 관찰: 2 } as const;
+  const suggestions = [...merged.values()].sort((a, b) => (a.kind ? order[a.kind] : 1) - (b.kind ? order[b.kind] : 1));
+  const summarized = groups.length > 0 || suggestions.length > 0;
+  return (
+    <>
+      {summarized && (
+        <Card className="screen-panel">
+          <h2>AI 회고 종합 <span className="screen-dim">모델 {notes.length}개</span></h2>
+          {groups.map((g) => (
+            <div key={g.stage} className="retro-stage">
+              <h3>{g.stage} <span className="screen-dim">{new Set(g.items.map((i) => i.model)).size}/{notes.length} 모델</span></h3>
+              {g.items.map((i) => <p key={i.model + i.text}><Badge tone="muted">{i.model}</Badge> {i.text}</p>)}
+            </div>
+          ))}
+          {suggestions.length > 0 && (
+            <div className="retro-stage">
+              <h3>제안 · 관찰</h3>
+              <ul className="retro-suggestions">{suggestions.map((sg) => <SuggestionItem key={sg.kind + sg.body} {...sg} />)}</ul>
+            </div>
+          )}
+        </Card>
+      )}
+      <details className="retro-raw" open={!summarized}>
+        <summary>모델별 회고 원문 ({notes.length})</summary>
+        {notes.map((note) => <Note key={note.model} note={note} />)}
+      </details>
+    </>
+  );
+}
+
+function ModeCompare({ modes }: { modes: ModeSummary[] }) {
+  if (modes.length !== 2) return null;
+  const rows: [string, (m: ModeSummary) => ReactNode][] = [
+    ["오전 계획", (m) => m.morning],
+    ["정오", (m) => m.midday ?? "—"],
+    ["체결", (m) => m.buys + m.sells ? `매수 ${m.buys} · 매도 ${m.sells}` : "없음"],
+    ["실현 손익", (m) => pnl(m.realized_pnl_krw)],
+    ["주문 실패", (m) => m.order_failures ? <span className="tone-warning">{m.order_failures}{m.top_failure && ` (${m.top_failure})`}</span> : "0"],
+    ["종료", (m) => m.exit ?? "—"],
+  ];
+  return (
+    <Card className="screen-panel">
+      <h2>모의 vs 실전</h2>
+      <div className="screen-table-scroll" tabIndex={0} role="region" aria-label="모의 실전 비교 표">
+        <table className="screen-table">
+          <thead><tr><th scope="col">항목</th><th scope="col">모의</th><th scope="col">실전</th></tr></thead>
+          <tbody>
+            {rows.map(([label, cell]) => <tr key={label}><td>{label}</td><td>{cell(modes[0])}</td><td>{cell(modes[1])}</td></tr>)}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  );
+}
+
+const regimeLabel = (r: Regime | null) => r ? regimes[r] : "—";
+// 맞음·틀림은 손익 색(빨강·파랑)과 섞이지 않게 성공·경고 색을 쓴다.
+const hitMark = (hit: boolean | null) => hit == null ? <span className="screen-dim">—</span> : <Badge tone={hit ? "success" : "warning"}>{hit ? "맞음" : "틀림"}</Badge>;
+
+function PickTable({ title, picks, decision, actual }: { title: string; picks: JudgmentPick[]; decision: string; actual: Regime | null }) {
+  const scored = picks.filter((p) => p.hit != null);
+  return (
+    <div className="retro-picks">
+      <div className="screen-panel-head">
+        <h3>{title}</h3>
+        <span className="screen-dim">{decision} → 실제 {regimeLabel(actual)}{scored.length > 0 && ` · ${scored.filter((p) => p.hit).length}/${scored.length} 적중`}</span>
+      </div>
+      <div className="screen-table-scroll" tabIndex={0} role="region" aria-label={`${title} 판단 표`}>
+        <table className="screen-table">
+          <thead><tr><th scope="col">모델</th><th scope="col">판단</th><th scope="col" className="screen-numeric">확신도</th><th scope="col">결과</th></tr></thead>
+          <tbody>
+            {!picks.length && <TableMessage columns={4}>판단이 없습니다.</TableMessage>}
+            {picks.map((p) => (
+              <tr key={p.model}>
+                <td>{p.model}</td>
+                <td>{regimes[p.regime]}</td>
+                <td className="screen-numeric">{p.confidence != null ? p.confidence.toFixed(2) : "—"}</td>
+                <td>{hitMark(p.hit)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function Scoring({ retro }: { retro: RetroData }) {
+  const s = retro.scoring;
+  return (
+    <Card className="screen-panel">
+      <h2>판단 채점</h2>
+      <PickTable title="오전 (시가→종가)" picks={s.morning} decision={s.morning_decision ? `${regimes[s.morning_decision]} 거래` : "쉼"} actual={s.actual} />
+      {(s.midday.length > 0 || s.midday_actual) && (
+        <PickTable title="정오 (정오→종가)" picks={s.midday} decision={s.midday_decision ? `재계획 ${regimes[s.midday_decision]}` : "오전 유지"} actual={s.midday_actual} />
+      )}
     </Card>
   );
 }
@@ -94,20 +234,19 @@ export default function Retro({ market, mode }: { market: Market; mode: Mode }) 
   if (!("data" in state)) return empty("회고를 불러오는 중입니다.");
   const view = state.data;
   if (!view) return empty("이 날은 거래 기록이 없습니다");
-  const { retro, notes } = view;
+  const { retro, notes, modes } = view;
   if (!retro.code && retro.rest === "NotTradingDay") return empty("휴장일입니다");
   const afterword = (
     <>
+      <Scoring retro={retro} />
       <Instruments retro={retro} />
       <Issues retro={retro} />
-      {notes.length ? notes.map((note) => <Note key={note.model} note={note} />) : (
-        <Card className="screen-panel screen-state"><p role="status">아직 AI 회고가 없습니다. 장 마감 후 외부 작업이 작성합니다.</p></Card>
-      )}
+      <NotesSection notes={notes} />
     </>
   );
   // 쉬는 날에도 세 종목 결과·운영 이슈는 "무엇을 샀어야 했나"를 보여 준다.
   if (!retro.code) {
-    return <div className="screen-data">{nav}<Card className="screen-panel screen-state"><p role="status">이 날은 쉬는 판단이었습니다</p></Card>{afterword}</div>;
+    return <div className="screen-data">{nav}<Card className="screen-panel screen-state"><p role="status">이 날은 쉬는 판단이었습니다</p></Card><ModeCompare modes={modes} />{afterword}</div>;
   }
 
   const { best, actual, midday } = retro;
@@ -127,6 +266,7 @@ export default function Retro({ market, mode }: { market: Market; mode: Mode }) 
         <StatCard label="정오 재계획 득실" value={middayGain != null ? signedWon(middayGain) : "—"} tone={middayGain != null ? tone(middayGain) : "neutral"}
           detail={!midday ? "정오 재계획 없음" : midday.morning_kept_pnl_krw == null ? "오전 계획 결과를 계산하지 못함" : `오전 유지 시 ${signedWon(midday.morning_kept_pnl_krw)} → 실제 ${signedWon(midday.actual_pnl_krw)}`} />
       </div>
+      <ModeCompare modes={modes} />
       {!retro.bars.length ? (
         <Card className="screen-panel screen-state"><p role="status">분봉은 장 마감(15:30) 후에 저장됩니다.</p></Card>
       ) : (

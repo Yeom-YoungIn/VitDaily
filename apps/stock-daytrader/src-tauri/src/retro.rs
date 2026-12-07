@@ -72,6 +72,27 @@ pub struct OpsIssue {
     pub last: NaiveTime,
 }
 
+/// 모델 하나의 판단과 채점(실제 장 유형이 없으면 hit은 None).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Pick {
+    pub model: String,
+    pub regime: Regime,
+    pub confidence: Option<f64>,
+    pub hit: Option<bool>,
+}
+
+/// 오전(시가→종가)·정오(정오→종가) 판단 채점.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Scoring {
+    pub morning: Vec<Pick>,
+    pub morning_decision: Option<Regime>,
+    pub actual: Option<Regime>,
+    pub midday: Vec<Pick>,
+    /// 정오에 계획을 바꿨을 때만 그 장 유형
+    pub midday_decision: Option<Regime>,
+    pub midday_actual: Option<Regime>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Retro {
     pub date: NaiveDate,
@@ -90,6 +111,7 @@ pub struct Retro {
     pub instruments: Vec<InstrumentOutcome>,
     pub midday: Option<MiddayReview>,
     pub issues: Vec<OpsIssue>,
+    pub scoring: Scoring,
 }
 
 /// 외부 AI가 `retros/<date>/`에 쓴 회고 설명.
@@ -122,6 +144,59 @@ pub struct RetroCause {
 pub struct RetroView {
     pub retro: Retro,
     pub notes: Vec<RetroNote>,
+    /// 그날 모의·실전 기록이 둘 다 있을 때만 [모의, 실전] 순서로 채운다.
+    pub modes: Vec<ModeSummary>,
+}
+
+/// 모의 vs 실전 비교 한 칸.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModeSummary {
+    pub mode: TradingMode,
+    pub morning: String,
+    pub midday: Option<String>,
+    pub buys: usize,
+    pub sells: usize,
+    pub realized_pnl_krw: f64,
+    pub order_failures: usize,
+    /// 가장 많이 나온 거부 코드와 횟수(예: "APBK0952 38")
+    pub top_failure: Option<String>,
+    pub exit: Option<String>,
+}
+
+pub fn mode_summary(record: &DayRecord, events: &[Event]) -> ModeSummary {
+    use crate::judgment::regime_ko;
+    let morning = match (&record.plan.decision, &record.plan.instrument) {
+        (Decision::Trade { regime, .. }, Some(i)) => format!("{} → {}", regime_ko(*regime), i.code),
+        (Decision::Trade { regime, .. }, None) => regime_ko(*regime).to_string(),
+        (Decision::Rest { .. }, _) => "쉼".to_string(),
+    };
+    let midday = match &record.midday_outcome {
+        Some(MiddayOutcome::Applied { decision: Decision::Trade { regime, .. }, .. }) => Some(format!("재계획 {}", regime_ko(*regime))),
+        Some(MiddayOutcome::Applied { .. }) => Some("재계획 쉼".to_string()),
+        Some(MiddayOutcome::KeptMorning { .. }) => Some("오전 유지".to_string()),
+        Some(MiddayOutcome::Refused { reason }) => Some(format!("재계획 거부({reason})")),
+        Some(MiddayOutcome::Skipped { .. }) | None => None,
+    };
+    // 주문 실패 메시지 끝의 "KIS <거부 코드> <사유>"에서 코드를 센다.
+    let failures: Vec<&Event> = events.iter().filter(|e| e.message.starts_with("주문 실패")).collect();
+    let mut codes: BTreeMap<&str, usize> = BTreeMap::new();
+    for e in &failures {
+        if let Some(code) = e.message.split("KIS ").nth(1).and_then(|rest| rest.split_whitespace().next()) {
+            *codes.entry(code).or_default() += 1;
+        }
+    }
+    let top_failure = codes.into_iter().max_by_key(|&(code, n)| (n, std::cmp::Reverse(code))).map(|(code, n)| format!("{code} {n}"));
+    ModeSummary {
+        mode: record.mode,
+        morning,
+        midday,
+        buys: record.fills.iter().filter(|f| f.side == Side::Buy).count(),
+        sells: record.fills.iter().filter(|f| f.side == Side::Sell).count(),
+        realized_pnl_krw: record.realized_pnl_krw,
+        order_failures: failures.len(),
+        top_failure,
+        exit: record.exit_reason.map(|e| exit_ko(e).to_string()),
+    }
 }
 
 pub fn load_notes(shared_dir: &Path, mode: TradingMode, date: NaiveDate) -> Vec<RetroNote> {
@@ -225,6 +300,30 @@ pub fn compute(record: &DayRecord, day_bars: &BTreeMap<String, Vec<Bar>>, index:
         instruments: instrument_outcomes(record, day_bars, index, mapping, risk, times, fee_rate, slippage_pct),
         midday: midday_review(record, day_bars, index, mapping, risk, times, fee_rate, slippage_pct),
         issues: ops_issues(events),
+        scoring: scoring(record),
+    }
+}
+
+fn scoring(record: &DayRecord) -> Scoring {
+    let picks = |judgments: &[crate::judgment::Judgment], actual: Option<Regime>| -> Vec<Pick> {
+        judgments.iter()
+            .filter_map(|j| Some(Pick { model: j.model_id.clone(), regime: j.regime?, confidence: j.confidence, hit: actual.map(|a| j.regime == Some(a)) }))
+            .collect()
+    };
+    let trade = |d: &Decision| match d {
+        Decision::Trade { regime, .. } => Some(*regime),
+        Decision::Rest { .. } => None,
+    };
+    Scoring {
+        morning: picks(&record.judgments, record.actual_regime),
+        morning_decision: trade(&record.plan.decision),
+        actual: record.actual_regime,
+        midday: picks(&record.midday_judgments, record.midday_actual_regime),
+        midday_decision: match &record.midday_outcome {
+            Some(MiddayOutcome::Applied { decision, .. }) => trade(decision),
+            _ => None,
+        },
+        midday_actual: record.midday_actual_regime,
     }
 }
 
@@ -504,6 +603,48 @@ mod tests {
         let mut rec = record(trade(), Some(inst()), vec![]);
         rec.midday_outcome = Some(MiddayOutcome::KeptMorning { reason: "같은 장 유형".into() });
         assert_eq!(run(&rec, &rising()).midday, None);
+    }
+
+    #[test]
+    fn scoring_marks_each_model_against_actual() {
+        let j = |m: &str, r| crate::journal::tests::judgment(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(), m, r);
+        let mut rec = record(Decision::Trade { regime: Regime::Down, share: 0.6, voters: vec![] }, Some(inst()), vec![]);
+        rec.judgments = vec![j("a", Regime::Up), j("b", Regime::Down)];
+        rec.midday_judgments = vec![j("c", Regime::Sideways)];
+        rec.midday_outcome = Some(applied_sideways());
+        (rec.actual_regime, rec.midday_actual_regime) = (Some(Regime::Down), Some(Regime::Down));
+        let s = run(&rec, &[]).scoring;
+        assert_eq!(s.morning.iter().map(|p| (p.model.as_str(), p.hit)).collect::<Vec<_>>(), [("a", Some(false)), ("b", Some(true))]);
+        assert_eq!((s.morning_decision, s.actual), (Some(Regime::Down), Some(Regime::Down)));
+        assert_eq!((s.midday[0].hit, s.midday_decision, s.midday_actual), (Some(false), Some(Regime::Sideways), Some(Regime::Down)));
+    }
+
+    #[test]
+    fn scoring_without_actual_has_no_hits() {
+        let mut rec = record(trade(), Some(inst()), vec![]);
+        rec.judgments = vec![crate::journal::tests::judgment(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(), "a", Regime::Up)];
+        assert_eq!(run(&rec, &[]).scoring.morning.iter().map(|p| p.hit).collect::<Vec<_>>(), [None]);
+    }
+
+    #[test]
+    fn mode_summary_counts_fills_and_groups_order_failures() {
+        let fills = vec![fill(Side::Buy, 100.0, "09:20"), fill(Side::Sell, 102.0, "10:00"), fill(Side::Buy, 101.0, "13:00")];
+        let mut rec = record(Decision::Trade { regime: Regime::Down, share: 0.6, voters: vec![] }, Some(inst()), fills);
+        rec.mode = TradingMode::Live;
+        rec.midday_outcome = Some(applied_sideways());
+        rec.exit_reason = Some(crate::risk::ExitReason::UserStop);
+        let fail = |code: &str| event("12:52", Level::Error, &format!("주문 실패 Buy {{ code: \"069500\", qty: 1 }}: TTTC0012U HTTP 200 OK: KIS {code} 사유"));
+        let events = [fail("APBK0952"), fail("APBK0952"), fail("APBK1497"), event("13:00", Level::Error, "분봉 조회 실패")];
+        let m = mode_summary(&rec, &events);
+        assert_eq!((m.mode, m.morning.as_str(), m.midday.as_deref()), (TradingMode::Live, "하락 → 122630", Some("재계획 횡보")));
+        assert_eq!((m.buys, m.sells, m.realized_pnl_krw), (2, 1, 200.0));
+        assert_eq!((m.order_failures, m.top_failure.as_deref(), m.exit.as_deref()), (3, Some("APBK0952 2"), Some("사용자 중지")));
+    }
+
+    #[test]
+    fn mode_summary_of_quiet_rest_day() {
+        let m = mode_summary(&record(Decision::Rest { reason: RestReason::NoJudgments }, None, vec![]), &[]);
+        assert_eq!((m.morning.as_str(), m.midday, m.order_failures, m.top_failure), ("쉼", None, 0, None));
     }
 
     fn event(time: &str, level: Level, message: &str) -> Event {

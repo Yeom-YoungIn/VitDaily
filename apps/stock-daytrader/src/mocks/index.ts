@@ -297,8 +297,28 @@ function retroView(date: string): RetroView {
         { regime: "sideways", code: "069500", name: "KODEX 200", strategy_pnl_krw: (sell.price - buy.price) * buy.qty, strategy_exit: "손절", hold_pnl_krw: -6_100 },
       ],
       midday: { morning_kept_pnl_krw: 11_940, actual_pnl_krw: (sell.price - buy.price) * buy.qty },
+      scoring: {
+        morning: [
+          { model: "Claude-Opus-5.5-High", regime: "up", confidence: 0.4, hit: false },
+          { model: "Claude-Sonnet-5.5-High", regime: "down", confidence: 0.38, hit: true },
+          { model: "Codex-Astra-6.2-High", regime: "down", confidence: 0.43, hit: true },
+          { model: "Codex-Sol-6.2-High", regime: "sideways", confidence: 0.39, hit: false },
+          { model: "Codex-Sol-6.2-MAX", regime: "down", confidence: 0.46, hit: true },
+        ],
+        morning_decision: "down", actual: "down",
+        midday: [
+          { model: "claude-opus-5-5-high", regime: "down", confidence: 0.37, hit: true },
+          { model: "codex-astra-6.2-high", regime: "sideways", confidence: 0.37, hit: false },
+          { model: "codex-sol-6.2-high", regime: "sideways", confidence: 0.39, hit: false },
+        ],
+        midday_decision: "sideways", midday_actual: "down",
+      },
       issues: [{ level: "ERROR", service: "Order Worker", message: "주문 실패 Buy { code: \"069500\", qty: 1 }: KIS APBK0952 주문가능금액을 초과 했습니다", count: 68, first: "12:52:04", last: "13:59:04" }],
     },
+    modes: [
+      { mode: "Paper", morning: "하락 → 114800", midday: "재계획 횡보", buys: 3, sells: 2, realized_pnl_krw: 4_140, order_failures: 0, top_failure: null, exit: null },
+      { mode: "Live", morning: "하락 → 114800", midday: "재계획 횡보", buys: 0, sells: 0, realized_pnl_krw: 0, order_failures: 39, top_failure: "APBK0952 38", exit: "사용자 중지" },
+    ],
     notes: [
       { model: "claude", written_at: `${date}T16:10:00+09:00`, summary: "오전 하락 판단은 맞았지만 정오에 횡보로 바꿔 손실이 났어요.",
         judgment_review: "오전 하락(5표 중 3표)은 맞았고, 정오 횡보(3표 중 2표)는 틀렸어요. 정오에 하락을 고른 모델만 맞았어요.",
@@ -308,6 +328,11 @@ function retroView(date: string): RetroView {
       { model: "codex", written_at: `${date}T16:12:00+09:00`, summary: "최적 구간은 10시 30분 이후 반등이었어요.",
         judgment_review: "", causes: [],
         buy_reason: "초반 변동성이 커서 신호가 불안정했어요.", sell_reason: "손절 이후 반등을 놓쳤어요.", suggestions: [] },
+      { model: "codex-sol-6.2-high", written_at: `${date}T16:14:00+09:00`, summary: "하락 종목이 정답이었는데 정오에 갈아탔어요.",
+        judgment_review: "오전 하락은 맞고 정오 횡보는 틀렸어요.",
+        causes: [{ stage: "판단", text: "정오 횡보 판단이 틀렸어요." }, { stage: "종목", text: "하락 종목 114800이 세 종목 중 가장 나았어요(시가 보유 +15,200원)." }],
+        buy_reason: null, sell_reason: null,
+        suggestions: ["[제안] 실전 투입금을 주문가능금액 ÷ 1.4 이하로 낮춘다 (주문 실패)"] },
     ],
   };
 }

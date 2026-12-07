@@ -680,6 +680,13 @@
 }
 
 .retro-suggestions { margin: 8px 0 0; padding-inline-start: 20px; list-style: disc; }
+.retro-picks + .retro-picks { margin-top: 20px; }
+.retro-stage + .retro-stage { margin-top: 16px; }
+.retro-stage h3 { margin-bottom: 6px; }
+.retro-stage p { margin: 4px 0; }
+.retro-raw > summary { cursor: pointer; padding: 8px 0; color: var(--secondary); font-weight: 600; }
+.retro-raw[open] > summary { margin-bottom: 8px; }
+.retro-raw > .card + .card { margin-top: 12px; }
 .screen-date { position: relative; }
 
 .screen-date-trigger {

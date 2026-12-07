@@ -261,13 +261,18 @@ pub fn get_trades(market: Market, mode: TradingMode, from: NaiveDate, to: NaiveD
     Ok(rows)
 }
 
+/// 장중이면 엔진 화면의 오늘 기록, 아니면 저장된 일지.
+fn day_record(market: Market, mode: TradingMode, date: NaiveDate, engines: &State<Shared>) -> Result<Option<journal::DayRecord>, String> {
+    let live = engines.lock().unwrap().handle((market, mode)).and_then(|h| h.view.lock().unwrap().day_record.clone());
+    let live = live.filter(|day| day.mode == mode && day.date == date);
+    live.map_or_else(|| journal::load_day(&engine_dir(market, mode), date), |day| Ok(Some(day))).map_err(|e| format!("{e:#}"))
+}
+
 #[tauri::command]
 pub fn get_retro(market: Market, mode: TradingMode, date: NaiveDate, engines: State<Shared>) -> Result<Option<crate::retro::RetroView>, String> {
     let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_engine(market, mode);
     let dir = engine_dir(market, mode);
-    let live = engines.lock().unwrap().handle((market, mode)).and_then(|h| h.view.lock().unwrap().day_record.clone());
-    let live = live.filter(|day| day.mode == mode && day.date == date);
-    let Some(record) = live.map_or_else(|| journal::load_day(&dir, date), |day| Ok(Some(day))).map_err(|e| format!("{e:#}"))? else {
+    let Some(record) = day_record(market, mode, date, &engines)? else {
         return Ok(None);
     };
     let read_bars = |name: &str| -> Result<Vec<crate::strategy::Bar>, String> {
@@ -282,7 +287,25 @@ pub fn get_retro(market: Market, mode: TradingMode, date: NaiveDate, engines: St
     let index = read_bars(crate::runtime::index_bars_name(market))?;
     let events = crate::events::query(&dir, market, date, date, None, None, None);
     let retro = crate::retro::compute(&record, &day_bars, &index, &events, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate, settings.backtest_slippage_pct);
-    Ok(Some(crate::retro::RetroView { retro, notes: crate::retro::load_notes(&data_dir(), mode, date) }))
+    let other_mode = match mode {
+        TradingMode::Paper => TradingMode::Live,
+        TradingMode::Live => TradingMode::Paper,
+    };
+    // 비교 카드는 보조 정보라 다른 모드 일지를 못 읽어도 회고는 보여 준다.
+    let modes = match day_record(market, other_mode, date, &engines) {
+        Ok(Some(other)) => {
+            let other_events = crate::events::query(&engine_dir(market, other_mode), market, date, date, None, None, None);
+            let mut both = vec![crate::retro::mode_summary(&record, &events), crate::retro::mode_summary(&other, &other_events)];
+            both.sort_by_key(|m| m.mode != TradingMode::Paper);
+            both
+        }
+        Ok(None) => vec![],
+        Err(e) => {
+            log::warn!("{other_mode:?} 일지를 읽지 못해 모드 비교를 생략: {e}");
+            vec![]
+        }
+    };
+    Ok(Some(crate::retro::RetroView { retro, notes: crate::retro::load_notes(&data_dir(), mode, date), modes }))
 }
 
 #[tauri::command]
