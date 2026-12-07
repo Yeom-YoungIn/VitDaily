@@ -445,8 +445,7 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
                 let e = s.for_market(market).engines;
                 [(TradingMode::Paper, e.paper.enabled), (TradingMode::Live, e.live.enabled)].map(|(mode, on)| (market, mode, on, m.status((market, mode))))
             })
-            // 미장은 토스 실전만 있다.
-            .filter(|(market, mode, ..)| (*market, *mode) != (Market::Us, TradingMode::Paper))
+            .filter(|(market, mode, ..)| market.has_engine(*mode))
             .collect()
     };
     // 국장 키는 모드별 KIS 묶음, 미장 키는 토스 묶음이다.
@@ -584,6 +583,14 @@ fn normalize_mapping_codes(settings: &mut Settings) -> Result<(), String> {
 /// 엔진 켜기·끄기는 `set_engine_enabled`만 바꾼다. 화면이 들고 있던 오래된 값으로 덮지 않는다.
 fn save_keeping_enabled(dir: &Path, mut settings: Settings) -> anyhow::Result<()> {
     let cur = config::load_settings(dir)?;
+    // 미장 월 평가액은 기준 금액 + 이번 달 손익이라, 기준 금액을 바꾸면 월 기준도 그 시점으로 다시 잡는다.
+    if cur.us.monthly_base_usd != settings.us.monthly_base_usd {
+        let edir = crate::storage::engine_dir_in(dir, Market::Us, TradingMode::Live);
+        let mut st = config::load_state(&edir)?;
+        if st.monthly_baseline.take().is_some() {
+            config::save_state(&edir, &st)?;
+        }
+    }
     for market in [Market::Kr, Market::Us] {
         let (from, to) = (cur.for_market(market).engines, settings.engines_mut(market));
         to.paper.enabled = from.paper.enabled;
@@ -777,6 +784,22 @@ mod tests {
             assert!(!error.starts_with("설정을 저장하지 못했습니다"), "{error}");
             assert!(!dir.path().join("settings.json").exists());
         }
+    }
+
+    #[test]
+    fn changing_us_monthly_base_resets_us_month_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let edir = crate::storage::engine_dir_in(dir.path(), Market::Us, TradingMode::Live);
+        let baseline = |d: &Path| config::load_state(d).unwrap().monthly_baseline;
+        let mut st = config::load_state(&edir).unwrap();
+        st.monthly_baseline = Some(config::MonthlyBaseline { month: "2026-12".into(), value_krw: 100.0, mode: TradingMode::Live });
+        config::save_state(&edir, &st).unwrap();
+        let mut s = Settings::default();
+        save_settings_at(dir.path(), s.clone()).unwrap();
+        assert!(baseline(&edir).is_some(), "기준 금액이 그대로면 월 기준을 유지한다");
+        s.us.monthly_base_usd = 200.0;
+        save_settings_at(dir.path(), s).unwrap();
+        assert!(baseline(&edir).is_none(), "기준 금액을 바꾸면 다음 계획에서 월 기준을 다시 잡는다");
     }
 
     #[test]

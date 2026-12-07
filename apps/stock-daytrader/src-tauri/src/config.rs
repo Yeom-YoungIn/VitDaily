@@ -20,6 +20,13 @@ pub enum Market {
     Us,
 }
 
+impl Market {
+    /// 그 시장에 있는 엔진인지. 미장은 토스 실전만 있다(토스에는 모의투자가 없다).
+    pub fn has_engine(self, mode: TradingMode) -> bool {
+        !(self == Market::Us && mode == TradingMode::Paper)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Times {
     pub judge_deadline: String,

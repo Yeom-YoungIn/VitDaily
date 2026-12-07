@@ -279,18 +279,15 @@ pub async fn launch(
         runtime::record_event(&edir, Level::Error, "Broker API", &format!("{broker_name} 초기 연결 실패"), Some(format!("{e:#}")));
         notify(&app, key, &format!("자동매매가 시작되지 않았습니다(설정 또는 {broker_name} 자격증명 확인): {e:#}"));
     };
+    if !market.has_engine(mode) {
+        let e = anyhow::anyhow!("미장은 모의투자를 지원하지 않습니다(토스 실전만)");
+        fail(&e);
+        return Err(e);
+    }
     let settings = config::load_settings(&dir).inspect_err(fail)?;
-    let market_dir = market_dir_in(&dir, market);
     if market == Market::Us {
-        let broker = launch_toss(&settings, mode, &edir).await.inspect_err(fail)?;
-        runtime::record_event(&edir, Level::Info, "Broker API", "토스 인증 확인", None);
-        {
-            let mut view = view.lock().unwrap();
-            view.api_latency_ms = broker.api_latency_ms();
-            view.broker_ok = view.api_latency_ms.map(|_| true);
-        }
-        let may_write = move |kind| shared.lock().unwrap().may_write(key, kind);
-        return Ok(Box::pin(ENGINE.scope(prefix(key), runtime::run(app, broker, market, mode, edir, market_dir, dir, view, rx, may_write))));
+        let broker = ENGINE.scope(prefix(key), launch_toss(&settings, &edir)).await.inspect_err(fail)?;
+        return Ok(engine_run(app, shared, key, broker, view, rx, broker_name));
     }
     // 토큰 파일은 모드별 한 곳(국장 엔진 폴더의 kis_token.json)에 둔다.
     let build = |mode| {
@@ -308,21 +305,26 @@ pub async fn launch(
         .map(Arc::new);
     let kis = shared_client(&shared, mode, || build(mode).map(|c| c.with_index_source(index_source))).inspect_err(fail)?;
     ENGINE.scope(prefix(key), kis.check_connection()).await.inspect_err(fail)?;
-    runtime::record_event(&edir, Level::Info, "Broker API", "KIS 인증 확인", None);
+    Ok(engine_run(app, shared, key, kis, view, rx, broker_name))
+}
+
+/// 인증을 마친 브로커로 화면 연결 상태를 채우고 엔진 런타임을 만든다.
+fn engine_run<B: Broker + 'static>(app: AppHandle, shared: Shared, key: EngineKey, broker: B, view: Arc<Mutex<RuntimeView>>, rx: mpsc::UnboundedReceiver<Request>, broker_name: &str) -> EngineRun {
+    let (market, mode) = key;
+    let (dir, edir) = (data_dir(), engine_dir(market, mode));
+    runtime::record_event(&edir, Level::Info, "Broker API", &format!("{broker_name} 인증 확인"), None);
     {
         let mut view = view.lock().unwrap();
-        view.api_latency_ms = kis.api_latency_ms();
+        view.api_latency_ms = broker.api_latency_ms();
         view.broker_ok = view.api_latency_ms.map(|_| true);
     }
     let may_write = move |kind| shared.lock().unwrap().may_write(key, kind);
-    Ok(Box::pin(ENGINE.scope(prefix(key), runtime::run(app, kis, market, mode, edir, market_dir, dir, view, rx, may_write))))
+    let market_dir = market_dir_in(&dir, market);
+    Box::pin(ENGINE.scope(prefix(key), runtime::run(app, broker, market, mode, edir, market_dir, dir, view, rx, may_write)))
 }
 
-/// 미장 토스 브로커. 토스에는 모의투자가 없어 실전만 연다.
-async fn launch_toss(settings: &config::Settings, mode: TradingMode, edir: &Path) -> anyhow::Result<TossClient> {
-    if mode == TradingMode::Paper {
-        anyhow::bail!("미장은 모의투자를 지원하지 않습니다(토스 실전만)");
-    }
+/// 미장 토스 브로커(실전)
+async fn launch_toss(settings: &config::Settings, edir: &Path) -> anyhow::Result<TossClient> {
     let creds = toss::load_credentials(&Keychain)?.ok_or_else(|| anyhow::anyhow!("키체인 {}/{} 없음", crate::kis::KEYRING_SERVICE, toss::TOSS_ACCOUNT))?;
     let us = &settings.us;
     let backoff = std::time::Duration::from_millis(us.toss_rate_limit_backoff_ms);
@@ -349,8 +351,8 @@ pub fn start_enabled(app: &AppHandle, shared: &Shared) {
         for market in [Market::Kr, Market::Us] {
             let e = &s.for_market(market).engines;
             for (mode, on) in [(TradingMode::Paper, e.paper.enabled), (TradingMode::Live, e.live.enabled)] {
-                // 미장 모의는 없다(토스 실전만). 예전 설정에 켜져 있어도 시작하지 않는다.
-                if !on || (market, mode) == (Market::Us, TradingMode::Paper) {
+                // 예전 설정에 미장 모의가 켜져 있어도 시작하지 않는다.
+                if !on || !market.has_engine(mode) {
                     continue;
                 }
                 let key = (market, mode);

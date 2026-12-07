@@ -159,10 +159,18 @@ pub(crate) fn parse_holdings(v: &Value) -> anyhow::Result<(Vec<Held>, f64)> {
     Ok((held, total))
 }
 
-/// 엔진이 낸 주문 하나와 지금까지 장부에 반영한 누적 체결
+/// 엔진이 낸 주문 하나와 지금까지 장부에 반영한 누적 체결. 보내기 전에 적어 두고, 결과를 모르면 `id`가 빈 채로 남는다.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct OwnedOrder {
+    /// 토스 주문번호. 빈 값이면 아직 주문 목록에서 찾지 못한 결과 불명 주문이다.
     pub id: String,
+    #[serde(default)]
+    pub qty: u64,
+    /// 보낸 지정가("80.25")
+    #[serde(default)]
+    pub price: String,
+    #[serde(default)]
+    pub placed_at: Option<DateTime<FixedOffset>>,
     pub code: String,
     pub side: Side,
     /// 주문한 미국 동부 날짜
@@ -195,7 +203,43 @@ pub(crate) struct Held {
     pub last: f64,
 }
 
+/// 결과 불명 주문 `u`와 종목·방향·수량·지정가가 같고 보낸 뒤(1분 여유) 접수된 주문 중 장부에 없는 가장 이른 주문번호
+pub(crate) fn match_unresolved(list: &Value, u: &OwnedOrder, known: &[String]) -> Option<String> {
+    let earliest = u.placed_at? - chrono::Duration::minutes(1);
+    let price: f64 = u.price.parse().ok()?;
+    let side = match u.side {
+        Side::Buy => "BUY",
+        Side::Sell => "SELL",
+    };
+    list["result"]["orders"]
+        .as_array()?
+        .iter()
+        .filter(|o| o["symbol"].as_str() == Some(u.code.as_str()) && o["side"].as_str() == Some(side))
+        .filter(|o| dec(o, "quantity").ok() == Some(u.qty as f64) && dec(o, "price").is_ok_and(|p| (p - price).abs() < 0.0005))
+        .filter_map(|o| Some((time_field(o, "orderedAt").ok()?, o["orderId"].as_str()?)))
+        .filter(|(at, id)| *at >= earliest && !known.iter().any(|k| k == id))
+        .min_by_key(|(at, _)| *at)
+        .map(|(_, id)| id.to_string())
+}
+
 impl Ledger {
+    /// 지난 날짜 주문은 장 마감 뒤 자동 취소되므로 종결로 본다. 끝내 찾지 못한 결과 불명 주문은 지우고 알릴 문구를 돌려준다.
+    pub fn close_past(&mut self, today: NaiveDate) -> Vec<String> {
+        let mut notes = Vec::new();
+        self.orders.retain_mut(|o| {
+            if o.date >= today {
+                return true;
+            }
+            if o.id.is_empty() {
+                notes.push(format!("{} 결과 불명 {:?} 주문({}주 @{})을 주문 목록에서 찾지 못해 장부에서 뺍니다. 토스 앱에서 확인하세요", o.code, o.side, o.qty, o.price));
+                return false;
+            }
+            o.done = true;
+            true
+        });
+        notes
+    }
+
     /// 주문 상세를 반영한다. 늘어난 체결만 보유 수량·평단에 더하거나 뺀다.
     pub fn apply(&mut self, id: &str, s: &OrderSnapshot) {
         let Some(o) = self.orders.iter_mut().find(|o| o.id == id) else { return };
@@ -401,11 +445,25 @@ impl TossClient {
         Ok(last)
     }
 
-    /// 즉시 체결용 지정가 주문. 결과를 모르면 같은 멱등키로 한 번 다시 보내 앞 주문의 번호를 받는다.
+    /// 즉시 체결용 지정가 주문. 보내기 전에 장부에 적어 두고, 결과를 모르면 같은 멱등키로 한 번 다시 보내 앞 주문의 번호를 받는다.
+    /// 그래도 모르면 번호 없이 장부에 남겨 다음 동기화 때 주문 목록에서 찾는다.
     async fn order(&self, side: Side, code: &str, qty: u64) -> anyhow::Result<String> {
         let price = limit_price(side, self.price(code).await?, self.limit_offset_pct)?;
         let now = Market::Us.now();
         let client_order_id = format!("sd-{}", chrono::Utc::now().timestamp_micros());
+        let intent = OwnedOrder {
+            id: String::new(), qty, price: price.clone(), placed_at: Some(now), code: code.to_string(), side,
+            date: now.date_naive(), filled: 0, amount: 0.0, filled_at: None, done: false,
+        };
+        {
+            let mut ledger = self.ledger.lock().await;
+            ledger.orders.push(intent.clone());
+            // 적어 두지 못하면 체결을 놓칠 수 있으므로 보내지 않는다.
+            if let Err(e) = self.save(&ledger) {
+                ledger.orders.pop();
+                return Err(Rejected(format!("장부 저장 실패로 주문하지 않음: {e:#}")).into());
+            }
+        }
         let body = json!({
             "clientOrderId": client_order_id, "symbol": code, "side": match side { Side::Buy => "BUY", Side::Sell => "SELL" },
             "orderType": "LIMIT", "timeInForce": "DAY", "quantity": qty.to_string(), "price": price,
@@ -421,39 +479,97 @@ impl TossClient {
                 }
             }
             r => r,
-        }?;
-        let id = sent["result"]["orderId"].as_str().ok_or_else(|| anyhow!("orderId 없음"))?.to_string();
+        };
         let mut ledger = self.ledger.lock().await;
-        ledger.orders.push(OwnedOrder { id: id.clone(), code: code.to_string(), side, date: now.date_naive(), filled: 0, amount: 0.0, filled_at: None, done: false });
-        self.save(&ledger)?;
-        log::info!("toss order {side:?} {code} x{qty} @{price} accepted: {id}");
-        Ok(id)
+        // 그사이 동기화가 주문 목록에서 찾아 번호를 붙였을 수 있어 번호를 빼고 찾는다.
+        let pos = ledger.orders.iter().position(|o| o.placed_at == intent.placed_at && o.code == intent.code && o.side == intent.side);
+        let result = match (sent, pos) {
+            (Ok(v), Some(i)) => match v["result"]["orderId"].as_str() {
+                Some(id) => {
+                    ledger.orders[i].id = id.to_string();
+                    Ok(id.to_string())
+                }
+                None => Err(anyhow!("orderId 없음")),
+            },
+            (Err(e), Some(i)) if e.downcast_ref::<Rejected>().is_some() => {
+                ledger.orders.remove(i);
+                Err(e)
+            }
+            (r, _) => r.and_then(|_| Err(anyhow!("장부에서 보낸 주문을 찾지 못함"))),
+        };
+        if let Err(e) = self.save(&ledger) {
+            // 메모리 장부에는 남아 있어 다음 저장 때 기록된다.
+            log::error!("ledger save failed after order: {e:#}");
+        }
+        if let Ok(id) = &result {
+            log::info!("toss order {side:?} {code} x{qty} @{price} accepted: {id}");
+        }
+        result
     }
 
     fn save(&self, ledger: &Ledger) -> anyhow::Result<()> {
         crate::storage::write_json_atomic(&self.dir.join(LEDGER_FILE), ledger).context("자동매매 장부 저장 실패")
     }
 
-    /// 미종결 엔진 주문의 상세를 읽어 장부에 반영한다. 지난 날짜의 종결 주문은 지운다.
+    /// 결과 불명 주문을 주문 목록(진행 중·종료)에서 찾는다.
+    async fn resolve(&self, u: &OwnedOrder, known: &[String]) -> anyhow::Result<Option<String>> {
+        let placed = u.placed_at.ok_or_else(|| anyhow!("결과 불명 주문에 보낸 시각이 없음"))?.with_timezone(&crate::clock::kst());
+        let day = placed.date_naive();
+        let range = [("symbol", u.code.clone()), ("from", day.to_string()), ("to", (day + chrono::Duration::days(1)).to_string())];
+        for status in ["OPEN", "CLOSED"] {
+            let mut q = range.to_vec();
+            q.extend([("status", status.to_string()), ("limit", "100".to_string())]);
+            let v = self.call(Method::GET, "/api/v1/orders", &q, None, true).await?;
+            if let Some(id) = match_unresolved(&v, u, known) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 결과 불명 주문을 찾아 잇고, 미종결 엔진 주문의 상세를 읽어 장부에 반영한다. 지난 날짜 주문은 종결로 보고 오래된 것은 지운다.
     async fn sync(&self, ledger: &mut Ledger) -> anyhow::Result<()> {
         let before = ledger.clone();
         let today = Market::Us.now().date_naive();
-        ledger.orders.retain(|o| !o.done || o.date >= today);
-        let open: Vec<String> = ledger.orders.iter().filter(|o| !o.done).map(|o| o.id.clone()).collect();
-        let mut result = Ok(());
-        for id in open {
-            match self.call(Method::GET, &format!("/api/v1/orders/{id}"), &[], None, true).await.and_then(|v| parse_order_detail(&v)) {
-                Ok(s) => ledger.apply(&id, &s),
-                Err(e) => {
-                    result = Err(e.context("엔진 주문 체결 조회 실패"));
-                    break;
-                }
-            }
+        let result = self.sync_orders(ledger, today).await;
+        for n in ledger.close_past(today) {
+            log::warn!("{n}");
+            crate::runtime::record_event(&self.dir, Level::Warn, "Broker API", &n, None);
         }
+        ledger.orders.retain(|o| !o.done || o.date >= today);
         if *ledger != before {
             self.save(ledger)?;
         }
         result
+    }
+
+    async fn sync_orders(&self, ledger: &mut Ledger, today: NaiveDate) -> anyhow::Result<()> {
+        for i in 0..ledger.orders.len() {
+            if ledger.orders[i].id.is_empty() {
+                let known: Vec<String> = ledger.orders.iter().map(|o| o.id.clone()).filter(|id| !id.is_empty()).collect();
+                match self.resolve(&ledger.orders[i], &known).await.context("결과 불명 주문 확인 실패")? {
+                    Some(id) => ledger.orders[i].id = id,
+                    None => continue,
+                }
+            }
+            let o = &ledger.orders[i];
+            if o.done || o.id.is_empty() {
+                continue;
+            }
+            let id = o.id.clone();
+            match self.call(Method::GET, &format!("/api/v1/orders/{id}"), &[], None, true).await.and_then(|v| parse_order_detail(&v)) {
+                Ok(s) => ledger.apply(&id, &s),
+                // 주문을 찾을 수 없는 등 확실한 거부는 다시 물어도 같으므로 추적을 멈춘다(계좌를 바꾼 경우 등).
+                Err(e) if e.downcast_ref::<Rejected>().is_some() && ledger.orders[i].date <= today => {
+                    let msg = format!("엔진 주문 {} {} 상세를 조회할 수 없어 장부 추적을 멈춥니다. 토스 앱에서 체결을 확인하세요", ledger.orders[i].code, id);
+                    log::warn!("{msg}");
+                    crate::runtime::record_event(&self.dir, Level::Warn, "Broker API", &msg, Some(format!("{e:#}")));
+                    ledger.orders[i].done = true;
+                }
+                Err(e) => return Err(e.context("엔진 주문 체결 조회 실패")),
+            }
+        }
+        Ok(())
     }
 
     async fn usd_krw(&self) -> Option<f64> {
@@ -602,7 +718,36 @@ mod tests {
     }
 
     fn order(id: &str, code: &str, side: Side) -> OwnedOrder {
-        OwnedOrder { id: id.into(), code: code.into(), side, date: d(2026, 12, 7), filled: 0, amount: 0.0, filled_at: None, done: false }
+        OwnedOrder { id: id.into(), qty: 0, price: String::new(), placed_at: None, code: code.into(), side, date: d(2026, 12, 7), filled: 0, amount: 0.0, filled_at: None, done: false }
+    }
+
+    fn listed(id: &str, side: &str, qty: &str, price: &str, at: &str) -> Value {
+        json!({"orderId": id, "symbol": "TQQQ", "side": side, "orderType": "LIMIT", "timeInForce": "DAY", "status": "FILLED",
+               "price": price, "quantity": qty, "currency": "USD", "orderedAt": at, "execution": {"filledQuantity": qty}})
+    }
+
+    #[test]
+    fn unresolved_order_matches_same_order_sent_after_it() {
+        let placed = DateTime::parse_from_rfc3339("2026-12-07T23:35:00+09:00").unwrap();
+        let u = OwnedOrder { qty: 5, price: "80.25".into(), placed_at: Some(placed), ..order("", "TQQQ", Side::Buy) };
+        let list = json!({"result": {"orders": [
+            listed("manual", "BUY", "5", "80.30", "2026-12-07T23:35:01+09:00"),
+            listed("before", "BUY", "5", "80.25", "2026-12-07T23:20:00+09:00"),
+            listed("known", "BUY", "5", "80.25", "2026-12-07T23:35:01+09:00"),
+            listed("mine", "BUY", "5", "80.250", "2026-12-07T23:35:02+09:00"),
+        ]}});
+        assert_eq!(match_unresolved(&list, &u, &["known".to_string()]).as_deref(), Some("mine"));
+        let sell = OwnedOrder { side: Side::Sell, ..u };
+        assert_eq!(match_unresolved(&list, &sell, &[]), None, "방향이 다르면 엔진 주문이 아니다");
+    }
+
+    #[test]
+    fn past_orders_close_and_unresolved_ones_drop() {
+        let mut l = Ledger { orders: vec![order("b1", "TQQQ", Side::Buy), order("", "TQQQ", Side::Sell), order("t1", "TQQQ", Side::Buy)], ..Default::default() };
+        l.orders[2].date = d(2026, 12, 8);
+        let notes = l.close_past(d(2026, 12, 8));
+        assert_eq!(l.orders.iter().map(|o| (o.id.as_str(), o.done)).collect::<Vec<_>>(), [("b1", true), ("t1", false)]);
+        assert_eq!(notes.len(), 1, "찾지 못한 결과 불명 주문은 알린다");
     }
 
     #[test]

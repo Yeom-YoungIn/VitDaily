@@ -30,9 +30,11 @@ export default function Holdings({ market, mode }: { market: Market; mode: Mode 
   const stockValue = positions.reduce((sum, position) => sum + position.eval_krw, 0);
   const cost = positions.reduce((sum, position) => sum + position.avg_price * position.qty, 0);
   const pnl = stockValue - cost;
-  const composition = stockValue + data.cash_krw;
-  const compositionKnown = composition > 0 && stockValue >= 0 && data.cash_krw >= 0;
-  const stockShare = compositionKnown ? 100 * stockValue / composition : null;
+  // 미장 총 평가 자산은 토스 계좌 전체라 구성도 직접 보유분을 포함한 주식 평가금액으로 나눈다.
+  const accountStock = market === "Us" ? data.total_eval_krw - data.cash_krw : stockValue;
+  const composition = accountStock + data.cash_krw;
+  const compositionKnown = composition > 0 && accountStock >= 0 && data.cash_krw >= 0;
+  const stockShare = compositionKnown ? 100 * accountStock / composition : null;
   const cashShare = stockShare === null ? null : 100 - stockShare;
   const term = query.trim().toLowerCase();
   const shown = positions.filter((position) => !term || `${position.name} ${position.code}`.toLowerCase().includes(term));
@@ -59,7 +61,7 @@ export default function Holdings({ market, mode }: { market: Market; mode: Mode 
             {cashShare !== null && <span style={{ width: `${cashShare}%` }} />}
           </div>
           <div className="screen-composition-key">
-            <div><span className="screen-dot screen-dot-blue" />{market === "Us" ? "자동매매 주식 평가금액" : "주식 평가금액"}<strong>{won(stockValue)}{shareText(stockShare)}</strong></div>
+            <div><span className="screen-dot screen-dot-blue" />{market === "Us" ? "주식 평가금액(직접 보유 포함)" : "주식 평가금액"}<strong>{won(accountStock)}{shareText(stockShare)}</strong></div>
             <div><span className="screen-dot screen-dot-light" />예수금<strong>{won(data.cash_krw)}{shareText(cashShare)}</strong></div>
           </div>
         </Card>
