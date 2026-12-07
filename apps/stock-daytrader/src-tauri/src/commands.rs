@@ -530,7 +530,7 @@ fn validate_risk(settings: &Settings) -> Result<(), String> {
         ("미장", "실전 투자", &us.live.risk),
     ] {
         let pcts = [r.per_trade_stop_pct, r.daily_loss_pct, r.invalidation_move_pct, r.sideways_invalidation_pct, r.monthly_loss_pct];
-        if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 {
+        if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 || r.buy_retry_cooldown_min == 0 {
             return Err(format!("{market} {mode} 위험 한도는 0보다 커야 합니다. {market} 화면의 설정에서 ‘{mode}’ 탭을 확인하세요."));
         }
     }

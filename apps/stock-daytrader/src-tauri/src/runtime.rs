@@ -535,6 +535,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         applied: None,
         pending: None,
         sell_failures: 0,
+        buy_reject_alerted: Vec::new(),
         positions_unknown: !positions_ok,
         morning: plan,
         startup: mode,
@@ -741,6 +742,14 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     (decision, true)
 }
 
+/// 계좌 쪽 사유라 곧바로 다시 내도 거절될 KIS 매수 거절 코드와 그 설명.
+// shortcut: 확인된 코드만 담았다, 다른 계좌 거절 코드를 만나면 여기에 추가한다.
+const EXTERNAL_REJECTS: [(&str, &str); 2] = [("APBK0952", "잔액 부족(주문가능금액 초과)"), ("APBK1497", "계좌 권한 없음(파생ETF 미신청)")];
+
+fn external_reject(why: &str) -> Option<&'static str> {
+    EXTERNAL_REJECTS.iter().find(|(code, _)| why.contains(code)).map(|(_, cause)| *cause)
+}
+
 fn plan_for(settings: &Settings, date: NaiveDate, decision: Decision) -> DayPlan {
     let instrument = match &decision {
         Decision::Trade { regime: Regime::Up, .. } => Some(settings.mapping.up.clone()),
@@ -834,6 +843,8 @@ struct DayRun<'a, B, N> {
     applied: Option<BTreeMap<(Side, String), (u64, f64)>>,
     pending: Option<Pending>,
     sell_failures: u32,
+    /// 외부 요인 매수 거절 알림(실전은 Slack 포함)을 보낸 사유. 사유별로 하루 한 번만 보낸다.
+    buy_reject_alerted: Vec<&'static str>,
     /// 시작 때 잔고 조회가 실패했으면 성공할 때까지 틱마다 다시 읽는다.
     positions_unknown: bool,
     /// 오전 계획. 재계획해도 일지의 `plan`은 이것이다.
@@ -1073,7 +1084,17 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.error("Order Worker", format!("주문 실패 {a:?}: {why}"));
         self.session.on_order_failed(a);
         match a {
-            Action::Buy { code, qty } => (self.notify)(&format!("매수 실패 {code} {qty}주: {why}")),
+            Action::Buy { code, qty } => match external_reject(why) {
+                Some(cause) => {
+                    self.session.pause_buys();
+                    if !self.buy_reject_alerted.contains(&cause) {
+                        self.buy_reject_alerted.push(cause);
+                        let minutes = self.settings.risk.buy_retry_cooldown_min;
+                        (self.notify)(&format!("매수 실패 {code} {qty}주: {cause}. {minutes}분 동안 새 매수를 멈추고, 전략이 다시 신호를 내면 매수합니다\n{why}"));
+                    }
+                }
+                None => (self.notify)(&format!("매수 실패 {code} {qty}주: {why}")),
+            },
             Action::Sell { code, qty, .. } => {
                 self.sell_failures += 1;
                 record_event(self.dir, Level::Warn, "Order Worker", "매도 재시도 예정", Some(format!("{code} {qty}주, 연속 실패 {}회", self.sell_failures)));
@@ -2170,6 +2191,26 @@ mod tests {
         failed.broker.fail_next_sells.store(1, std::sync::atomic::Ordering::SeqCst);
         failed.run();
         assert!(failed.view.lock().unwrap().last_error.as_deref().is_some_and(|e| e.starts_with("주문 실패")), "주문 실패는 브로커 조회가 성공해도 남긴다");
+    }
+
+    #[test]
+    fn external_buy_rejection_pauses_and_alerts_once_per_cause() {
+        // 밴드 0의 RangeRevert는 매 분봉 진입 신호를 내서 재시도 간격이 드러난다.
+        let mut day = Day::new();
+        day.settings.mapping.up.strategy = StrategyKind::RangeRevert { band_pct: 0.0 };
+        *day.broker.reject_buys_with.lock().unwrap() = Some("TTTC0012U HTTP 200 OK: KIS APBK0952 주문가능금액을 초과 했습니다".into());
+        day.run();
+        let buys = day.broker.calls.lock().unwrap().iter().filter(|c| c.starts_with("buy:")).count();
+        assert!((2..=80).contains(&buys), "09:05~15:15을 5분 간격으로만 다시 산다: {buys}");
+        let notes = day.notes.lock().unwrap();
+        assert_eq!(notes.iter().filter(|n| n.contains("매수 실패")).count(), 1, "알림(실전은 Slack 포함)은 사유별 하루 한 번: {notes:?}");
+
+        let mut other = Day::new();
+        other.settings.mapping.up.strategy = StrategyKind::RangeRevert { band_pct: 0.0 };
+        *other.broker.reject_buys_with.lock().unwrap() = Some("KIS EGW00215 초당 거래건수를 초과하였습니다".into());
+        other.run();
+        let buys = other.broker.calls.lock().unwrap().iter().filter(|c| c.starts_with("buy:")).count();
+        assert!(buys > 300, "일시적 거절은 다음 분봉에 다시 산다: {buys}");
     }
 
     #[test]

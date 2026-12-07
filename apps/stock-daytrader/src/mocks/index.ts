@@ -16,7 +16,7 @@ const usMapping = {
 const defaultRisk = {
   per_trade_stop_pct: 1.5, daily_loss_pct: 2, invalidation_move_pct: 0.7,
   sideways_invalidation_pct: 1, monthly_loss_pct: 8, max_entries_per_day: 3,
-  trailing_start_pct: 2, trailing_pct: 1,
+  trailing_start_pct: 2, trailing_pct: 1, buy_retry_cooldown_min: 5,
 };
 let settings: Settings = {
   mode: "Paper",

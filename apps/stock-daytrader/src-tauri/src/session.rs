@@ -49,6 +49,10 @@ pub struct DaySession {
     entries: u32,
     /// 결과를 모르는 매수가 있으면 이중 진입을 막으려고 그날 신규 진입을 끊는다.
     entries_blocked: bool,
+    /// 마지막으로 매수를 낸 분봉 시각
+    last_buy_at: Option<NaiveTime>,
+    /// 외부 요인 매수 거절 뒤 다시 매수할 수 있는 분봉 시각
+    buy_retry_at: Option<NaiveTime>,
     realized: f64,
     fills: Vec<Fill>,
     day_open: Option<f64>,
@@ -84,6 +88,8 @@ impl DaySession {
             ended: None,
             entries: 0,
             entries_blocked: false,
+            last_buy_at: None,
+            buy_retry_at: None,
             realized: 0.0,
             fills: Vec::new(),
             day_open: None,
@@ -160,6 +166,7 @@ impl DaySession {
         if self.ended.is_some()
             || self.exit_only
             || self.entries_blocked
+            || self.buy_retry_at.is_some_and(|at| bar.time < at)
             || self.entries >= self.risk.max_entries_per_day
             || qty < 1.0
         {
@@ -172,6 +179,7 @@ impl DaySession {
             return vec![];
         }
         self.entries += 1;
+        self.last_buy_at = Some(bar.time);
         self.issue(Action::Buy { code: i.code.clone(), qty: qty as u64 })
     }
 
@@ -257,6 +265,12 @@ impl DaySession {
         true
     }
 
+    /// 잔액 부족·권한 없음처럼 곧바로 다시 내도 거절될 매수는 마지막 매수 분봉부터 설정한 분만큼 쉰다.
+    pub fn pause_buys(&mut self) {
+        let minutes = chrono::Duration::minutes(self.risk.buy_retry_cooldown_min.into());
+        self.buy_retry_at = self.last_buy_at.map(|t| t + minutes);
+    }
+
     pub fn on_order_failed(&mut self, action: &Action) {
         // 일부라도 체결된 매수는 진입으로 센다.
         let untouched = matches!(&self.pending, Some((Action::Buy { qty, .. }, left)) if left == qty);
@@ -295,6 +309,7 @@ impl DaySession {
         }
         self.plan = plan;
         self.ended = None;
+        self.buy_retry_at = None; // 거절은 이전 종목 사유라 새 종목 진입을 막지 않는다
         self.invalidation_off = true;
         self.times.entry_start = now;
         self.day_open = None;
@@ -456,6 +471,43 @@ mod tests {
         assert_eq!(s.ended(), Some(ExitReason::DailyLossLimit));
         assert_eq!(step(&mut s, t(9, 8), 9_700.0), vec![]);
         assert_eq!(s.fills().len(), 2);
+    }
+
+    #[test]
+    fn rejected_buy_waits_cooldown_before_retrying() {
+        let mut s = session(StrategyKind::RangeRevert { band_pct: 0.3 }, false);
+        let first = Bar { open: 10_100.0, ..bar(t(9, 5), 10_000.0) };
+        let a = s.on_bar(&first, 1000.0, 1000.0);
+        assert_eq!(a, vec![Action::Buy { code: CODE.into(), qty: 100 }]);
+        s.on_order_failed(&a[0]);
+        s.pause_buys();
+        for m in 6..10 {
+            assert_eq!(step(&mut s, t(9, m), 10_000.0), vec![], "09:{m:02}은 거절 후 5분 안이다");
+        }
+        assert_eq!(step(&mut s, t(9, 10), 10_000.0), vec![Action::Buy { code: CODE.into(), qty: 100 }]);
+    }
+
+    #[test]
+    fn replan_clears_buy_pause() {
+        let mut s = session(StrategyKind::RangeRevert { band_pct: 0.3 }, false);
+        let first = Bar { open: 10_100.0, ..bar(t(9, 5), 10_000.0) };
+        let a = s.on_bar(&first, 1000.0, 1000.0);
+        s.on_order_failed(&a[0]);
+        s.pause_buys();
+        let mut plan = s.plan().clone();
+        plan.decision = Decision::Trade { regime: Regime::Sideways, share: 1.0, voters: vec![] };
+        plan.instrument = Some(Instrument { code: "069500".into(), name: String::new(), strategy: StrategyKind::OpenEntry });
+        s.replan(plan, t(9, 6)).unwrap();
+        assert!(matches!(step(&mut s, t(9, 6), 10_000.0).as_slice(), [Action::Buy { .. }]), "새 종목은 이전 종목의 거절로 쉬지 않는다");
+    }
+
+    #[test]
+    fn temporary_buy_failure_retries_next_bar() {
+        let mut s = session(StrategyKind::RangeRevert { band_pct: 0.3 }, false);
+        let first = Bar { open: 10_100.0, ..bar(t(9, 5), 10_000.0) };
+        let a = s.on_bar(&first, 1000.0, 1000.0);
+        s.on_order_failed(&a[0]);
+        assert_eq!(step(&mut s, t(9, 6), 10_000.0), vec![Action::Buy { code: CODE.into(), qty: 100 }], "쉬라는 지시가 없으면 바로 다시 산다");
     }
 
     #[test]

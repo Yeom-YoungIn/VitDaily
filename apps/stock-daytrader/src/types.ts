@@ -149,6 +149,7 @@ export interface RiskSettings {
   max_entries_per_day: number;
   trailing_start_pct: number;
   trailing_pct: number;
+  buy_retry_cooldown_min: number;
 }
 export interface Mapping { up: Instrument; down: Instrument; sideways: Instrument }
 export interface EngineSettings { enabled: boolean; daily_budget_krw: number; mapping: Mapping; risk: RiskSettings }
