@@ -20,15 +20,22 @@ EXITS = {
     "ForceClose": "강제 청산", "UserStop": "사용자 중지", "Carryover": "이월 정리",
     "Replan": "갈아타기", "TrailingStop": "익절(트레일링)",
 }
-FEATURE_SOURCES = {
-    "sox": "sox_pct", "nasdaq": "nasdaq_pct", "sp500": "sp500_pct",
-    "usdkrw_change": "usdkrw_change_pct", "kospi200_prev": "kospi200_prev_pct",
-    "night_futures": "kospi200_night_futures_pct", "foreign_net_buy": "foreign_net_buy_krw_bn",
-    "institution_net_buy": "institution_net_buy_krw_bn", "samsung_prev": "samsung_prev_pct",
-    "hynix_prev": "hynix_prev_pct", "foreign_intraday": "foreign_intraday_krw_bn",
-    "institution_intraday": "institution_intraday_krw_bn",
+INDICATORS = {
+    "sox": ("sox_pct", "SOX"),
+    "nasdaq": ("nasdaq_pct", "나스닥"),
+    "sp500": ("sp500_pct", "S&P 500"),
+    "usdkrw_change": ("usdkrw_change_pct", "환율"),
+    "kospi200_prev": ("kospi200_prev_pct", "전일 KOSPI200"),
+    "night_futures": ("kospi200_night_futures_pct", "야간선물"),
+    "foreign_net_buy": ("foreign_net_buy_krw_bn", "외국인"),
+    "institution_net_buy": ("institution_net_buy_krw_bn", "기관"),
+    "samsung_prev": ("samsung_prev_pct", "삼성전자"),
+    "hynix_prev": ("hynix_prev_pct", "SK하이닉스"),
+    "foreign_intraday": ("foreign_intraday_krw_bn", "오전 외국인"),
+    "institution_intraday": ("institution_intraday_krw_bn", "오전 기관"),
 }
 FLOW_KEYS = ("prev_intraday", "trend_5d", "streak", "reversals_3d")
+TREND_SESSIONS = 5
 DEFAULTS = {
     "weights_morning": {
         "sox": 2, "nasdaq": 1, "sp500": 0.5, "usdkrw_change": 1,
@@ -92,12 +99,30 @@ def pct(start, end):
     return None
 
 
-def load_daily(data):
+def load_daily(data, journals):
     rows = {}
     for row in items(read_json(Path(data) / "history/kospi200_daily.json")):
         if iso_day(obj(row).get("date")) and pct(row.get("open"), row.get("close")) is not None:
             rows[row["date"]] = row
+    for day, records in journals.items():
+        if day in rows:
+            continue
+        for record in records.values():
+            opening, closing = record.get("index_open"), record.get("index_close")
+            if not is_closed(record) and pct(opening, closing) is not None:
+                rows[day] = {"date": day, "open": opening, "close": closing}
+                break
     return [rows[day] for day in sorted(rows)]
+
+
+def previous_session(data, date, journals, last_daily):
+    manifest = obj(read_json(data / "history/manifest.json"))
+    closed = {day for day in items(manifest.get("non_trading")) if iso_day(day)}
+    closed.update(day for day, records in journals.items() if all(map(is_closed, records.values())))
+    day = calendar_date.fromisoformat(date) - timedelta(days=1)
+    while day.isoformat() != last_daily and (day.weekday() >= 5 or day.isoformat() in closed):
+        day -= timedelta(days=1)
+    return day.isoformat()
 
 
 def korean_features(daily, date):
@@ -107,8 +132,8 @@ def korean_features(daily, date):
         return features
     last = prior[-1]
     features["prev_intraday"] = pct(last["open"], last["close"])
-    if len(prior) >= 5:
-        features["trend_5d"] = pct(prior[-5]["close"], last["close"])
+    if len(prior) > TREND_SESSIONS:
+        features["trend_5d"] = pct(prior[-(TREND_SESSIONS + 1)]["close"], last["close"])
     if len(prior) >= 2:
         streak = 0
         for a, b in zip(reversed(prior[:-1]), reversed(prior[1:])):
@@ -175,7 +200,7 @@ def raw_judgments(folder, date, deadline):
 def median_indicators(judgments):
     rows = [obj(j.get("indicators")) for j in judgments]
     result = {}
-    for key in FEATURE_SOURCES.values():
+    for key, _ in INDICATORS.values():
         values = [row[key] for row in rows if number(row.get(key))]
         result[key] = statistics.median(values) if values else None
     return result
@@ -189,16 +214,19 @@ def short(value, limit=160):
 
 
 def note_evidence(folder, before, applied):
-    notes = []
+    latest = {}
     for path in sorted(folder.glob("*.json")):
         note = obj(read_json(path))
         stamp = timestamp(note.get("written_at"))
-        if stamp is not None and stamp.date().isoformat() >= before:
+        model = note.get("model")
+        if (stamp is None or stamp.date().isoformat() >= before
+                or not isinstance(model, str) or not isinstance(note.get("summary"), str)):
             continue
-        notes.append((stamp or datetime.min.replace(tzinfo=KST), note))
+        if model not in latest or stamp > latest[model][0]:
+            latest[model] = (stamp, note)
     causes = {}
     replan_review = None
-    for _, note in sorted(notes, key=lambda entry: entry[0]):
+    for _, note in sorted(latest.values(), key=lambda entry: entry[0]):
         for cause in items(note.get("causes")):
             stage = obj(cause).get("stage")
             explanation = short(obj(cause).get("text"))
@@ -244,12 +272,12 @@ def midday_label(outcome):
     return None
 
 
-def load_days(data, before, *, cfg=None):
-    root = Path(data)
-    if cfg is None:
-        cfg = load_config(root)
-    morning_deadline = time.fromisoformat(cfg["morning_deadline"])
-    noon_deadline = time.fromisoformat(cfg["midday_deadline"])
+def is_closed(record):
+    decision = obj(obj(record.get("plan")).get("decision"))
+    return obj(decision.get("Rest")).get("reason") == "NotTradingDay"
+
+
+def load_journals(root, before):
     grouped = {}
     for mode in MODES:
         for path in (root / mode / "journal").glob("*.json"):
@@ -257,14 +285,23 @@ def load_days(data, before, *, cfg=None):
             if not iso_day(date) or date >= before:
                 continue
             record = obj(read_json(path))
-            if record.get("date") != date:
-                continue
-            rest = obj(obj(obj(record.get("plan")).get("decision")).get("Rest"))
-            if rest.get("reason") != "NotTradingDay":
+            if record.get("date") == date:
                 grouped.setdefault(date, {})[mode] = record
+    return grouped
+
+
+def load_days(data, before, *, cfg=None, journals=None):
+    root = Path(data)
+    if cfg is None:
+        cfg = load_config(root)
+    if journals is None:
+        journals = load_journals(root, before)
+    morning_deadline = time.fromisoformat(cfg["morning_deadline"])
+    noon_deadline = time.fromisoformat(cfg["midday_deadline"])
 
     days = []
-    for date, records in sorted(grouped.items()):
+    for date, by_mode in sorted(journals.items()):
+        records = {mode: record for mode, record in by_mode.items() if not is_closed(record)}
         scored = [r for r in records.values() if r.get("actual_regime") in REGIMES]
         if not scored:
             continue
@@ -336,7 +373,7 @@ def flow_days(daily, date, midday, cfg, threshold, *, gap=None):
         if gap is not None:
             today["gap"] = gap
     candidates = []
-    for row in daily[5:]:
+    for row in daily[TREND_SESSIONS + 1:]:
         if row["date"] >= date:
             break
         features = korean_features(daily, row["date"])
@@ -359,10 +396,8 @@ def print_card(distance, day, midday):
     indicators = day["indicators"]
     if midday:
         indicators = indicators | {k: v for k, v in day["midday_indicators"].items() if v is not None}
-    labels = ("SOX", "나스닥", "S&P 500", "환율", "전일 KOSPI200", "야간선물",
-              "외국인", "기관", "삼성전자", "SK하이닉스", "오전 외국인", "오전 기관")
     visible = []
-    for label, key in zip(labels, FEATURE_SOURCES.values()):
+    for key, label in INDICATORS.values():
         value = indicators[key]
         if value is not None:
             unit = "%" if key.endswith("_pct") else "십억원"
@@ -414,8 +449,13 @@ def main(argv):
         parser.error("indicators must be finite")
     midday = args.mode == "midday"
     cfg = load_config(args.data)
-    daily = load_daily(args.data)
-    today = korean_features(daily, args.date) | supplied
+    journals = load_journals(args.data, args.date)
+    daily = load_daily(args.data, journals)
+    prior = [row["date"] for row in daily if row["date"] < args.date]
+    last_daily = prior[-1] if prior else None
+    expected = previous_session(args.data, args.date, journals, last_daily)
+    missing_daily = last_daily != expected
+    today = supplied if missing_daily else korean_features(daily, args.date) | supplied
     weights = cfg["weights_morning"]
     if midday:
         weights = weights | cfg["weights_midday_extra"]
@@ -423,7 +463,7 @@ def main(argv):
 
     candidates = []
     events = []
-    for day in load_days(args.data, args.date, cfg=cfg):
+    for day in load_days(args.data, args.date, cfg=cfg, journals=journals):
         indicators = day["indicators"]
         features = korean_features(daily, day["date"])
         tags = day["events"]
@@ -433,7 +473,7 @@ def main(argv):
             if day["morning_regime"] in REGIMES and args.morning_regime:
                 features["morning_regime"] = int(day["morning_regime"] != args.morning_regime)
             tags = tags | day["midday_events"]
-        for key, source in FEATURE_SOURCES.items():
+        for key, (source, _) in INDICATORS.items():
             features[key] = indicators[source]
         candidates.append((features, day | {"events": tags}))
         events.append(tags)
@@ -447,10 +487,15 @@ def main(argv):
     for distance, day in cards:
         print_card(distance, day, midday)
 
-    flow = flow_days(daily, args.date, midday, cfg, regime_threshold(args.data), gap=args.gap)
-    prior = [r["date"] for r in daily if r["date"] < args.date]
-    basis = f" · 마지막 일봉 {prior[-1]}" if prior else ""
-    print(f"\n한국 장 흐름 유사일 {len(flow)}일 / 비교한 날 {max(0, len(prior) - 5)}일{basis}")
+    basis = f" · 마지막 일봉 {last_daily}" if last_daily else ""
+    if missing_daily:
+        print(f"\n경고: 일봉 누락 {expected} · 일봉으로 계산하는 한국 특징과 흐름 비교 생략")
+        flow = []
+        flow_compared = 0
+    else:
+        flow = flow_days(daily, args.date, midday, cfg, regime_threshold(args.data), gap=args.gap)
+        flow_compared = max(0, len(prior) - (TREND_SESSIONS + 1))
+    print(f"\n한국 장 흐름 유사일 {len(flow)}일 / 비교한 날 {flow_compared}일{basis}")
     counts = Counter()
     for distance, entry in flow:
         f = entry["features"]

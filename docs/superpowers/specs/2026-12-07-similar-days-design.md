@@ -38,7 +38,7 @@
 
 - `paper/journal/<날짜>.json`, `live/journal/<날짜>.json`: 일지(DayRecord). judgments(지표·이벤트·판단), plan, fills, realized_pnl_krw, actual_regime, midday_judgments, midday_outcome, midday_index, index_open, midday_actual_regime.
 - `judgments/<날짜>/*.json`, `judgments/<날짜>/midday/*.json`: 원본 판단 파일. 앱은 모르는 `indicators` 칸을 일지에 옮길 때 버리므로, **지표는 일지가 아니라 이 원본에서 읽는다.** 같은 날 여러 모델 파일이 있으면 각 지표의 null 아닌 값 중앙값을 쓴다.
-- `history/kospi200_daily.json`: KOSPI200 일봉(date, open, close), 2025-11-17부터 약 1년. 한국 장 흐름 특징을 계산한다.
+- `history/kospi200_daily.json`: KOSPI200 일봉(date, open, close), 2025-11-17부터 약 1년. 한국 장 흐름 특징을 계산한다. 일봉에 없는 날짜는 검색일 전 일지의 유효한 시가·종가로 보충한다. 주말과 확인된 휴장일을 제외한 직전 거래일 데이터가 비면 경고를 표시하고 일봉 특징과 한국 흐름 비교를 생략한다.
 - `retros/<날짜>/<모드>/*.json`: 회고 메모. 새 형식의 `causes[{stage, text}]`. 옛 형식이면 summary만.
 - 휴장일(`plan.decision.Rest.reason == "NotTradingDay"`)과 `actual_regime`이 없는 날(장중 종료·오늘)은 카드에서 뺀다. 오늘 날짜도 뺀다.
 
@@ -56,7 +56,7 @@
 ```
 
 - 지표는 그날 원본 판단 파일들의 지표 중앙값(1절).
-- 원인은 그날 그 모드 회고 메모들의 causes를 단계별로 합치고 단계당 한 줄만 남긴다(첫 메모 우선).
+- 원인은 그날 그 모드의 모델별 최신 유효 회고 메모에서 읽고 단계당 한 줄만 남긴다. 작성 시각이 없거나 유효하지 않은 메모는 건너뛴다.
 - 손익은 `realized_pnl_krw`를 쓴다. 정오에 계획이 바뀐 날은 "정오 재계획 → <장 유형>"으로 적는다.
 
 ### 3. 유사도
@@ -64,7 +64,7 @@
 - 미국 특징(애널리스트 지표): `sox_pct`, `nasdaq_pct`, `sp500_pct`, `usdkrw_change_pct`.
 - 한국 특징 — 스크립트가 일봉에서 계산(그날 기준 직전 거래일까지만 사용):
   - `prev_intraday_pct`: 전일 시가→종가 %
-  - `trend_5d_pct`: 직전 5거래일 누적 종가 등락 %
+  - `trend_5d_pct`: 직전 6개 종가로 계산한 5거래일 누적 등락 %
   - `streak`: 연속 상승(+)·하락(−) 일수(종가 기준)
   - `reversals_3d`: 직전 3거래일 중 장중 방향이 시가 갭 방향과 반대였던 날 수(갭 = 시가 − 전일 종가)
 - 한국 특징 — 애널리스트 지표: `kospi200_prev_pct`, `foreign_net_buy_krw_bn`, 새 칸 `kospi200_night_futures_pct`(야간선물 등락, 예상 갭), `institution_net_buy_krw_bn`, `samsung_prev_pct`, `hynix_prev_pct`(6절).
