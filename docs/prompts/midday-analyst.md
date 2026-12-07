@@ -116,6 +116,12 @@ confidence는 "이 판단이 맞을 확률"에 대한 너의 추정치다(0.0–
   "model_id": "MODEL_ID 값",
   "status": "ok",
   "regime": "up",
+  "forecast": {
+    "model_version": "MODEL_ID",
+    "prompt_version": "kr-midday-v2",
+    "inputs": ["판단 시점까지 확인한 자료의 시각·출처·관측값"],
+    "p_up": 0.40, "p_down": 0.35, "p_sideways": 0.25
+  },
   "confidence": 0.55,
   "reasons": [
     "오전 +1.2% 상승 후 외국인 순매수 지속",
@@ -147,6 +153,7 @@ confidence는 "이 판단이 맞을 확률"에 대한 너의 추정치다(0.0–
 }
 
 status: "ok" | "market_closed" | "insufficient_data". 조사가 거의 불가능했다면 insufficient_data로 쓰고 regime과 confidence는 null로 둔다.
+- `forecast`: 기존 판단을 마친 뒤 같은 응답에서 같은 예측 구간의 세 장세 확률을 각각 0~1, 합계 1로 기록한다. 예시 숫자는 실제 추정으로 교체한다. 최댓값에 맞춰 기존 판단을 바꾸지 않는다. model_version에는 자동화 프롬프트 첫 줄의 MODEL_ID 값을 그대로 복사한다. prompt_version에는 `kr-midday-v2`를 쓴다. inputs에는 실제 사용한 마감 전 입력만 적는다. status가 ok가 아니면 forecast는 생략한다.
 
 regime: "up" | "down" | "sideways" | null
 
