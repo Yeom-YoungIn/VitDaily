@@ -192,3 +192,16 @@ launchctl bootstrap gui/$UID ~/Library/LaunchAgents/kr.stock-daytrader.plist
 - (미장) 계획 시각(09:10 ET)의 현재가는 프리마켓 또는 전일 종가다. 1주 가능 여부는 이 값으로 판단한다.
 - (미장) TQQQ·SQQQ는 3배 레버리지·인버스 상품이다. 해외 레버리지 ETP 거래에 필요한 사전교육·예탁금 요건을 실전 계좌가 충족하는지 확인한다.
 - 레버리지·인버스 2X 상품은 실전 매수에 사전교육 이수와 기본예탁금 요건이 있다. 모의에서는 드러나지 않으므로, 실전 계좌가 요건을 충족하는지 먼저 확인한다.
+
+### 국장 손익표와 예측 기록
+
+src-tauri에서 아래 명령으로 현재 국장 모의 매핑·위험 설정을 적용한 CSV를 생성한다. 선택 인자로 history 폴더를 지정할 수 있다.
+
+```sh
+cargo run --release --example backtest -- --daily > daily.csv
+cargo run --release --example backtest -- --matrix > matrix.csv
+```
+
+투입금은 계획당 100만 원이다. KOSPI200 일봉으로 실제 장세를 판정하고 069500 분봉을 장중 지수 대용으로 사용한다. 손익(원)은 수수료와 슬리피지를 차감한다. 다음 분봉 시가 체결을 가정하며 마지막 봉의 대기 주문은 종가에 처리한다. 실제 주문 지연·부분 체결은 재현하지 않는다. matched는 실제 장세에 대응하는 계획 손익이고 best는 휴식까지 포함한 사후 최고 손익이다. matrix는 실제 장세와 가정한 계획별 일수·체결일·총손익이다.
+
+기존 국장 오전·정오 Orca 자동화의 프롬프트를 각각 이 저장소의 새 버전으로 교체하면 같은 호출에서 forecast도 수집한다. 확률 기록은 일지의 judgments와 midday_judgments에서 확인한다. forecast가 없으면 확률 평가에서 누락으로 센다. 투표는 기존 regime을 사용한다.

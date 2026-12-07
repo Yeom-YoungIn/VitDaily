@@ -3,6 +3,7 @@
 오전 판단 자동화와 별개로, 모델마다 하나씩 더 등록한다. 아래 `---` 사이의 본문을 프롬프트 칸에 붙여 넣고, 첫 줄의 `MODEL_ID`만 자동화마다 바꾼다. `MODEL_ID`는 오전 자동화와 같은 값을 쓴다.
 
 권장 설정:
+- MODEL_ID에는 해당 자동화의 실제 모델 버전과 추론 설정을 식별할 수 있는 값을 사용한다.
 - 일정: 평일 12:20 (앱은 12:00에 `context/midday.json`을 쓰고, 12:45까지 작성된 파일만 12:50에 수집한다)
 - 워크스페이스: 새로운 실행 (저장소를 수정하지 않으므로 워크트리가 필요 없다)
 - 세션: 새로 시작 (오전 대화가 섞이지 않게 한다)
@@ -74,6 +75,12 @@ MODEL_ID: claude-opus-5-5
   "model_id": "claude-opus-5-5",
   "status": "ok",
   "regime": "up",
+  "forecast": {
+    "model_version": "claude-opus-5-5",
+    "prompt_version": "kr-midday-v2",
+    "inputs": ["판단 시점까지 확인한 자료의 시각·출처·관측값"],
+    "p_up": 0.40, "p_down": 0.35, "p_sideways": 0.25
+  },
   "confidence": 0.55,
   "reasons": [
     "오전 +1.2% 상승 후 외국인 순매수 지속",
@@ -99,6 +106,7 @@ MODEL_ID: claude-opus-5-5
 
 - `status`: `"ok"` | `"market_closed"` | `"insufficient_data"`. 조사가 거의 불가능했다면 `insufficient_data`로 쓰고 `regime`과 `confidence`는 `null`로 둔다.
 - `regime`: `"up"` | `"down"` | `"sideways"` | `null`
+- `forecast`: 기존 판단을 마친 뒤 같은 응답에서 같은 예측 구간의 세 장세 확률을 각각 0~1, 합계 1로 기록한다. 예시 숫자는 실제 추정으로 교체한다. 최댓값에 맞춰 기존 판단을 바꾸지 않는다. model_version에는 첫 줄의 MODEL_ID 값을 그대로 복사한다. prompt_version에는 `kr-midday-v2`를 쓴다. inputs에는 실제 사용한 마감 전 입력만 적는다. status가 ok가 아니면 forecast는 생략한다.
 - `reasons`: 한국어 짧은 문장 2–4개. 판단을 뒤집을 수 있는 반대 근거를 하나 이상 포함한다. 보유분이 있으면 그 오후 전망 한 문장을 포함한다.
 - `indicators`: 위 키를 모두 포함한다(정오 시점에 확인한 값). 못 찾은 값은 `null`이다. 단위는 퍼센트는 %, 환율은 원, 순매수는 십억 원이다.
 

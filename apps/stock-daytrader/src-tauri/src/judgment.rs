@@ -32,12 +32,54 @@ pub struct Indicators {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Forecast {
+    pub model_version: String,
+    pub prompt_version: String,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    pub p_up: f64,
+    pub p_down: f64,
+    pub p_sideways: f64,
+}
+
+// 평가 필드 오류로 기존 매매 판단까지 탈락시키지 않는다.
+fn read_forecast<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Forecast>, D::Error> {
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let forecast = match serde_json::from_value::<Forecast>(raw) {
+        Ok(forecast) => forecast,
+        Err(error) => {
+            log::warn!("forecast omitted: {error}");
+            return Ok(None);
+        }
+    };
+    let probabilities = [forecast.p_up, forecast.p_down, forecast.p_sideways];
+    let valid_version = !forecast.model_version.trim().is_empty()
+        && forecast.model_version.trim() != "MODEL_ID"
+        && !forecast.prompt_version.trim().is_empty();
+    if !valid_version {
+        log::warn!("forecast omitted: missing model or prompt version");
+        return Ok(None);
+    }
+    if !probabilities.iter().all(|p| (0.0..=1.0).contains(p))
+        || (probabilities.iter().sum::<f64>() - 1.0).abs() > 1e-9 {
+        log::warn!("forecast omitted for {}: invalid probabilities {:?}", forecast.model_version, probabilities);
+        return Ok(None);
+    }
+    Ok(Some(forecast))
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Judgment {
     pub schema_version: u32,
     pub date: NaiveDate,
     pub model_id: String,
     pub status: JudgmentStatus,
     pub regime: Option<Regime>,
+    #[serde(default, deserialize_with = "read_forecast", skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<Forecast>,
     pub confidence: Option<f64>,
     pub reasons: Vec<String>,
     pub indicators: Indicators,
@@ -128,6 +170,31 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         let deadline = DateTime::parse_from_rfc3339("2026-12-02T08:45:00+09:00").unwrap();
         (root, d, NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(), deadline)
+    }
+
+    #[test]
+    fn preserves_only_valid_shadow_forecasts() {
+        let (root, d, date, dl) = setup();
+        let mut value: serde_json::Value = serde_json::from_str(&json("m", "ok", r#""up""#, "2026-12-02T08:31:12+09:00")).unwrap();
+        value["forecast"] = serde_json::json!({
+            "model_version": "model-version",
+            "prompt_version": "kr-am-v2",
+            "p_up": 0.5, "p_down": 0.2, "p_sideways": 0.3,
+            "inputs": ["published evidence"]
+        });
+        let path = d.join("m.json");
+        fs::write(&path, value.to_string()).unwrap();
+        let v = load_judgments(root.path(), date, dl);
+        assert_eq!(serde_json::to_value(&v[0]).unwrap()["forecast"], value["forecast"]);
+        value["forecast"].as_object_mut().unwrap().remove("inputs");
+        fs::write(&path, value.to_string()).unwrap();
+        let partial = load_judgments(root.path(), date, dl);
+        assert_eq!(serde_json::to_value(&partial[0]).unwrap()["forecast"]["p_up"], 0.5);
+        value["forecast"]["p_up"] = serde_json::json!(0.9);
+        fs::write(path, value.to_string()).unwrap();
+        let v = load_judgments(root.path(), date, dl);
+        assert_eq!(v.len(), 1);
+        assert!(serde_json::to_value(&v[0]).unwrap().get("forecast").is_none());
     }
 
     #[test]

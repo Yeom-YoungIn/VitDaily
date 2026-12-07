@@ -234,6 +234,7 @@ pub(crate) mod tests {
             model_id: model.into(),
             status: JudgmentStatus::Ok,
             regime: Some(regime),
+            forecast: None,
             confidence: Some(0.7),
             reasons: vec![],
             indicators: Indicators {

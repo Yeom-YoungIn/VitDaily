@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use chrono::NaiveDate;
 use serde::Deserialize;
 use stock_daytrader_lib::backtest::{simulate_day, DayInput};
-use stock_daytrader_lib::config::{load_settings, Instrument, Market, RiskSettings, TradingMode};
+use stock_daytrader_lib::config::{load_settings, Instrument, Market, RiskSettings, Settings, TradingMode};
 use stock_daytrader_lib::judgment::Regime;
 use stock_daytrader_lib::scoring::actual_regime;
 use stock_daytrader_lib::storage::data_dir;
@@ -62,11 +62,73 @@ fn group(assumed: Regime, actual: Regime) -> &'static str {
     }
 }
 
+/// 모든 계획에서 같은 날짜를 비교한다. 자료가 없는 날짜는 무거래(0원)로 세지 않는다.
+fn payoff_table(history: &std::path::Path, settings: &Settings, matrix: bool) -> anyhow::Result<()> {
+    let daily: Vec<IndexDay> = serde_json::from_slice(&std::fs::read(history.join("kospi200_daily.json"))?)?;
+    let plans = [(Regime::Up, &settings.mapping.up), (Regime::Down, &settings.mapping.down),
+                 (Regime::Sideways, &settings.mapping.sideways)];
+    let mut totals = BTreeMap::new();
+    if !matrix {
+        println!("date,actual,up,down,sideways,rest,matched,best");
+    }
+    let mut daily = daily;
+    daily.sort_by_key(|day| day.date);
+    for day in daily {
+        let dir = history.join(day.date.to_string());
+        let codes: BTreeSet<_> = plans.iter().map(|(_, instrument)| instrument.code.as_str()).chain([INDEX_PROXY]).collect();
+        let mut bars = BTreeMap::new();
+        for code in codes {
+            if let Some(series) = load_bars(&dir, code).filter(|s| !s.is_empty()) {
+                bars.insert(code, series);
+            } else {
+                eprintln!("{} 제외: {code} 분봉 없음 또는 형식 오류", day.date);
+                break;
+            }
+        }
+        if !bars.contains_key(INDEX_PROXY) || !plans.iter().all(|(_, instrument)| bars.contains_key(instrument.code.as_str())) {
+            continue;
+        }
+        let actual = actual_regime(day.open, day.close, settings.scoring.regime_threshold_pct);
+        let mut pnl = [0.0; 3];
+        let mut matched = 0.0;
+        for (i, (regime, instrument)) in plans.iter().enumerate() {
+            let input = DayInput { date: day.date, regime: *regime, instrument: (*instrument).clone(),
+                bars: &bars[instrument.code.as_str()], index: &bars[INDEX_PROXY], budget_krw: BUDGET_KRW };
+            let result = simulate_day(&input, &settings.risk, &settings.times, settings.fee_rate, settings.backtest_slippage_pct)?;
+            pnl[i] = result.pnl;
+            if *regime == actual {
+                matched = result.pnl;
+            }
+            totals.entry((actual, *regime)).or_insert_with(Stats::default).add(result.pnl, !result.fills.is_empty());
+        }
+        if !matrix {
+            let [up, down, sideways] = pnl;
+            let best = pnl.into_iter().fold(0.0, f64::max);
+            println!("{},{actual:?},{up:.2},{down:.2},{sideways:.2},0,{matched:.2},{best:.2}", day.date);
+        }
+    }
+    if matrix {
+        println!("actual,plan,days,traded,total_net_krw");
+        for actual in [Regime::Up, Regime::Down, Regime::Sideways] {
+            for (plan, _) in plans {
+                let stats = totals.entry((actual, plan)).or_default();
+                println!("{actual:?},{plan:?},{},{},{:.2}", stats.days, stats.traded, stats.total);
+            }
+            println!("{actual:?},Rest,{},0,0", totals[&(actual, Regime::Up)].days);
+        }
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let dir = data_dir();
     let history = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| dir.join("history"));
     // 백테스트는 국장 모의 엔진의 위험 설정을 기준으로 한다.
     let settings = load_settings(&dir)?.for_engine(Market::Kr, TradingMode::Paper);
+    if let Some(flag @ ("--daily" | "--matrix")) = std::env::args().nth(1).as_deref() {
+        let path = std::env::args_os().nth(2).map(PathBuf::from).unwrap_or_else(|| dir.join("history"));
+        return payoff_table(&path, &settings, flag == "--matrix");
+    }
     let index_days: BTreeMap<NaiveDate, IndexDay> = std::fs::read_to_string(history.join("kospi200_daily.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<Vec<IndexDay>>(&t).ok())

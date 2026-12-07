@@ -98,6 +98,7 @@ mod tests {
             model_id: model.into(),
             status: JudgmentStatus::Ok,
             regime: Some(regime),
+            forecast: None,
             confidence: None,
             reasons: vec![],
             indicators: Indicators {
