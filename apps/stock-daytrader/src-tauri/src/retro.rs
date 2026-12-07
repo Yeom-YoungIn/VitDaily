@@ -1,5 +1,6 @@
 //! 하루 회고 계산: 그날 분봉으로 최선 거래·실제 거래·규칙별 손익을 비교한다.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime};
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::backtest::{simulate_day, DayInput};
 use crate::broker::{Fill, Side};
 use crate::config::{Instrument, Mapping, RiskSettings, Times, TradingMode};
+use crate::events::{Event, Level};
 use crate::journal::{DayRecord, MiddayOutcome};
 use crate::judgment::Regime;
 use crate::risk::{exit_ko, DayTimes};
@@ -41,6 +43,35 @@ pub struct RuleResult {
     pub exit_reason: Option<String>,
 }
 
+/// 매핑 종목 하나를 그날 샀다면: 설정된 전략으로 거래한 결과와 시가에 사서 강제 청산까지 들고 있은 결과.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InstrumentOutcome {
+    pub regime: Regime,
+    pub code: String,
+    pub name: String,
+    pub strategy_pnl_krw: Option<f64>,
+    pub strategy_exit: Option<String>,
+    pub hold_pnl_krw: Option<f64>,
+}
+
+/// 정오에 계획을 바꾼 날, 오전 계획대로 하루를 보냈다면(시뮬레이션)과 실제 실현 손익.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MiddayReview {
+    pub morning_kept_pnl_krw: Option<f64>,
+    pub actual_pnl_krw: f64,
+}
+
+/// 그날 경고·오류 이벤트를 같은 메시지끼리 묶은 것.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OpsIssue {
+    pub level: Level,
+    pub service: String,
+    pub message: String,
+    pub count: usize,
+    pub first: NaiveTime,
+    pub last: NaiveTime,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Retro {
     pub date: NaiveDate,
@@ -56,6 +87,9 @@ pub struct Retro {
     pub rules: Vec<RuleResult>,
     /// 아침 계획이 쉬기였으면 그 사유. 화면이 휴장일과 쉬는 판단을 구분한다.
     pub rest: Option<RestReason>,
+    pub instruments: Vec<InstrumentOutcome>,
+    pub midday: Option<MiddayReview>,
+    pub issues: Vec<OpsIssue>,
 }
 
 /// 외부 AI가 `retros/<date>/`에 쓴 회고 설명.
@@ -64,10 +98,24 @@ pub struct RetroNote {
     pub model: String,
     pub written_at: DateTime<FixedOffset>,
     pub summary: String,
-    pub buy_reason: String,
-    pub sell_reason: String,
+    #[serde(default)]
+    pub judgment_review: String,
+    #[serde(default)]
+    pub causes: Vec<RetroCause>,
+    /// 옛 형식(2026-12-07 이전) 회고에만 있다.
+    #[serde(default)]
+    pub buy_reason: Option<String>,
+    #[serde(default)]
+    pub sell_reason: Option<String>,
     #[serde(default)]
     pub suggestions: Vec<String>,
+}
+
+/// 손익 차이가 난 단계(판단·종목·전략·주문)와 설명.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetroCause {
+    pub stage: String,
+    pub text: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,9 +179,19 @@ pub fn retro_plan(record: &DayRecord, mapping: &Mapping, times: &Times) -> (Opti
     }
 }
 
-pub fn compute(record: &DayRecord, bars: &[Bar], index: &[Bar], mapping: &Mapping, risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Retro {
+/// 회고에 필요한 종목 분봉: 지금 매핑 세 종목과 그날 회고 대상 종목.
+pub fn retro_codes(record: &DayRecord, mapping: &Mapping, times: &Times) -> std::collections::BTreeSet<String> {
+    let mut codes: std::collections::BTreeSet<String> = [&mapping.up, &mapping.down, &mapping.sideways].into_iter().map(|i| i.code.clone()).collect();
+    codes.extend(retro_plan(record, mapping, times).0.map(|i| i.code));
+    codes
+}
+
+/// `day_bars`는 종목 코드별 그날 분봉, `events`는 그 엔진의 그날 이벤트다.
+#[allow(clippy::too_many_arguments)]
+pub fn compute(record: &DayRecord, day_bars: &BTreeMap<String, Vec<Bar>>, index: &[Bar], events: &[Event], mapping: &Mapping, risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Retro {
     let (instrument, regime) = retro_plan(record, mapping, times);
     let instrument = instrument.as_ref();
+    let bars: &[Bar] = instrument.and_then(|i| day_bars.get(&i.code)).map_or(&[], Vec::as_slice);
     let best = best_trade(bars);
     let actual = instrument.and_then(|i| actual_trade(record, &i.code));
     let missed_pct = best.as_ref().map(|b| b.return_pct - actual.as_ref().and_then(|a| a.return_pct).unwrap_or(0.0));
@@ -164,7 +222,89 @@ pub fn compute(record: &DayRecord, bars: &[Bar], index: &[Bar], mapping: &Mappin
             Decision::Rest { reason } => Some(reason.clone()),
             _ => None,
         },
+        instruments: instrument_outcomes(record, day_bars, index, mapping, risk, times, fee_rate, slippage_pct),
+        midday: midday_review(record, day_bars, index, mapping, risk, times, fee_rate, slippage_pct),
+        issues: ops_issues(events),
     }
+}
+
+fn mapped(mapping: &Mapping, regime: Regime) -> &Instrument {
+    match regime {
+        Regime::Up => &mapping.up,
+        Regime::Down => &mapping.down,
+        Regime::Sideways => &mapping.sideways,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate(record: &DayRecord, regime: Regime, instrument: &Instrument, bars: &[Bar], index: &[Bar], risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Option<crate::backtest::DayResult> {
+    let input = DayInput { date: record.date, regime, instrument: instrument.clone(), bars, index, budget_krw: record.plan.budget_krw };
+    simulate_day(&input, risk, times, fee_rate, slippage_pct).map_err(|e| log::warn!("회고 시뮬레이션 실패 {}: {e:#}", instrument.code)).ok()
+}
+
+/// `buy_price`(슬리피지 반영)에 산 `qty`주를 강제 청산 시각 직전 분봉 종가에 판 손익.
+fn hold_to_close(qty: f64, buy_price: f64, bars: &[Bar], times: &Times, fee_rate: f64, slippage_pct: f64) -> Option<f64> {
+    let close = DayTimes::from(times).ok()?.force_close;
+    let sell = bars.iter().rfind(|b| b.time <= close)?.close * (1.0 - slippage_pct / 100.0);
+    Some(qty * (sell - buy_price) - fee_rate * qty * (buy_price + sell))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn instrument_outcomes(record: &DayRecord, day_bars: &BTreeMap<String, Vec<Bar>>, index: &[Bar], mapping: &Mapping, risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Vec<InstrumentOutcome> {
+    [Regime::Up, Regime::Down, Regime::Sideways].into_iter().map(|regime| {
+        let i = mapped(mapping, regime);
+        let bars = day_bars.get(&i.code).filter(|b| !b.is_empty());
+        let sim = bars.and_then(|bars| simulate(record, regime, i, bars, index, risk, times, fee_rate, slippage_pct));
+        let hold = bars.and_then(|bars| {
+            // backtest와 같은 규칙: 진입 시작 전에 본 첫 봉일 때만 시가로 믿는다.
+            let entry_start = DayTimes::from(times).ok()?.entry_start;
+            let buy = bars.first().filter(|b| b.time < entry_start)?.open * (1.0 + slippage_pct / 100.0);
+            hold_to_close((record.plan.budget_krw as f64 / buy).floor(), buy, bars, times, fee_rate, slippage_pct)
+        });
+        InstrumentOutcome {
+            regime,
+            code: i.code.clone(),
+            name: i.name.clone(),
+            strategy_pnl_krw: sim.as_ref().map(|s| s.pnl),
+            strategy_exit: sim.and_then(|s| s.exit).map(|e| exit_ko(e).to_string()),
+            hold_pnl_krw: hold,
+        }
+    }).collect()
+}
+
+/// 오전 계획 유지 결과도 규칙 결과처럼 그날 종목에 지금 매핑의 전략을 쓴다.
+#[allow(clippy::too_many_arguments)]
+fn midday_review(record: &DayRecord, day_bars: &BTreeMap<String, Vec<Bar>>, index: &[Bar], mapping: &Mapping, risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Option<MiddayReview> {
+    if !matches!(record.midday_outcome, Some(MiddayOutcome::Applied { .. })) {
+        return None;
+    }
+    let kept = match (&record.plan.decision, &record.plan.instrument) {
+        (Decision::Trade { regime, .. }, Some(i)) => {
+            let morning = Instrument { strategy: mapped(mapping, *regime).strategy.clone(), ..i.clone() };
+            day_bars.get(&i.code).filter(|b| !b.is_empty())
+                .and_then(|bars| simulate(record, *regime, &morning, bars, index, risk, times, fee_rate, slippage_pct))
+                .map(|s| s.pnl)
+        }
+        _ => Some(0.0),
+    };
+    Some(MiddayReview { morning_kept_pnl_krw: kept, actual_pnl_krw: record.realized_pnl_krw })
+}
+
+fn ops_issues(events: &[Event]) -> Vec<OpsIssue> {
+    let mut issues: Vec<OpsIssue> = Vec::new();
+    for e in events.iter().filter(|e| e.level != Level::Info) {
+        let time = e.at.time();
+        match issues.iter_mut().find(|i| i.level == e.level && i.service == e.service && i.message == e.message) {
+            Some(i) => {
+                i.count += 1;
+                i.first = i.first.min(time);
+                i.last = i.last.max(time);
+            }
+            None => issues.push(OpsIssue { level: e.level, service: e.service.clone(), message: e.message.clone(), count: 1, first: time, last: time }),
+        }
+    }
+    issues.sort_by_key(|i| i.first);
+    issues
 }
 
 // 지금까지의 최저 low를 들고 가며 i < j 쌍 중 high[j]/low[i]가 최대인 것을 찾는다.
@@ -253,6 +393,17 @@ mod tests {
         assert_eq!(notes.iter().map(|n| (n.model.as_str(), n.summary.as_str())).collect::<Vec<_>>(), [("a", "16:00:00"), ("b", "11:00:00")]);
     }
 
+    #[test]
+    fn load_notes_reads_new_format_without_buy_sell_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let d = root.path().join("retros").join(date.to_string()).join("live");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("m.json"), r#"{"model":"m","written_at":"2026-12-08T16:00:00+09:00","summary":"s","judgment_review":"정오 횡보 판단이 틀림","causes":[{"stage":"판단","text":"정오 재계획"}],"suggestions":["[관찰] x"]}"#).unwrap();
+        let notes = load_notes(root.path(), TradingMode::Live, date);
+        assert_eq!(notes.iter().map(|n| (n.judgment_review.as_str(), n.causes.len())).collect::<Vec<_>>(), [("정오 횡보 판단이 틀림", 1)]);
+    }
+
     fn t(s: &str) -> NaiveTime {
         NaiveTime::parse_from_str(s, "%H:%M").unwrap()
     }
@@ -295,7 +446,87 @@ mod tests {
 
     fn run(rec: &DayRecord, bars: &[Bar]) -> Retro {
         let s = Settings::default();
-        compute(rec, bars, bars, &s.mapping, &s.risk, &s.times, 0.001, 0.0)
+        let day_bars = ["122630", "069500", "252670"].into_iter().map(|c| (c.to_string(), bars.to_vec())).collect();
+        compute(rec, &day_bars, bars, &[], &s.mapping, &s.risk, &s.times, 0.001, 0.0)
+    }
+
+    /// 09:00 10,000원에서 1분마다 1원씩 오른다.
+    fn rising() -> Vec<Bar> {
+        (9 * 60..=15 * 60 + 30)
+            .map(|m| {
+                let p = 10_000.0 + (m - 9 * 60) as f64;
+                Bar { time: NaiveTime::from_hms_opt(m / 60, m % 60, 0).unwrap(), open: p, high: p, low: p, close: p, volume: 1 }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn instruments_cover_all_three_mappings() {
+        let r = run(&record(trade(), Some(inst()), vec![]), &rising());
+        assert_eq!(r.instruments.iter().map(|o| (o.regime, o.code.as_str())).collect::<Vec<_>>(), [(Regime::Up, "122630"), (Regime::Down, "252670"), (Regime::Sideways, "069500")]);
+        // 100주를 10,000원에 사서 15:15 10,375원에 판다: 37,500 - 수수료 0.1% × 100 × 20,375
+        assert_eq!(r.instruments[0].hold_pnl_krw, Some(35_462.5));
+        assert!(r.instruments[0].strategy_pnl_krw.is_some());
+    }
+
+    #[test]
+    fn instrument_without_bars_has_no_result() {
+        let s = Settings::default();
+        let day_bars = BTreeMap::from([("122630".to_string(), rising())]);
+        let r = compute(&record(trade(), Some(inst()), vec![]), &day_bars, &rising(), &[], &s.mapping, &s.risk, &s.times, 0.001, 0.0);
+        let down = r.instruments.iter().find(|o| o.regime == Regime::Down).expect("분봉이 없어도 종목은 나온다");
+        assert_eq!((down.strategy_pnl_krw, down.hold_pnl_krw), (None, None));
+    }
+
+    #[test]
+    fn no_open_hold_when_bars_start_after_entry() {
+        let late: Vec<Bar> = rising().into_iter().filter(|b| b.time >= t("10:30")).collect();
+        let r = run(&record(trade(), Some(inst()), vec![]), &late);
+        assert_eq!(r.instruments[0].hold_pnl_krw, None, "10:30 가격을 시가로 쓰지 않는다");
+    }
+
+    fn applied_sideways() -> MiddayOutcome {
+        let sideways = Settings::default().mapping.sideways;
+        MiddayOutcome::Applied { decision: Decision::Trade { regime: Regime::Sideways, share: 1.0, voters: vec![] }, instrument: Some(sideways) }
+    }
+
+    #[test]
+    fn midday_review_compares_kept_morning_with_actual() {
+        let mut rec = record(trade(), Some(inst()), vec![]);
+        rec.midday_outcome = Some(applied_sideways());
+        let m = run(&rec, &rising()).midday.expect("정오에 계획을 바꾼 날");
+        assert_eq!(m.actual_pnl_krw, 200.0);
+        assert!(m.morning_kept_pnl_krw.is_some_and(|p| p > 0.0), "{m:?}");
+    }
+
+    #[test]
+    fn no_midday_review_when_morning_kept() {
+        let mut rec = record(trade(), Some(inst()), vec![]);
+        rec.midday_outcome = Some(MiddayOutcome::KeptMorning { reason: "같은 장 유형".into() });
+        assert_eq!(run(&rec, &rising()).midday, None);
+    }
+
+    fn event(time: &str, level: Level, message: &str) -> Event {
+        Event { at: DateTime::parse_from_rfc3339(&format!("2026-01-02T{time}:00+09:00")).unwrap(), level, service: "Order Worker".into(), message: message.into(), detail: None }
+    }
+
+    #[test]
+    fn ops_issues_group_warnings_and_errors_by_message() {
+        // 이벤트 조회는 최신순으로 돌려준다.
+        let events = [
+            event("12:54", Level::Error, "주문 실패"),
+            event("12:53", Level::Info, "알림"),
+            event("12:53", Level::Error, "주문 실패"),
+            event("12:52", Level::Error, "주문 실패"),
+            event("10:00", Level::Warn, "분봉 조회 실패"),
+        ];
+        let s = Settings::default();
+        let r = compute(&record(trade(), Some(inst()), vec![]), &BTreeMap::new(), &[], &events, &s.mapping, &s.risk, &s.times, 0.001, 0.0);
+        assert_eq!(
+            r.issues.iter().map(|i| (i.message.as_str(), i.count, i.first, i.last)).collect::<Vec<_>>(),
+            [("분봉 조회 실패", 1, t("10:00"), t("10:00")), ("주문 실패", 3, t("12:52"), t("12:54"))],
+            "정보 이벤트는 빼고 처음 나온 순서로 묶는다"
+        );
     }
 
     fn fill(side: Side, price: f64, time: &str) -> Fill {

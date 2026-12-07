@@ -1657,13 +1657,15 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     fn write_retro_context(&self, record: &journal::DayRecord, day_dir: &Path, now: DateTime<FixedOffset>) -> anyhow::Result<()> {
         let read_bars = |name: &str| -> anyhow::Result<Vec<Bar>> { Ok(storage::read_json(&day_dir.join(format!("{name}.json")))?.unwrap_or_default()) };
         let s = self.settings;
-        let bars = match crate::retro::retro_plan(record, &s.mapping, &s.times).0 {
-            Some(i) => read_bars(&i.code)?,
-            None => Vec::new(),
-        };
+        let mut day_bars = BTreeMap::new();
+        for code in crate::retro::retro_codes(record, &s.mapping, &s.times) {
+            let bars = read_bars(&code)?;
+            day_bars.insert(code, bars);
+        }
         let index_bars = read_bars(index_bars_name(s.market))?;
-        let retro = crate::retro::compute(record, &bars, &index_bars, &s.mapping, &s.risk, &s.times, s.fee_rate, s.backtest_slippage_pct);
-        let c = context::RetroContext { mode: s.mode, retro, index_bars, judgments: record.judgments.clone(), midday_judgments: record.midday_judgments.clone(), written_at: now };
+        let events = events::query(self.dir, s.market, record.date, record.date, None, None, None);
+        let retro = crate::retro::compute(record, &day_bars, &index_bars, &events, &s.mapping, &s.risk, &s.times, s.fee_rate, s.backtest_slippage_pct);
+        let c = context::RetroContext { mode: s.mode, retro, index_bars, judgments: record.judgments.clone(), midday_judgments: record.midday_judgments.clone(), actual_regime: record.actual_regime, midday_actual_regime: record.midday_actual_regime, written_at: now };
         context::write_retro(self.shared_dir, &c)
     }
 
@@ -1700,9 +1702,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             if let Err(e) = written {
                 (self.notify)(&format!("컨텍스트 파일 갱신 실패: {e:#}"));
             }
-            if let Err(e) = self.write_retro_context(&record, &day_dir, now) {
-                record_event(self.dir, Level::Warn, "Storage", "회고 입력 저장 실패", Some(format!("{e:#}")));
-            }
+        }
+        if let Err(e) = self.write_retro_context(&record, &day_dir, now) {
+            record_event(self.dir, Level::Warn, "Storage", "회고 입력 저장 실패", Some(format!("{e:#}")));
         }
         self.update_view(now.time());
         self.view.lock().unwrap().day_record = None;
@@ -2489,8 +2491,16 @@ mod tests {
     fn retro_context_written_at_close() {
         let day = Day::new();
         day.run();
-        let v: serde_json::Value = read_json(&day.dir.path().join("context/retro.json")).unwrap().expect("retro.json");
+        let v: serde_json::Value = read_json(&day.dir.path().join("context/retro/paper.json")).unwrap().expect("retro/paper.json");
         assert_eq!(v["retro"]["date"], date().to_string());
+        assert_eq!(v["actual_regime"], "sideways", "판단 채점용 실제 장 유형");
+    }
+
+    #[test]
+    fn retro_context_written_by_non_base_engine_too() {
+        let other = Day { base: false, ..Day::new() };
+        other.run();
+        assert!(other.dir.path().join("context/retro/paper.json").exists(), "실전이 기준 엔진인 날에도 모의 회고 입력이 생긴다");
     }
 
     #[test]

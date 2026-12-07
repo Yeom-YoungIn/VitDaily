@@ -274,12 +274,14 @@ pub fn get_retro(market: Market, mode: TradingMode, date: NaiveDate, engines: St
         let path = dir.join("bars").join(date.to_string()).join(format!("{name}.json"));
         Ok(crate::storage::read_json(&path).map_err(|e| format!("{e:#}"))?.unwrap_or_default())
     };
-    let bars = match crate::retro::retro_plan(&record, &settings.mapping, &settings.times).0 {
-        Some(i) => read_bars(&i.code)?,
-        None => Vec::new(),
-    };
+    let mut day_bars = std::collections::BTreeMap::new();
+    for code in crate::retro::retro_codes(&record, &settings.mapping, &settings.times) {
+        let bars = read_bars(&code)?;
+        day_bars.insert(code, bars);
+    }
     let index = read_bars(crate::runtime::index_bars_name(market))?;
-    let retro = crate::retro::compute(&record, &bars, &index, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate, settings.backtest_slippage_pct);
+    let events = crate::events::query(&dir, market, date, date, None, None, None);
+    let retro = crate::retro::compute(&record, &day_bars, &index, &events, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate, settings.backtest_slippage_pct);
     Ok(Some(crate::retro::RetroView { retro, notes: crate::retro::load_notes(&data_dir(), mode, date) }))
 }
 

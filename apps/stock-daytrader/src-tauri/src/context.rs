@@ -131,11 +131,15 @@ pub struct RetroContext {
     pub index_bars: Vec<crate::strategy::Bar>,
     pub judgments: Vec<Judgment>,
     pub midday_judgments: Vec<Judgment>,
+    /// 시가→종가, 정오→종가로 채점한 실제 장 유형
+    pub actual_regime: Option<crate::judgment::Regime>,
+    pub midday_actual_regime: Option<crate::judgment::Regime>,
     pub written_at: DateTime<FixedOffset>,
 }
 
+/// 모의·실전이 같은 날 둘 다 돌 수 있어 모드별 파일에 쓴다.
 pub fn write_retro(dir: &Path, c: &RetroContext) -> anyhow::Result<()> {
-    write_json_atomic(&dir.join("context").join("retro.json"), c)
+    write_json_atomic(&dir.join("context").join("retro").join(format!("{}.json", crate::storage::mode_dir(c.mode))), c)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
