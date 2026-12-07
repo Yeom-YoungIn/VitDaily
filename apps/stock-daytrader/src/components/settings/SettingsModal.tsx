@@ -24,6 +24,7 @@ const riskFields = [
   ["daily_loss_pct", "일일 손실 한도 (%)", false],
   ["monthly_loss_pct", "월 누적 손실 한도 (%)", false],
   ["max_entries_per_day", "하루 최대 진입 횟수", true],
+  ["buy_retry_cooldown_min", "잔액 부족·권한 거절 후 재시도 간격 (분)", true],
 ] as const;
 
 /** 국장은 "1,234,567원 (123만 4,567원)", 미장은 "$1,000.00". */

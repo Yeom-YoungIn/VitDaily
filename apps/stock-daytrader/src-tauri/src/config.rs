@@ -75,6 +75,13 @@ pub struct RiskSettings {
     /// 트레일링 중 진입 이후 최고 종가에서 이만큼(%) 내려오면 판다.
     #[serde(default = "default_trailing_pct")]
     pub trailing_pct: f64,
+    /// 매수 주문이 거절되면 이만큼(분) 지난 분봉부터 다시 매수한다.
+    #[serde(default = "default_buy_retry_cooldown_min")]
+    pub buy_retry_cooldown_min: u32,
+}
+
+fn default_buy_retry_cooldown_min() -> u32 {
+    5
 }
 
 fn default_trailing_start_pct() -> f64 {
@@ -325,6 +332,7 @@ fn default_risk() -> RiskSettings {
         max_entries_per_day: 3,
         trailing_start_pct: default_trailing_start_pct(),
         trailing_pct: default_trailing_pct(),
+        buy_retry_cooldown_min: default_buy_retry_cooldown_min(),
     }
 }
 
