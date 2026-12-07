@@ -70,7 +70,9 @@ export default function Accuracy({ market, mode }: { market: Market; mode: Mode 
       </p>}
       <div className="stat-grid">
         <StatCard label="앙상블 적중률" value={pct(data.ensemble.hits, data.ensemble.total)}
-          detail={`거래한 날 ${data.ensemble.hits}/${data.ensemble.total} · 쉰 날 ${number(data.rest_days)}일 제외`} />
+          detail={data.days.some((day) => day.sideways_rest)
+            ? `유효한 오전 예측 ${data.ensemble.hits}/${data.ensemble.total} · 쉰 날 ${number(data.rest_days)}일`
+            : `거래한 날 ${data.ensemble.hits}/${data.ensemble.total} · 쉰 날 ${number(data.rest_days)}일 제외`} />
         <StatCard label="채점된 날" value={`${number(data.scored_days)}일`} detail={`채점 불가 ${number(data.unscored_days)}일`} />
         <StatCard label="최고 모델(오전 전체)" value={best ? pct(best.hits, best.total) : "—"}
           detail={best ? `${best.model_id}${ties > 1 ? ` 외 동률 ${ties - 1}개` : ""}` : "채점된 판단 없음"} />
@@ -106,7 +108,7 @@ export default function Accuracy({ market, mode }: { market: Market; mode: Mode 
                 <tr key={day.date}>
                   <td className="screen-dim">{day.date.replace(/-/g, ".")}</td>
                   {models.map((id) => <td key={id}><Pick pick={day.picks.find(([model]) => model === id)?.[1]} actual={day.actual} /></td>)}
-                  <td>{day.decision ? <strong><Pick pick={day.decision} actual={day.actual} /></strong> : <span className="screen-dim">쉼</span>}</td>
+                  <td>{day.decision ? <strong><Pick pick={day.decision} actual={day.actual} />{day.sideways_rest && " · 쉼"}</strong> : <span className="screen-dim">쉼</span>}</td>
                   <td><strong>{regimes[day.actual]}</strong></td>
                   <td>{day.midday_picks.length ? day.midday_picks.map(([id, pick], index) => (
                     <span key={id}>{index > 0 && " · "}{id} <Pick pick={pick} actual={day.midday_actual} /></span>

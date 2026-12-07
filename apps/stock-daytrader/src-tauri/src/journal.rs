@@ -22,7 +22,11 @@ pub enum MiddayOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instrument: Option<Instrument>,
     },
-    KeptMorning { reason: String },
+    KeptMorning {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vote: Option<Decision>,
+    },
     Refused { reason: String },
     Skipped { reason: String },
 }

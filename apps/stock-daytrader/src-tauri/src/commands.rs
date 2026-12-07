@@ -82,7 +82,7 @@ pub fn dashboard_rows_from_journal(records: &[DayRecord]) -> Vec<DayRow> {
             let pnl = day_pnl_krw(r);
             let budget = r.plan.budget_krw as f64;
             let (label, hit) = match &r.plan.decision {
-                Decision::Rest { reason } => (format!("쉼 ({})", rest_ko(reason)), None),
+                Decision::Rest { reason } => (format!("쉼 ({})", rest_ko(reason)), r.plan.decision.prediction().zip(r.actual_regime).map(|(p, a)| p == a)),
                 Decision::Trade { regime, .. } => {
                     let hit = r.actual_regime.map(|a| a == *regime);
                     let mark = match hit {
@@ -126,7 +126,7 @@ fn build_today(dir: &Path, settings: &Settings, view: &Mutex<RuntimeView>, today
         return None;
     }
     let reasons = match &plan.decision {
-        Decision::Trade { voters, .. } => {
+        Decision::Trade { voters, .. } | Decision::Rest { reason: crate::vote::RestReason::SidewaysVote { voters, .. } } => {
             let deadline = settings.market.at(today, parse_hm(&settings.times.judge_deadline).ok()?);
             let top = voters.first();
             load_judgments(dir, today, deadline)
@@ -671,6 +671,18 @@ mod tests {
     use crate::journal::tests::record;
     use crate::judgment::Regime;
     use crate::vote::{Decision, RestReason};
+
+    #[test]
+    fn sideways_rest_survives_settings_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut document = serde_json::to_value(Settings::default()).unwrap();
+        document["engines"]["paper"]["rest_on_sideways"] = true.into();
+        document["us"]["engines"]["live"]["daily_budget_krw"] = 123.into();
+        save_settings_at(dir.path(), serde_json::from_value(document).unwrap()).unwrap();
+        let saved = serde_json::to_value(config::load_settings(dir.path()).unwrap()).unwrap();
+        assert_eq!(saved["engines"]["paper"]["rest_on_sideways"], true);
+        assert_eq!(saved["us"]["engines"]["live"]["daily_budget_krw"], 123);
+    }
 
     #[test]
     fn rows_have_pnl_pct_and_rest_label() {

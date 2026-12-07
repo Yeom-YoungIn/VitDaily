@@ -4,7 +4,8 @@ export type TradingMode = Mode;
 export type Regime = "up" | "down" | "sideways";
 export type RestReason =
   | "NoJudgments" | "Halted" | "StoppedByUser" | "NotTradingDay" | "StartedLate" | "NoBudget" | "DataError" | "BudgetBelowOneShare"
-  | { LowShare: { share: number } };
+  | { LowShare: { share: number } }
+  | { SidewaysVote: { share: number; voters: string[]; instrument: Instrument } };
 export type Decision =
   | { Trade: { regime: Regime; share: number; voters: string[] } }
   | { Rest: { reason: RestReason } };
@@ -152,7 +153,7 @@ export interface RiskSettings {
   buy_retry_cooldown_min: number;
 }
 export interface Mapping { up: Instrument; down: Instrument; sideways: Instrument }
-export interface EngineSettings { enabled: boolean; daily_budget_krw: number; mapping: Mapping; risk: RiskSettings }
+export interface EngineSettings { enabled: boolean; rest_on_sideways?: boolean; daily_budget_krw: number; mapping: Mapping; risk: RiskSettings }
 export interface Settings {
   engines: { paper: EngineSettings; live: EngineSettings };
   /** 미장 설정. 시각은 미국 동부, 투입금은 달러 */
@@ -166,7 +167,8 @@ export interface ModelScore { model_id: string; hits: number; total: number; acc
 export interface AccuracyDay {
   date: string;
   picks: [string, Regime][];
-  /** null 이면 쉼 */
+  sideways_rest?: boolean;
+  /** 유효한 오전 예측 */
   decision: Regime | null;
   actual: Regime;
   midday_picks: [string, Regime][];

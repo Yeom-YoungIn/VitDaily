@@ -164,10 +164,11 @@ function PickTable({ title, picks, decision, actual }: { title: string; picks: J
 
 function Scoring({ retro }: { retro: RetroData }) {
   const s = retro.scoring;
+  const sidewaysRest = typeof retro.rest === "object" && retro.rest !== null && "SidewaysVote" in retro.rest;
   return (
     <Card className="screen-panel">
       <h2>판단 채점</h2>
-      <PickTable title="오전 (시가→종가)" picks={s.morning} decision={s.morning_decision ? `${regimes[s.morning_decision]} 거래` : "쉼"} actual={s.actual} />
+      <PickTable title="오전 (시가→종가)" picks={s.morning} decision={sidewaysRest ? "횡보 판단으로 쉼" : s.morning_decision ? `${regimes[s.morning_decision]} 거래` : "쉼"} actual={s.actual} />
       {(s.midday.length > 0 || s.midday_actual) && (
         <PickTable title="정오 (정오→종가)" picks={s.midday} decision={s.midday_outcome ?? "재계획 없음"} actual={s.midday_actual} />
       )}

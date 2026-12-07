@@ -170,6 +170,7 @@ fn midday_label(outcome: Option<&MiddayOutcome>) -> Option<String> {
     match outcome? {
         MiddayOutcome::Applied { decision: Decision::Trade { regime, .. }, .. } => Some(format!("재계획 {}", regime_ko(*regime))),
         MiddayOutcome::Applied { .. } => Some("재계획 쉼".to_string()),
+        MiddayOutcome::KeptMorning { reason, vote: Some(_) } => Some(format!("오전 유지 ({reason})")),
         MiddayOutcome::KeptMorning { .. } => Some("오전 유지".to_string()),
         MiddayOutcome::Refused { reason } => Some(format!("재계획 거부({reason})")),
         MiddayOutcome::Skipped { .. } => None,
@@ -181,6 +182,7 @@ pub fn mode_summary(record: &DayRecord, events: &[Event]) -> ModeSummary {
     let morning = match (&record.plan.decision, &record.plan.instrument) {
         (Decision::Trade { regime, .. }, Some(i)) => format!("{} → {}", regime_ko(*regime), i.code),
         (Decision::Trade { regime, .. }, None) => regime_ko(*regime).to_string(),
+        (Decision::Rest { reason: RestReason::SidewaysVote { .. } }, _) => "횡보 판단으로 쉼".into(),
         (Decision::Rest { .. }, _) => "쉼".to_string(),
     };
     let midday = midday_label(record.midday_outcome.as_ref());
@@ -264,6 +266,7 @@ pub fn retro_plan(record: &DayRecord, mapping: &Mapping, times: &Times) -> (Opti
 /// 회고에 필요한 종목 분봉: 지금 매핑 세 종목과 그날 회고 대상 종목.
 pub fn retro_codes(record: &DayRecord, mapping: &Mapping, times: &Times) -> std::collections::BTreeSet<String> {
     let mut codes: std::collections::BTreeSet<String> = [&mapping.up, &mapping.down, &mapping.sideways].into_iter().map(|i| i.code.clone()).collect();
+    codes.extend(record.plan.decision.rested_instrument().map(|i| i.code.clone()));
     codes.extend(retro_plan(record, mapping, times).0.map(|i| i.code));
     codes
 }
@@ -317,17 +320,14 @@ fn scoring(record: &DayRecord) -> Scoring {
             .filter_map(|j| Some(Pick { model: j.model_id.clone(), regime: j.regime?, confidence: j.confidence, hit: actual.map(|a| j.regime == Some(a)) }))
             .collect()
     };
-    let trade = |d: &Decision| match d {
-        Decision::Trade { regime, .. } => Some(*regime),
-        Decision::Rest { .. } => None,
-    };
+
     Scoring {
         morning: picks(&record.judgments, record.actual_regime),
-        morning_decision: trade(&record.plan.decision),
+        morning_decision: record.plan.decision.prediction(),
         actual: record.actual_regime,
         midday: picks(&record.midday_judgments, record.midday_actual_regime),
         midday_decision: match &record.midday_outcome {
-            Some(MiddayOutcome::Applied { decision, .. }) => trade(decision),
+            Some(MiddayOutcome::Applied { decision, .. } | MiddayOutcome::KeptMorning { vote: Some(decision), .. }) => decision.prediction(),
             _ => None,
         },
         midday_actual: record.midday_actual_regime,
@@ -359,7 +359,10 @@ fn hold_to_close(qty: f64, buy_price: f64, bars: &[Bar], times: &Times, fee_rate
 #[allow(clippy::too_many_arguments)]
 fn instrument_outcomes(record: &DayRecord, day_bars: &BTreeMap<String, Vec<Bar>>, index: &[Bar], mapping: &Mapping, risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Vec<InstrumentOutcome> {
     [Regime::Up, Regime::Down, Regime::Sideways].into_iter().map(|regime| {
-        let i = mapped(mapping, regime);
+        let i = match (regime, record.plan.decision.rested_instrument()) {
+            (Regime::Sideways, Some(original)) => original,
+            _ => mapped(mapping, regime),
+        };
         let bars = day_bars.get(&i.code).filter(|b| !b.is_empty());
         let sim = bars.and_then(|bars| simulate(record, regime, i, bars, index, risk, times, fee_rate, slippage_pct));
         let hold = bars.and_then(|bars| {
@@ -609,7 +612,7 @@ mod tests {
     #[test]
     fn no_midday_review_when_morning_kept() {
         let mut rec = record(trade(), Some(inst()), vec![]);
-        rec.midday_outcome = Some(MiddayOutcome::KeptMorning { reason: "같은 장 유형".into() });
+        rec.midday_outcome = Some(MiddayOutcome::KeptMorning { reason: "같은 장 유형".into(), vote: None });
         assert_eq!(run(&rec, &rising()).midday, None);
     }
 

@@ -26,7 +26,9 @@ pub struct ConfidenceBucket {
 pub struct AccuracyDay {
     pub date: NaiveDate,
     pub picks: Vec<(String, Regime)>,
-    /// None 이면 쉼
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sideways_rest: bool,
+    /// 유효한 오전 예측
     pub decision: Option<Regime>,
     pub actual: Regime,
     pub midday_picks: Vec<(String, Regime)>,
@@ -38,7 +40,7 @@ pub struct AccuracyReport {
     pub window: usize,
     pub scored_days: usize,
     pub unscored_days: usize,
-    /// 채점된 거래일의 앙상블 결정 적중. 쉼은 rest_days 로만 센다.
+    /// 채점된 유효 예측의 적중. 횡보 판단으로 쉰 날도 예측에 포함한다.
     pub ensemble: Hits,
     pub rest_days: usize,
     pub morning: Vec<ModelScore>,
@@ -67,16 +69,13 @@ pub fn report(records: &[DayRecord], window: usize) -> AccuracyReport {
     let mut days = Vec::new();
     // to_scored 는 actual_regime 이 있는 기록만 순서대로 남기므로 같은 필터로 짝을 맞춘다.
     for (r, scored) in records.iter().filter(|r| r.actual_regime.is_some()).zip(&morning) {
-        let decision = match &r.plan.decision {
-            Decision::Trade { regime, .. } => Some(*regime),
-            Decision::Rest { .. } => None,
-        };
-        match decision {
-            Some(regime) => {
-                ensemble.total += 1;
-                ensemble.hits += u32::from(regime == scored.actual);
-            }
-            None => rest_days += 1,
+        let decision = r.plan.decision.prediction();
+        if matches!(r.plan.decision, Decision::Rest { .. }) {
+            rest_days += 1;
+        }
+        if let Some(regime) = decision {
+            ensemble.total += 1;
+            ensemble.hits += u32::from(regime == scored.actual);
         }
         for j in &r.judgments {
             if let (Some(pick), Some(c)) = (j.regime, j.confidence) {
@@ -88,6 +87,7 @@ pub fn report(records: &[DayRecord], window: usize) -> AccuracyReport {
         let noon = midday.iter().find(|m| m.date == r.date);
         days.push(AccuracyDay {
             date: r.date,
+            sideways_rest: r.plan.decision.rested_instrument().is_some(),
             picks: scored.picks.clone(),
             decision,
             actual: scored.actual,

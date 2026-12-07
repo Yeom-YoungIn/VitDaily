@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RestReason {
     NoJudgments,
+    SidewaysVote { share: f64, voters: Vec<String>, instrument: crate::config::Instrument },
     LowShare { share: f64 },
     Halted,
     StoppedByUser,
@@ -24,6 +25,24 @@ pub enum RestReason {
 pub enum Decision {
     Trade { regime: Regime, share: f64, voters: Vec<String> },
     Rest { reason: RestReason },
+}
+
+impl Decision {
+    /// 거래 여부와 별도로, 유효한 앙상블 예측을 돌려준다.
+    pub fn prediction(&self) -> Option<Regime> {
+        match self {
+            Self::Trade { regime, .. } => Some(*regime),
+            Self::Rest { reason: RestReason::SidewaysVote { .. } } => Some(Regime::Sideways),
+            Self::Rest { .. } => None,
+        }
+    }
+
+    pub fn rested_instrument(&self) -> Option<&crate::config::Instrument> {
+        match self {
+            Self::Rest { reason: RestReason::SidewaysVote { instrument, .. } } => Some(instrument),
+            _ => None,
+        }
+    }
 }
 
 pub fn decide(judgments: &[Judgment], scores: &[ModelScore], s: &VoteSettings) -> Decision {
@@ -73,6 +92,7 @@ pub fn decide(judgments: &[Judgment], scores: &[ModelScore], s: &VoteSettings) -
 
 pub fn rest_ko(r: &RestReason) -> String {
     match r {
+        RestReason::SidewaysVote { .. } => "횡보 판단".into(),
         RestReason::NoJudgments => "판단 없음".into(),
         RestReason::LowShare { share } => format!("득표 부족 {:.0}%", share * 100.0),
         RestReason::Halted => "월 손실 정지".into(),

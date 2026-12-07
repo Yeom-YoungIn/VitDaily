@@ -253,6 +253,8 @@ def decision_label(plan):
         code = short(obj(plan.get("instrument")).get("code"), 20)
         return REGIMES[trade["regime"]] + " 거래" + (f" ({code})" if code else "")
     reason = obj(decision.get("Rest")).get("reason")
+    if isinstance(reason, dict) and "SidewaysVote" in reason:
+        return "횡보 판단으로 쉼"
     if isinstance(reason, dict):
         reason = next(iter(reason), "")
     return f"쉼({short(reason, 40)})" if reason else "쉼"
@@ -267,7 +269,11 @@ def midday_label(outcome):
         return f"정오 재계획 → {regime}" + (f" ({code})" if code else "")
     for kind, label in (("KeptMorning", "오전 유지"), ("Refused", "재계획 거부"), ("Skipped", "재판단 건너뜀")):
         if kind in outcome:
-            reason = short(obj(outcome[kind]).get("reason"), 72)
+            detail = obj(outcome[kind])
+            reason = short(detail.get("reason"), 72)
+            regime = REGIMES.get(obj(obj(detail.get("vote")).get("Trade")).get("regime"))
+            if regime and not reason.startswith("정오 "):
+                reason = f"정오 {regime} · {reason}"
             return f"{label} ({reason})" if reason else label
     return None
 

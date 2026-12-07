@@ -115,6 +115,8 @@ pub struct ContextSettings {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineSettings {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rest_on_sideways: bool,
     pub enabled: bool,
     /// 0 = 거래 안 함. 시장 통화 단위(국장 원, 미장 달러)다.
     pub daily_budget_krw: u64,
@@ -140,8 +142,8 @@ impl Engines {
 impl Default for Engines {
     fn default() -> Self {
         Self {
-            paper: EngineSettings { enabled: true, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk() },
-            live: EngineSettings { enabled: false, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk() },
+            paper: EngineSettings { rest_on_sideways: false, enabled: true, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk() },
+            live: EngineSettings { rest_on_sideways: false, enabled: false, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk() },
         }
     }
 }
@@ -218,7 +220,7 @@ pub struct UsSettings {
 impl Default for UsSettings {
     fn default() -> Self {
         let s = |v: &str| v.to_string();
-        let off = EngineSettings { enabled: false, daily_budget_krw: 0, mapping: us_mapping(), risk: default_risk() };
+        let off = EngineSettings { rest_on_sideways: false, enabled: false, daily_budget_krw: 0, mapping: us_mapping(), risk: default_risk() };
         Self {
             engines: Engines { paper: off.clone(), live: off },
             // 진입 시작·무효화 종료는 국장의 개장 대비 간격(+5분, +60분)을 09:30 개장에 옮긴 값이다.
@@ -241,6 +243,10 @@ impl Default for UsSettings {
 }
 
 impl Settings {
+    pub fn rest_on_sideways(&self) -> bool {
+        self.market == Market::Kr && self.mode == TradingMode::Paper && self.engines.paper.rest_on_sideways
+    }
+
     /// 그 시장의 시각과 엔진 목록을 선택한다. 종목과 위험 한도는 `for_engine`에서 선택한다.
     pub fn for_market(&self, market: Market) -> Settings {
         let mut s = self.clone();
