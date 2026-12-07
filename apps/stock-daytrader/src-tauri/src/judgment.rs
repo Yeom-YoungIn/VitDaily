@@ -2,6 +2,9 @@ use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+// 모델이 각 확률을 반올림해 출력할 때 생기는 합계 편차를 허용한다.
+const FORECAST_SUM_TOLERANCE: f64 = 0.01;
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Regime {
@@ -63,8 +66,12 @@ fn read_forecast<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Op
         log::warn!("forecast omitted: missing model or prompt version");
         return Ok(None);
     }
+    // 이진 부동소수점 합산 오차로 허용 경계가 탈락하지 않도록 한다.
+    let min_sum = 1.0 - FORECAST_SUM_TOLERANCE - f64::EPSILON;
+    let max_sum = 1.0 + FORECAST_SUM_TOLERANCE + f64::EPSILON;
     if !probabilities.iter().all(|p| (0.0..=1.0).contains(p))
-        || (probabilities.iter().sum::<f64>() - 1.0).abs() > 1e-9 {
+        || !(min_sum..=max_sum).contains(&probabilities.iter().sum::<f64>())
+    {
         log::warn!("forecast omitted for {}: invalid probabilities {:?}", forecast.model_version, probabilities);
         return Ok(None);
     }
@@ -195,6 +202,38 @@ mod tests {
         let v = load_judgments(root.path(), date, dl);
         assert_eq!(v.len(), 1);
         assert!(serde_json::to_value(&v[0]).unwrap().get("forecast").is_none());
+    }
+
+    #[test]
+    fn preserves_rounded_forecast_probabilities() {
+        let (root, d, date, dl) = setup();
+        let mut value: serde_json::Value = serde_json::from_str(&json("m", "ok", r#""up""#, "2026-12-02T08:31:12+09:00")).unwrap();
+        value["forecast"] = serde_json::json!({
+            "model_version": "model-version",
+            "prompt_version": "kr-am-v2",
+            "p_up": 0.333, "p_down": 0.333, "p_sideways": 0.333,
+            "inputs": []
+        });
+        fs::write(d.join("m.json"), value.to_string()).unwrap();
+        let judgments = load_judgments(root.path(), date, dl);
+        assert_eq!(judgments.len(), 1);
+        assert_eq!(serde_json::to_value(&judgments[0]).unwrap()["forecast"], value["forecast"]);
+    }
+
+    #[test]
+    fn drops_forecast_outside_sum_tolerance_but_keeps_judgment() {
+        let (root, d, date, dl) = setup();
+        let mut value: serde_json::Value = serde_json::from_str(&json("m", "ok", r#""up""#, "2026-12-02T08:31:12+09:00")).unwrap();
+        value["forecast"] = serde_json::json!({
+            "model_version": "model-version",
+            "prompt_version": "kr-am-v2",
+            "p_up": 0.5, "p_down": 0.2, "p_sideways": 0.2
+        });
+        fs::write(d.join("m.json"), value.to_string()).unwrap();
+        let judgments = load_judgments(root.path(), date, dl);
+        assert_eq!(judgments.len(), 1);
+        assert_eq!(judgments[0].regime, Some(Regime::Up));
+        assert!(judgments[0].forecast.is_none());
     }
 
     #[test]
