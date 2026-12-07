@@ -193,6 +193,7 @@ export interface Retro {
   date: string; code: string | null; name: string; regime: Regime | null;
   bars: ChartView["bars"]; fills: ChartView["fills"];
   best: BestTrade | null; actual: ActualTrade | null; missed_pct: number | null; rules: RuleResult[];
+  rest: RestReason | null;
 }
 export interface RetroNote { model: string; written_at: string; summary: string; buy_reason: string; sell_reason: string; suggestions: string[] }
 export interface RetroView { retro: Retro; notes: RetroNote[] }
