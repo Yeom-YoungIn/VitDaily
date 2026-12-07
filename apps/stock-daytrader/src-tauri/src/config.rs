@@ -267,11 +267,6 @@ impl Default for UsSettings {
 }
 
 impl Settings {
-    /// 국장 실전을 토스로 돌리는지. 토스 계좌에는 직접 보유분이 섞여 국장 월 손실 한도를 보지 않는다.
-    pub fn kr_live_toss(&self) -> bool {
-        self.market == Market::Kr && self.mode == TradingMode::Live && self.kr_live_broker == BrokerKind::Toss
-    }
-
     pub fn rest_on_sideways(&self) -> bool {
         self.market == Market::Kr && self.mode == TradingMode::Paper && self.engines.paper.rest_on_sideways
     }

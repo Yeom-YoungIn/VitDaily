@@ -707,7 +707,8 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
             let days: Vec<_> = h.iter().map(|r| (r.date, crate::dashboard::day_pnl_krw(r))).collect();
             us_month_value(s.us.monthly_base_usd, &days, &month)
         }).map(Some),
-        Market::Kr if s.kr_live_toss() => Ok(None),
+        // 국장 토스는 계좌에 직접 보유분이 섞여 월 손실 한도를 보지 않는다(기획 결정).
+        Market::Kr if broker.mixed_account() => Ok(None),
         Market::Kr => broker.account_value_krw().await.map(Some),
     };
     let value = match value {

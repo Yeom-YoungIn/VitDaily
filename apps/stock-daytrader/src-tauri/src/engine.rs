@@ -290,7 +290,9 @@ pub async fn launch(
         KisClient::from_keyring(mode, &engine_dir(Market::Kr, mode), Duration::from_millis(settings.kis_min_interval_ms), settings.kis_rate_limit_retries, Duration::from_millis(settings.kis_rate_limit_backoff_ms))
     };
     if market == Market::Us || (mode == TradingMode::Live && settings.kr_live_broker == BrokerKind::Toss) {
-        let broker = ENGINE.scope(prefix(key), launch_toss(&shared, &settings, key, &edir, build)).await.inspect_err(|e| fail("토스", e))?;
+        // 국장 토스는 KOSPI200 분봉용 KIS 실전 인증도 거친다.
+        let name = if market == Market::Kr { "토스·KIS 실전" } else { "토스" };
+        let broker = ENGINE.scope(prefix(key), launch_toss(&shared, &settings, key, &edir, build)).await.inspect_err(|e| fail(name, e))?;
         return Ok(engine_run(app, shared, key, broker, view, rx, "토스"));
     }
     // 업종 분봉조회는 실전 도메인 전용이라 모의 엔진은 실전 키로 비교용 KOSPI200 분봉만 읽는다.

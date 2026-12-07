@@ -392,7 +392,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
             <h3>토스증권 API 키</h3>
             <p>{isMock
               ? "예시 값을 입력해 저장 과정을 확인할 수 있습니다."
-              : "토스증권 WTS 설정 > Open API에서 발급하고, 이 기기의 IP를 허용 IP에 등록해야 합니다. 미장 엔진과 토스를 고른 국장 실전 엔진이 같이 씁니다. 키는 키체인에 저장되고 엔진을 다시 켜면 적용됩니다."}</p>
+              : "토스증권 WTS 설정 > Open API에서 발급하고, 이 기기의 IP를 허용 IP에 등록해야 합니다. 미장 엔진과 토스를 고른 국장 실전 엔진이 같이 쓰므로, 키는 토스를 쓰는 엔진을 모두 끈 뒤 저장합니다. 키는 키체인에 저장되고 엔진을 켤 때 적용됩니다."}</p>
             <fieldset className="settings-fields" disabled={busy}>
               <label>토스 계좌번호
                 <input className="field" autoComplete="off" required value={toss.account}

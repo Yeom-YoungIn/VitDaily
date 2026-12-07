@@ -259,7 +259,7 @@ impl Ledger {
     }
 
     /// 주문 상세를 반영한다. 늘어난 체결만 보유 수량·평단에 더하거나 뺀다.
-    pub fn apply(&mut self, id: &str, s: &OrderSnapshot) {
+    pub fn apply(&mut self, id: &str, s: &OrderSnapshot, market: Market) {
         let Some(o) = self.orders.iter_mut().find(|o| o.id == id) else { return };
         if s.filled > o.filled {
             let (dq, damt) = (s.filled - o.filled, s.amount - o.amount);
@@ -275,7 +275,7 @@ impl Ledger {
                 self.lots.remove(&o.code);
             }
             (o.filled, o.amount) = (s.filled, s.amount);
-            o.filled_at = s.filled_at.map(|t| Market::Us.localize(t).time());
+            o.filled_at = s.filled_at.map(|t| market.localize(t).time());
         }
         o.done = s.done;
     }
@@ -377,36 +377,6 @@ impl TossAuth {
         }
     }
 
-    /// 등록한 계좌번호와 숫자가 같은 계좌의 식별 키
-    async fn account_seq(&self) -> anyhow::Result<i64> {
-        if let Some(seq) = *self.account_seq.lock().await {
-            return Ok(seq);
-        }
-        let mut reissued = false;
-        let v = loop {
-            let token = self.token().await?;
-            let res = self.http.get(format!("{BASE_URL}/api/v1/accounts")).bearer_auth(&token).send().await.map_err(reqwest::Error::without_url).context("토스 계좌 목록")?;
-            let status = res.status().as_u16();
-            let text = res.text().await.map_err(reqwest::Error::without_url).context("토스 계좌 목록")?;
-            if status == 401 && !reissued {
-                reissued = true;
-                self.drop_token(&token).await;
-                continue;
-            }
-            break parse_body(status, &text).context("토스 계좌 목록")?;
-        };
-        let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
-        let want = digits(&self.creds.account_no);
-        let seq = v["result"]
-            .as_array()
-            .ok_or_else(|| anyhow!("계좌 목록 없음"))?
-            .iter()
-            .find(|a| a["accountNo"].as_str().is_some_and(|n| digits(n) == want))
-            .and_then(|a| a["accountSeq"].as_i64())
-            .ok_or_else(|| anyhow!("등록한 토스 계좌번호와 같은 종합매매 계좌가 없습니다"))?;
-        *self.account_seq.lock().await = Some(seq);
-        Ok(seq)
-    }
 }
 
 /// 장 유형 판단 지수 분봉 출처. 토스는 KOSPI200 지수 분봉을 주지 않아 국장은 KIS 실전 키로 받는다.
@@ -447,7 +417,26 @@ impl TossClient {
 
     /// 엔진 시작 전 인증과 계좌 확인
     pub async fn check_connection(&self) -> anyhow::Result<()> {
-        self.auth.account_seq().await.map(drop).context("토스 인증·계좌 확인 실패")
+        self.account_seq().await.map(drop).context("토스 인증·계좌 확인 실패")
+    }
+
+    /// 등록한 계좌번호와 숫자가 같은 계좌의 식별 키. 국장·미장 엔진이 같은 인증에 한 번만 받아 둔다.
+    async fn account_seq(&self) -> anyhow::Result<i64> {
+        if let Some(seq) = *self.auth.account_seq.lock().await {
+            return Ok(seq);
+        }
+        let v = self.call(Method::GET, "/api/v1/accounts", &[], None, false).await?;
+        let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+        let want = digits(&self.auth.creds.account_no);
+        let seq = v["result"]
+            .as_array()
+            .ok_or_else(|| anyhow!("계좌 목록 없음"))?
+            .iter()
+            .find(|a| a["accountNo"].as_str().is_some_and(|n| digits(n) == want))
+            .and_then(|a| a["accountSeq"].as_i64())
+            .ok_or_else(|| anyhow!("등록한 토스 계좌번호와 같은 종합매매 계좌가 없습니다"))?;
+        *self.auth.account_seq.lock().await = Some(seq);
+        Ok(seq)
     }
 
     fn today(&self) -> NaiveDate {
@@ -461,7 +450,7 @@ impl TossClient {
             let token = self.auth.token().await?;
             let mut req = self.auth.http.request(method.clone(), format!("{BASE_URL}{path}")).bearer_auth(&token).query(query);
             if account {
-                req = req.header("X-Tossinvest-Account", self.auth.account_seq().await?.to_string());
+                req = req.header("X-Tossinvest-Account", Box::pin(self.account_seq()).await?.to_string());
             }
             if let Some(b) = body {
                 req = req.json(b);
@@ -534,7 +523,7 @@ impl TossClient {
         }
         let mut body = json!({
             "clientOrderId": client_order_id, "symbol": code, "side": match side { Side::Buy => "BUY", Side::Sell => "SELL" },
-            "orderType": "MARKET", "timeInForce": "DAY", "quantity": qty.to_string(),
+            "orderType": "MARKET", "quantity": qty.to_string(),
         });
         if !price.is_empty() {
             (body["orderType"], body["price"]) = (json!("LIMIT"), json!(price));
@@ -629,7 +618,7 @@ impl TossClient {
             }
             let id = o.id.clone();
             match self.call(Method::GET, &format!("/api/v1/orders/{id}"), &[], None, true).await.and_then(|v| parse_order_detail(&v)) {
-                Ok(s) => ledger.apply(&id, &s),
+                Ok(s) => ledger.apply(&id, &s, self.market),
                 // 주문을 찾을 수 없는 등 확실한 거부는 다시 물어도 같으므로 추적을 멈춘다(계좌를 바꾼 경우 등).
                 Err(e) if e.downcast_ref::<Rejected>().is_some() && ledger.orders[i].date <= today => {
                     let msg = format!("엔진 주문 {} {} 상세를 조회할 수 없어 장부 추적을 멈춥니다. 토스 앱에서 체결을 확인하세요", ledger.orders[i].code, id);
@@ -750,6 +739,10 @@ impl Broker for TossClient {
         self.sync(&mut ledger).await?;
         Ok(ledger.fills(self.today()))
     }
+
+    fn mixed_account(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -845,20 +838,20 @@ mod tests {
     #[test]
     fn ledger_adds_only_new_fills_and_reports_todays_fills() {
         let mut l = Ledger { orders: vec![order("b1", "TQQQ", Side::Buy)], ..Default::default() };
-        l.apply("b1", &snap(3, 300.0, false));
-        l.apply("b1", &snap(3, 300.0, false));
-        l.apply("b1", &snap(5, 510.0, true));
+        l.apply("b1", &snap(3, 300.0, false), Market::Us);
+        l.apply("b1", &snap(3, 300.0, false), Market::Us);
+        l.apply("b1", &snap(5, 510.0, true), Market::Us);
         assert_eq!(l.lots["TQQQ"], Lot { qty: 5, avg_price: 102.0 }, "같은 누적은 다시 더하지 않는다");
         assert!(l.orders[0].done);
         l.orders.push(order("s1", "TQQQ", Side::Sell));
-        l.apply("s1", &snap(2, 210.0, true));
+        l.apply("s1", &snap(2, 210.0, true), Market::Us);
         assert_eq!(l.lots["TQQQ"], Lot { qty: 3, avg_price: 102.0 });
         assert_eq!(l.fills(d(2026, 12, 7)), [
             Fill { side: Side::Buy, code: "TQQQ".into(), qty: 5, price: 102.0, time: NaiveTime::from_hms_opt(9, 36, 5).unwrap() },
             Fill { side: Side::Sell, code: "TQQQ".into(), qty: 2, price: 105.0, time: NaiveTime::from_hms_opt(9, 36, 5).unwrap() },
         ]);
         assert!(l.fills(d(2026, 12, 8)).is_empty());
-        l.apply("unknown", &snap(9, 900.0, true));
+        l.apply("unknown", &snap(9, 900.0, true), Market::Us);
         assert_eq!(l.lots["TQQQ"].qty, 3, "장부에 없는 주문은 반영하지 않는다");
     }
 
@@ -923,5 +916,13 @@ mod tests {
         market["price"] = Value::Null;
         let list = json!({"result": {"orders": [listed("lmt", "BUY", "5", "80.25", "2026-12-08T09:05:01+09:00"), market]}});
         assert_eq!(match_unresolved(&list, &u, &[]).as_deref(), Some("mkt"), "시장가 주문은 가격 없는 주문과 맞춘다");
+    }
+
+    #[test]
+    fn kr_fill_times_stay_in_korean_time() {
+        let mut l = Ledger { orders: vec![OwnedOrder { date: d(2026, 12, 8), ..order("k1", "122630", Side::Buy) }], ..Default::default() };
+        let at = DateTime::parse_from_rfc3339("2026-12-08T09:05:30+09:00").unwrap();
+        l.apply("k1", &OrderSnapshot { filled: 10, amount: 200_000.0, filled_at: Some(at), done: true }, Market::Kr);
+        assert_eq!(l.fills(d(2026, 12, 8))[0].time, NaiveTime::from_hms_opt(9, 5, 30).unwrap());
     }
 }

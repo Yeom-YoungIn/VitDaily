@@ -99,6 +99,10 @@ pub trait Broker: Send + Sync {
         async move { self.minute_bars(code).await?.bars.last().map(|b| b.close).ok_or_else(|| anyhow::anyhow!("{code} 현재가 없음")) }
     }
     fn today_fills(&self) -> impl Future<Output = anyhow::Result<Vec<Fill>>> + Send;
+    /// 계좌에 자동매매와 무관한 보유분이 섞여 계좌 평가액으로 월 손실을 판단할 수 없다(토스).
+    fn mixed_account(&self) -> bool {
+        false
+    }
 }
 
 /// 국장·미장 엔진이 같은 모드의 KIS 클라이언트(토큰·호출 간격)를 같이 쓰도록 `Arc`로 넘긴다.
@@ -138,6 +142,9 @@ impl<B: Broker> Broker for std::sync::Arc<B> {
     }
     fn today_fills(&self) -> impl Future<Output = anyhow::Result<Vec<Fill>>> + Send {
         (**self).today_fills()
+    }
+    fn mixed_account(&self) -> bool {
+        (**self).mixed_account()
     }
 }
 
