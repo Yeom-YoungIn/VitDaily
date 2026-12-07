@@ -289,6 +289,7 @@ function retroView(date: string): RetroView {
         { label: "현재 규칙", pnl_krw: (sell.price - buy.price) * buy.qty, exit_reason: "손절" },
         { label: "15:15까지 보유", pnl_krw: (bars[375].close - buy.price) * buy.qty, exit_reason: null },
       ],
+      rest: null,
     },
     notes: [
       { model: "claude", written_at: `${date}T16:10:00+09:00`, summary: "횡보장에서 진입이 너무 이르렀고 짧은 손절에 걸렸어요.",

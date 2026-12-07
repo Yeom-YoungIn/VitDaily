@@ -12,7 +12,7 @@ use crate::journal::{DayRecord, MiddayOutcome};
 use crate::judgment::Regime;
 use crate::risk::{exit_ko, DayTimes};
 use crate::strategy::Bar;
-use crate::vote::Decision;
+use crate::vote::{Decision, RestReason};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BestTrade {
@@ -54,6 +54,8 @@ pub struct Retro {
     /// best.return_pct − actual.return_pct(체결 없으면 best 전체)
     pub missed_pct: Option<f64>,
     pub rules: Vec<RuleResult>,
+    /// 아침 계획이 쉬기였으면 그 사유. 화면이 휴장일과 쉬는 판단을 구분한다.
+    pub rest: Option<RestReason>,
 }
 
 /// 외부 AI가 `retros/<date>/`에 쓴 회고 설명.
@@ -158,6 +160,10 @@ pub fn compute(record: &DayRecord, bars: &[Bar], index: &[Bar], mapping: &Mappin
         actual,
         missed_pct,
         rules,
+        rest: match &record.plan.decision {
+            Decision::Rest { reason } => Some(reason.clone()),
+            _ => None,
+        },
     }
 }
 
@@ -228,7 +234,6 @@ mod tests {
     use crate::config::{Instrument, Settings};
     use crate::session::DayPlan;
     use crate::strategy::StrategyKind;
-    use crate::vote::RestReason;
     use std::collections::BTreeMap;
 
     #[test]
@@ -295,6 +300,13 @@ mod tests {
 
     fn fill(side: Side, price: f64, time: &str) -> Fill {
         Fill { side, code: "122630".into(), qty: 10, price, time: t(time) }
+    }
+
+    #[test]
+    fn rest_day_carries_its_reason() {
+        let closed = record(Decision::Rest { reason: RestReason::NotTradingDay }, None, vec![]);
+        assert_eq!(run(&closed, &[]).rest, Some(RestReason::NotTradingDay));
+        assert_eq!(run(&record(trade(), Some(inst()), vec![]), &[]).rest, None);
     }
 
     #[test]

@@ -42,7 +42,7 @@ export default function Retro({ market, mode }: { market: Market; mode: Mode }) 
   const view = state.data;
   if (!view) return empty("이 날은 거래 기록이 없습니다");
   const { retro, notes } = view;
-  if (!retro.code) return empty("이 날은 쉬는 판단이었습니다");
+  if (!retro.code) return empty(retro.rest === "NotTradingDay" ? "휴장일입니다" : "이 날은 쉬는 판단이었습니다");
 
   const { best, actual } = retro;
   const last = retro.bars[retro.bars.length - 1];
