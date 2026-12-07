@@ -196,7 +196,12 @@ export interface Retro {
   bars: ChartView["bars"]; fills: ChartView["fills"];
   best: BestTrade | null; actual: ActualTrade | null; missed_pct: number | null; rules: RuleResult[];
   rest: RestReason | null;
-  instruments: InstrumentOutcome[]; midday: MiddayReview | null; issues: OpsIssue[];
+  instruments: InstrumentOutcome[]; midday: MiddayReview | null; issues: OpsIssue[]; scoring: Scoring;
+}
+export interface JudgmentPick { model: string; regime: Regime; confidence: number | null; hit: boolean | null }
+export interface Scoring {
+  morning: JudgmentPick[]; morning_decision: Regime | null; actual: Regime | null;
+  midday: JudgmentPick[]; midday_decision: Regime | null; midday_actual: Regime | null; midday_outcome: string | null;
 }
 export interface InstrumentOutcome {
   regime: Regime; code: string; name: string;
@@ -210,4 +215,8 @@ export interface RetroNote {
   /** 옛 형식 회고에만 있다 */
   buy_reason: string | null; sell_reason: string | null; suggestions: string[];
 }
-export interface RetroView { retro: Retro; notes: RetroNote[] }
+export interface ModeSummary {
+  mode: Mode; morning: string; midday: string | null; buys: number; sells: number;
+  realized_pnl_krw: number; order_failures: number; top_failure: string | null; exit: string | null;
+}
+export interface RetroView { retro: Retro; notes: RetroNote[]; modes: ModeSummary[] }
