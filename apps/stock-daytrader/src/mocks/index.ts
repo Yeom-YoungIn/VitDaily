@@ -311,7 +311,7 @@ function retroView(date: string): RetroView {
           { model: "codex-astra-6.2-high", regime: "sideways", confidence: 0.37, hit: false },
           { model: "codex-sol-6.2-high", regime: "sideways", confidence: 0.39, hit: false },
         ],
-        midday_decision: "sideways", midday_actual: "down",
+        midday_decision: "sideways", midday_actual: "down", midday_outcome: "재계획 횡보",
       },
       issues: [{ level: "ERROR", service: "Order Worker", message: "주문 실패 Buy { code: \"069500\", qty: 1 }: KIS APBK0952 주문가능금액을 초과 했습니다", count: 68, first: "12:52:04", last: "13:59:04" }],
     },

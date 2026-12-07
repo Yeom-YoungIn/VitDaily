@@ -91,6 +91,8 @@ pub struct Scoring {
     /// 정오에 계획을 바꿨을 때만 그 장 유형
     pub midday_decision: Option<Regime>,
     pub midday_actual: Option<Regime>,
+    /// 모드 비교 카드와 같은 정오 결과 문구(재계획 X / 오전 유지 / 재계획 거부(사유)). 없거나 생략이면 None.
+    pub midday_outcome: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -163,6 +165,17 @@ pub struct ModeSummary {
     pub exit: Option<String>,
 }
 
+fn midday_label(outcome: Option<&MiddayOutcome>) -> Option<String> {
+    use crate::judgment::regime_ko;
+    match outcome? {
+        MiddayOutcome::Applied { decision: Decision::Trade { regime, .. }, .. } => Some(format!("재계획 {}", regime_ko(*regime))),
+        MiddayOutcome::Applied { .. } => Some("재계획 쉼".to_string()),
+        MiddayOutcome::KeptMorning { .. } => Some("오전 유지".to_string()),
+        MiddayOutcome::Refused { reason } => Some(format!("재계획 거부({reason})")),
+        MiddayOutcome::Skipped { .. } => None,
+    }
+}
+
 pub fn mode_summary(record: &DayRecord, events: &[Event]) -> ModeSummary {
     use crate::judgment::regime_ko;
     let morning = match (&record.plan.decision, &record.plan.instrument) {
@@ -170,18 +183,12 @@ pub fn mode_summary(record: &DayRecord, events: &[Event]) -> ModeSummary {
         (Decision::Trade { regime, .. }, None) => regime_ko(*regime).to_string(),
         (Decision::Rest { .. }, _) => "쉼".to_string(),
     };
-    let midday = match &record.midday_outcome {
-        Some(MiddayOutcome::Applied { decision: Decision::Trade { regime, .. }, .. }) => Some(format!("재계획 {}", regime_ko(*regime))),
-        Some(MiddayOutcome::Applied { .. }) => Some("재계획 쉼".to_string()),
-        Some(MiddayOutcome::KeptMorning { .. }) => Some("오전 유지".to_string()),
-        Some(MiddayOutcome::Refused { reason }) => Some(format!("재계획 거부({reason})")),
-        Some(MiddayOutcome::Skipped { .. }) | None => None,
-    };
-    // 주문 실패 메시지 끝의 "KIS <거부 코드> <사유>"에서 코드를 센다.
-    let failures: Vec<&Event> = events.iter().filter(|e| e.message.starts_with("주문 실패")).collect();
+    let midday = midday_label(record.midday_outcome.as_ref());
+    // 주문 실패 메시지 끝의 "KIS <거부 코드> <사유>"에서 코드를 센다. 앞쪽 오류 맥락에도 "KIS "가 있을 수 있어 마지막 것을 쓴다.
+    let failures: Vec<&Event> = events.iter().filter(|e| e.message.starts_with("주문 실패") || e.message.starts_with("주문 결과 불명")).collect();
     let mut codes: BTreeMap<&str, usize> = BTreeMap::new();
     for e in &failures {
-        if let Some(code) = e.message.split("KIS ").nth(1).and_then(|rest| rest.split_whitespace().next()) {
+        if let Some(code) = e.message.rsplit_once("KIS ").and_then(|(_, rest)| rest.split_whitespace().next()) {
             *codes.entry(code).or_default() += 1;
         }
     }
@@ -324,6 +331,7 @@ fn scoring(record: &DayRecord) -> Scoring {
             _ => None,
         },
         midday_actual: record.midday_actual_regime,
+        midday_outcome: midday_label(record.midday_outcome.as_ref()),
     }
 }
 
@@ -617,6 +625,14 @@ mod tests {
         assert_eq!(s.morning.iter().map(|p| (p.model.as_str(), p.hit)).collect::<Vec<_>>(), [("a", Some(false)), ("b", Some(true))]);
         assert_eq!((s.morning_decision, s.actual), (Some(Regime::Down), Some(Regime::Down)));
         assert_eq!((s.midday[0].hit, s.midday_decision, s.midday_actual), (Some(false), Some(Regime::Sideways), Some(Regime::Down)));
+        assert_eq!(s.midday_outcome.as_deref(), Some("재계획 횡보"));
+    }
+
+    #[test]
+    fn scoring_labels_refused_midday() {
+        let mut rec = record(trade(), Some(inst()), vec![]);
+        rec.midday_outcome = Some(MiddayOutcome::Refused { reason: "일일 손실 한도".into() });
+        assert_eq!(run(&rec, &[]).scoring.midday_outcome.as_deref(), Some("재계획 거부(일일 손실 한도)"));
     }
 
     #[test]
@@ -634,11 +650,13 @@ mod tests {
         rec.midday_outcome = Some(applied_sideways());
         rec.exit_reason = Some(crate::risk::ExitReason::UserStop);
         let fail = |code: &str| event("12:52", Level::Error, &format!("주문 실패 Buy {{ code: \"069500\", qty: 1 }}: TTTC0012U HTTP 200 OK: KIS {code} 사유"));
-        let events = [fail("APBK0952"), fail("APBK0952"), fail("APBK1497"), event("13:00", Level::Error, "분봉 조회 실패")];
+        let wrapped = event("12:53", Level::Error, "주문 실패 Buy { code: \"069500\", qty: 1 }: KIS TTTC0012U /uapi/order: KIS APBK0952 사유");
+        let unknown = event("12:54", Level::Error, "주문 결과 불명 Buy { code: \"069500\", qty: 1 }: timeout");
+        let events = [fail("APBK0952"), fail("APBK0952"), wrapped, fail("APBK1497"), unknown, event("13:00", Level::Error, "분봉 조회 실패")];
         let m = mode_summary(&rec, &events);
         assert_eq!((m.mode, m.morning.as_str(), m.midday.as_deref()), (TradingMode::Live, "하락 → 122630", Some("재계획 횡보")));
         assert_eq!((m.buys, m.sells, m.realized_pnl_krw), (2, 1, 200.0));
-        assert_eq!((m.order_failures, m.top_failure.as_deref(), m.exit.as_deref()), (3, Some("APBK0952 2"), Some("사용자 중지")));
+        assert_eq!((m.order_failures, m.top_failure.as_deref(), m.exit.as_deref()), (5, Some("APBK0952 3"), Some("사용자 중지")), "결과 불명도 세고 마지막 KIS 뒤 코드를 읽는다");
     }
 
     #[test]

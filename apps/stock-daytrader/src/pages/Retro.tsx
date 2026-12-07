@@ -45,12 +45,18 @@ function Suggestion({ text }: { text: string }) {
 
 const STAGES = ["판단", "종목", "전략", "주문"];
 
+/** 정해진 네 단계를 앞에, 회고가 그 밖의 단계 이름을 쓰면 뒤에 붙인다. */
+function stagesOf(notes: RetroNote[]) {
+  const extra = notes.flatMap((n) => n.causes.map((c) => c.stage)).filter((st) => !STAGES.includes(st));
+  return [...STAGES, ...new Set(extra)];
+}
+
 /** 모델별 회고를 원인 단계와 제안·관찰로 묶는다. 원문은 접어 둔다. */
 function NotesSection({ notes }: { notes: RetroNote[] }) {
   if (!notes.length) {
     return <Card className="screen-panel screen-state"><p role="status">아직 AI 회고가 없습니다. 장 마감 후 외부 작업이 작성합니다.</p></Card>;
   }
-  const groups = STAGES.map((stage) => ({
+  const groups = stagesOf(notes).map((stage) => ({
     stage,
     items: notes.flatMap((n) => n.causes.filter((c) => c.stage === stage).map((c) => ({ model: n.model, text: c.text }))),
   })).filter((g) => g.items.length);
@@ -58,9 +64,10 @@ function NotesSection({ notes }: { notes: RetroNote[] }) {
   for (const n of notes) {
     for (const text of n.suggestions) {
       const { kind, body } = splitSuggestion(text);
-      const entry = merged.get(text) ?? { kind, body, models: [] };
+      const key = `${kind}|${body}`;
+      const entry = merged.get(key) ?? { kind, body, models: [] };
       if (!entry.models.includes(n.model)) entry.models.push(n.model);
-      merged.set(text, entry);
+      merged.set(key, entry);
     }
   }
   const order = { 제안: 0, 관찰: 2 } as const;
@@ -71,6 +78,10 @@ function NotesSection({ notes }: { notes: RetroNote[] }) {
       {summarized && (
         <Card className="screen-panel">
           <h2>AI 회고 종합 <span className="screen-dim">모델 {notes.length}개</span></h2>
+          <div className="retro-stage">
+            <h3>요약</h3>
+            {notes.map((n) => <p key={n.model}><Badge tone="muted">{n.model}</Badge> {n.summary}</p>)}
+          </div>
           {groups.map((g) => (
             <div key={g.stage} className="retro-stage">
               <h3>{g.stage} <span className="screen-dim">{new Set(g.items.map((i) => i.model)).size}/{notes.length} 모델</span></h3>
@@ -157,7 +168,7 @@ function Scoring({ retro }: { retro: RetroData }) {
       <h2>판단 채점</h2>
       <PickTable title="오전 (시가→종가)" picks={s.morning} decision={s.morning_decision ? `${regimes[s.morning_decision]} 거래` : "쉼"} actual={s.actual} />
       {(s.midday.length > 0 || s.midday_actual) && (
-        <PickTable title="정오 (정오→종가)" picks={s.midday} decision={s.midday_decision ? `재계획 ${regimes[s.midday_decision]}` : "오전 유지"} actual={s.midday_actual} />
+        <PickTable title="정오 (정오→종가)" picks={s.midday} decision={s.midday_outcome ?? "재계획 없음"} actual={s.midday_actual} />
       )}
     </Card>
   );
