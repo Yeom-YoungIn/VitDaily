@@ -163,6 +163,9 @@ pub struct Settings {
     /// 한도 초과 재시도 전 대기.
     #[serde(default = "default_kis_rate_limit_backoff_ms")]
     pub kis_rate_limit_backoff_ms: u64,
+    /// Slack 알림 전송 한 건의 제한 시간.
+    #[serde(default = "default_slack_timeout_ms")]
+    pub slack_timeout_ms: u64,
     /// 주문이 이 틱 수 안에 전량 체결되지 않으면 취소하고 실패로 처리한다.
     #[serde(default = "default_three")]
     pub pending_ticks: u32,
@@ -274,6 +277,10 @@ fn default_backfill_pages_per_tick() -> u32 {
     10
 }
 
+fn default_slack_timeout_ms() -> u64 {
+    5000
+}
+
 fn default_kis_min_interval_ms() -> u64 {
     1000
 }
@@ -346,6 +353,7 @@ impl Default for Settings {
             kis_min_interval_ms: default_kis_min_interval_ms(),
             kis_rate_limit_retries: default_three(),
             kis_rate_limit_backoff_ms: default_kis_rate_limit_backoff_ms(),
+            slack_timeout_ms: default_slack_timeout_ms(),
             pending_ticks: default_three(),
             sell_fail_alert: default_three(),
             engines: Engines::default(),

@@ -336,6 +336,7 @@ pub async fn run<B: Broker>(
     may_write: impl Fn(ContextWrite) -> bool + Sync,
 ) {
     let notify = |msg: &str| crate::engine::notify(&app, (market, mode), msg);
+    let slack = |msg: &str| crate::engine::slack((market, mode), msg);
     let now_local = || market.now();
     loop {
         {
@@ -375,7 +376,7 @@ pub async fn run<B: Broker>(
                     .map_err(|e| log::warn!("caffeinate spawn failed: {e}"))
                     .ok();
                 let ticks = day_ticks(market.now().time(), plan, market.open(), day_close);
-                let shut = run_day(&broker, &settings, &dir, &shared_dir, date, ticks.into_iter(), true, &mut requests, &view, &notify, &may_write).await;
+                let shut = run_day(&broker, &settings, &dir, &shared_dir, date, ticks.into_iter(), true, &mut requests, &view, &notify, &slack, &may_write).await;
                 if let Some(mut c) = caffeinate {
                     let _ = c.kill();
                     let _ = c.wait();
@@ -427,6 +428,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     requests: &mut mpsc::UnboundedReceiver<Request>,
     view: &Mutex<RuntimeView>,
     notify: &N,
+    slack: &(dyn Fn(&str) + Sync),
     may_write: &(dyn Fn(ContextWrite) -> bool + Sync),
 ) -> anyhow::Result<bool> {
     let market = settings.market;
@@ -508,11 +510,13 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         date,
         view,
         notify,
+        slack,
         may_write,
         times,
         judgments,
         carryover: carry.is_some(),
         carry_fill_costs: BTreeMap::new(),
+        sell_pnl: BTreeMap::new(),
         prior_record: journal::load_day(dir, date),
         journal_read_error_reported: false,
         session,
@@ -799,12 +803,16 @@ struct DayRun<'a, B, N> {
     date: NaiveDate,
     view: &'a Mutex<RuntimeView>,
     notify: &'a N,
+    /// 실전 엔진이면 Slack으로만 보내는 알림(체결·매도 완료).
+    slack: &'a (dyn Fn(&str) + Sync),
     /// 지금 이 엔진이 그 컨텍스트 파일의 작성자인지
     may_write: &'a (dyn Fn(ContextWrite) -> bool + Sync),
     times: DayTimes,
     judgments: Vec<Judgment>,
     carryover: bool,
     carry_fill_costs: BTreeMap<usize, f64>,
+    /// 종목별 이번 보유분 매도 실현 손익 누적. 매도 완료 알림 뒤 지운다.
+    sell_pnl: BTreeMap<String, f64>,
     /// 시작할 때 읽은 오늘 일지. 못 읽었으면 장중에도 덮어쓰지 않는다.
     prior_record: anyhow::Result<Option<journal::DayRecord>>,
     journal_read_error_reported: bool,
@@ -972,6 +980,10 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             let carry_cost = self.session.carry().filter(|(code, h)|
                 fill.side == Side::Sell && *code == fill.code && fill.qty <= h.qty
             ).map(|(_, h)| h.entry_price);
+            // 거래 화면 손익과 같은 매입가: 이월분은 이월 평단, 당일분은 보유 평단(매도량 이상 보유 시).
+            let sold_entry = carry_cost.or_else(|| self.session.holding()
+                .filter(|(code, h)| fill.side == Side::Sell && *code == fill.code && fill.qty <= h.qty)
+                .map(|(_, h)| h.entry_price));
             let index = self.session.fills().len();
             record_event(self.dir, Level::Info, "Order Worker", "주문 체결", Some(format!("{fill:?}")));
             if self.session.on_fill(&fill) {
@@ -979,6 +991,27 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                     self.carry_fill_costs.insert(index, cost);
                 }
                 applied_any = true;
+                // 체결마다 알리고, 매도로 그 종목 보유가 0이 되면 누적 실현 손익으로 매도 완료를 알린다.
+                let m = &self.settings.mapping;
+                let name = [&m.up, &m.down, &m.sideways].into_iter().find(|i| i.code == fill.code).map(|i| i.name.as_str())
+                    .or_else(|| (self.feed_code.as_deref() == Some(fill.code.as_str())).then_some(self.feed_name.as_str()))
+                    .unwrap_or("");
+                let label = crate::slack::label(name, &fill.code);
+                let market = self.settings.market;
+                (self.slack)(&crate::slack::fill_text(market, fill.side, &label, fill.qty, fill.price));
+                if fill.side == Side::Sell {
+                    if let Some(entry) = sold_entry {
+                        let (amount, cost) = (fill.qty as f64 * fill.price, fill.qty as f64 * entry);
+                        *self.sell_pnl.entry(fill.code.clone()).or_default() += amount - cost - self.settings.fee_rate * (amount + cost);
+                    }
+                    let still_held = [self.session.holding(), self.session.carry()].into_iter().flatten().any(|(code, _)| code == fill.code);
+                    if !still_held {
+                        // shortcut: 매입가를 모르는 매도분(재시작 전 체결 등)만 있으면 완료 알림을 건너뛴다, 필요해지면 "손익 미상"으로 보낸다.
+                        if let Some(pnl) = self.sell_pnl.remove(&fill.code) {
+                            (self.slack)(&crate::slack::sell_done_text(market, &label, pnl));
+                        }
+                    }
+                }
             } else {
                 (self.notify)(&format!("계획에 없는 체결을 반영하지 않았습니다. 직접 확인하세요: {:?} {} {}주", fill.side, fill.code, fill.qty));
             }
@@ -1740,7 +1773,7 @@ mod tests {
         let (_tx, mut rx) = mpsc::unbounded_channel();
         let view = Mutex::new(RuntimeView::default());
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &|_: &str| {}, &|_| true)).unwrap();
+        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &|_: &str| {}, &|_: &str| {}, &|_| true)).unwrap();
         (dir, broker)
     }
 
@@ -1935,6 +1968,7 @@ mod tests {
         broker: FakeBroker,
         settings: Settings,
         notes: Mutex<Vec<String>>,
+        slack: Mutex<Vec<String>>,
         view: Mutex<RuntimeView>,
         /// 컨텍스트를 쓰는 기준 엔진인지
         base: bool,
@@ -1948,7 +1982,7 @@ mod tests {
                 write_json_atomic(&p, &judgment(date(), m, Regime::Up)).unwrap();
             }
             let settings = Settings { daily_budget_krw: 1_000_000, ..Settings::default() };
-            Day { dir, broker: FakeBroker::new(flat(10_000.0), flat(1000.0), 10_000_000.0), settings, notes: Mutex::new(vec![]), view: Mutex::new(RuntimeView::default()), base: true }
+            Day { dir, broker: FakeBroker::new(flat(10_000.0), flat(1000.0), 10_000_000.0), settings, notes: Mutex::new(vec![]), slack: Mutex::new(vec![]), view: Mutex::new(RuntimeView::default()), base: true }
         }
 
         fn run(&self) {
@@ -1982,13 +2016,14 @@ mod tests {
         fn run_on(&self, rx: &mut mpsc::UnboundedReceiver<Request>, mut at_tick: impl FnMut(NaiveTime) + Send) -> bool {
             let view = &self.view;
             let notify = |m: &str| self.notes.lock().unwrap().push(m.to_string());
+            let slack = |m: &str| self.slack.lock().unwrap().push(m.to_string());
             let ticks = day_ticks().into_iter().inspect(|n| {
                 *self.broker.now.lock().unwrap() = Some(*n);
                 at_tick(*n);
             });
             let base = |_| self.base;
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, rx, view, &notify, &base))
+            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, rx, view, &notify, &slack, &base))
                 .unwrap()
         }
 
@@ -2001,7 +2036,7 @@ mod tests {
                 self.broker.calls.lock().unwrap().push("tick".into());
             });
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, &mut rx, &self.view, &|_: &str| {}, &|_| self.base))
+            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, &mut rx, &self.view, &|_: &str| {}, &|_: &str| {}, &|_| self.base))
                 .unwrap();
         }
 
@@ -2048,6 +2083,18 @@ mod tests {
 
     fn fill(side: Side, code: &str, time: NaiveTime) -> (Side, String, NaiveTime) {
         (side, code.to_string(), time)
+    }
+
+    #[test]
+    fn slack_gets_each_fill_and_sell_done_with_journal_pnl() {
+        let day = Day::new();
+        day.run();
+        let fee = 2_000_000.0 * day.settings.fee_rate;
+        assert_eq!(*day.slack.lock().unwrap(), [
+            "매수 체결 · KODEX 레버리지(122630) · 100주 · 10,000원".to_string(),
+            "매도 체결 · KODEX 레버리지(122630) · 100주 · 10,000원".to_string(),
+            format!("매도 완료 · KODEX 레버리지(122630) · 손익 -{fee}원"),
+        ]);
     }
 
     #[test]
