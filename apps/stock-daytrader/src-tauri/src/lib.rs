@@ -11,7 +11,7 @@ pub mod events;
 pub mod journal;
 pub mod judgment;
 pub mod kis;
-pub mod kis_us;
+pub mod toss;
 pub mod migrate;
 pub mod retro;
 pub mod risk;
@@ -81,6 +81,7 @@ pub fn run() {
             commands::get_settings,
             commands::save_settings,
             commands::save_kis_credentials,
+            commands::save_toss_credentials,
             commands::save_slack_webhook,
             commands::get_slack_webhook_set,
             commands::send_slack_test,

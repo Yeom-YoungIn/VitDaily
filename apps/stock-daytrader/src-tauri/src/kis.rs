@@ -196,9 +196,6 @@ impl KisClient {
         }
     }
 
-    pub(crate) fn mode(&self) -> TradingMode {
-        self.mode
-    }
 
     pub(crate) fn account(&self) -> (String, String) {
         let (cano, prdt) = self.account_no.split_once('-').expect("validated in new");
@@ -530,7 +527,7 @@ fn parse_response(status: reqwest::StatusCode, text: &str, tr_id: &str) -> anyho
 }
 
 /// 토큰 파일은 비밀이므로 0600으로 만든다.
-fn write_secret_json<T: Serialize>(path: &Path, v: &T) -> anyhow::Result<()> {
+pub(crate) fn write_secret_json<T: Serialize>(path: &Path, v: &T) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

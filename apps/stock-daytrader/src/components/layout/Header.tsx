@@ -7,6 +7,8 @@ import { pages, type Page } from "./navigation";
 interface Props {
   page: Page;
   mode: Mode;
+  /** 미장은 실전만 있어 조회 모드 탭을 숨긴다 */
+  showModes: boolean;
   onMode: (mode: Mode) => void;
   onSettings: () => void;
   status: { label: string; active: boolean };
@@ -16,7 +18,7 @@ interface Props {
   actions?: ReactNode;
 }
 
-export function Header({ page, mode, onMode, onSettings, status, clock, example, actions }: Props) {
+export function Header({ page, mode, showModes, onMode, onSettings, status, clock, example, actions }: Props) {
   const current = pages.find(({ id }) => id === page) ?? pages[0];
   return (
     <header className="page-header">
@@ -29,7 +31,7 @@ export function Header({ page, mode, onMode, onSettings, status, clock, example,
         </p>}
       </div>
       <div className="header-controls">
-        <ModeTabs mode={mode} onMode={onMode} />
+        {showModes && <ModeTabs mode={mode} onMode={onMode} />}
         {actions && <div className="header-actions">{actions}</div>}
         {page !== "dashboard" && <p className="header-status"><span className={`status-dot ${status.active ? "status-ok" : ""}`} />{status.label}</p>}
       </div>

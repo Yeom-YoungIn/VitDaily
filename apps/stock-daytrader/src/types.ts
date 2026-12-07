@@ -157,7 +157,7 @@ export interface EngineSettings { enabled: boolean; rest_on_sideways?: boolean; 
 export interface Settings {
   engines: { paper: EngineSettings; live: EngineSettings };
   /** 미장 설정. 시각은 미국 동부, 투입금은 달러 */
-  us: { engines: { paper: EngineSettings; live: EngineSettings }; times: Record<string, string>; [key: string]: unknown };
+  us: { engines: { paper: EngineSettings; live: EngineSettings }; times: Record<string, string>; monthly_base_usd: number; [key: string]: unknown };
   times: { day_close: string; [key: string]: string };
   vote: { window_days: number; top_k: number; min_share: number; use_confidence: boolean };
   [rest: string]: unknown;

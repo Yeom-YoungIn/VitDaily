@@ -52,14 +52,14 @@ export default function Holdings({ market, mode }: { market: Market; mode: Mode 
       <div className="screen-holdings-charts">
         <Card className="screen-panel">
           <h2>자산 구성</h2>
-          <div className="screen-total-label">총 평가 자산</div>
+          <div className="screen-total-label">{market === "Us" ? "토스 계좌 총 평가 자산(미국 주식·달러)" : "총 평가 자산"}</div>
           <strong className="screen-total-amount"><Money value={data.total_eval_krw} /></strong>
           <div className="screen-composition" aria-hidden="true">
             {stockShare !== null && <span style={{ width: `${stockShare}%` }} />}
             {cashShare !== null && <span style={{ width: `${cashShare}%` }} />}
           </div>
           <div className="screen-composition-key">
-            <div><span className="screen-dot screen-dot-blue" />주식 평가금액<strong>{won(stockValue)}{shareText(stockShare)}</strong></div>
+            <div><span className="screen-dot screen-dot-blue" />{market === "Us" ? "자동매매 주식 평가금액" : "주식 평가금액"}<strong>{won(stockValue)}{shareText(stockShare)}</strong></div>
             <div><span className="screen-dot screen-dot-light" />예수금<strong>{won(data.cash_krw)}{shareText(cashShare)}</strong></div>
           </div>
         </Card>
@@ -105,6 +105,7 @@ export default function Holdings({ market, mode }: { market: Market; mode: Mode 
             </tbody>
           </table>
         </div>
+        {market === "Us" && <p className="screen-footer">보유 종목은 자동매매가 산 수량만 보여줍니다. 직접 산 종목은 총 평가 자산에만 들어갑니다.</p>}
         {isMock && <p className="screen-footer">평가 금액은 예시 시세 기준입니다.</p>}
       </Card>
     </div>

@@ -445,9 +445,11 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
                 let e = s.for_market(market).engines;
                 [(TradingMode::Paper, e.paper.enabled), (TradingMode::Live, e.live.enabled)].map(|(mode, on)| (market, mode, on, m.status((market, mode))))
             })
+            // 미장은 토스 실전만 있다.
+            .filter(|(market, mode, ..)| (*market, *mode) != (Market::Us, TradingMode::Paper))
             .collect()
     };
-    // 키는 시장과 상관없이 모드별 하나다.
+    // 국장 키는 모드별 KIS 묶음, 미장 키는 토스 묶음이다.
     Ok(modes
         .into_iter()
         .map(|(market, mode, enabled, status)| EngineInfo {
@@ -455,7 +457,10 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
             mode,
             enabled,
             status,
-            has_keys: load_credentials(&Keychain, mode).ok().flatten().is_some(),
+            has_keys: match market {
+                Market::Kr => load_credentials(&Keychain, mode).ok().flatten().is_some(),
+                Market::Us => crate::toss::load_credentials(&Keychain).ok().flatten().is_some(),
+            },
         })
         .collect())
 }
@@ -466,7 +471,7 @@ pub async fn set_engine_enabled(app: AppHandle, engines: State<'_, Shared>, mark
     let shared = engines.inner().clone();
     let s2 = shared.clone();
     let key = (market, mode);
-    engine::set_enabled(&shared, &data_dir(), key, enabled, confirmed, market.now(), move |view, rx| engine::launch_kis(app, s2, key, view, rx)).await
+    engine::set_enabled(&shared, &data_dir(), key, enabled, confirmed, market.now(), move |view, rx| engine::launch(app, s2, key, view, rx)).await
 }
 
 #[tauri::command]
@@ -515,6 +520,9 @@ fn save_settings_at(dir: &Path, mut settings: Settings) -> Result<(), String> {
     validate_times(&settings.us.times).map_err(|e| format!("미장 {e}"))?;
     if !(settings.us.limit_offset_pct > 0.0 && settings.us.limit_offset_pct < 100.0) {
         return Err("미장 지정가 여유는 0 초과 100 미만이어야 합니다".into());
+    }
+    if !(settings.us.monthly_base_usd.is_finite() && settings.us.monthly_base_usd >= 0.0) {
+        return Err("미장 월 손실 기준 금액은 0 이상이어야 합니다".into());
     }
     normalize_mapping_codes(&mut settings)?;
     save_keeping_enabled(dir, settings).map_err(|e| format!("설정을 저장하지 못했습니다: {e:#}"))
@@ -601,6 +609,27 @@ fn validate_credentials(app_key: &str, app_secret: &str, account_no: &str) -> Re
 #[tauri::command]
 pub fn save_kis_credentials(mode: TradingMode, app_key: String, app_secret: String, account_no: String) -> Result<(), String> {
     store_credentials(&Keychain, &engine_dir(Market::Kr, mode), mode, &app_key, &app_secret, &account_no)
+}
+
+/// 키체인 `toss` 항목에 저장하고 예전 키로 받은 토큰을 지운다. 값은 로그·반환에 쓰지 않는다.
+#[tauri::command]
+pub fn save_toss_credentials(client_id: String, client_secret: String, account_no: String) -> Result<(), String> {
+    store_toss_credentials(&Keychain, &engine_dir(Market::Us, TradingMode::Live), &client_id, &client_secret, &account_no)
+}
+
+fn store_toss_credentials(store: &dyn KeyStore, edir: &Path, client_id: &str, client_secret: &str, account_no: &str) -> Result<(), String> {
+    if client_id.trim().is_empty() || client_secret.trim().is_empty() {
+        return Err("클라이언트 ID와 시크릿을 입력하세요".into());
+    }
+    if !account_no.chars().any(|c| c.is_ascii_digit()) || account_no.chars().any(|c| !(c.is_ascii_digit() || c == '-' || c == ' ')) {
+        return Err("토스 계좌번호는 숫자와 하이픈(-)으로 입력하세요".into());
+    }
+    let bundle = crate::toss::TossCredentials { client_id: client_id.trim().into(), client_secret: client_secret.trim().into(), account_no: account_no.trim().into() };
+    crate::toss::save_credentials(store, &bundle).map_err(|e| format!("키체인 저장 실패(토스): {e:#}"))?;
+    match std::fs::remove_file(crate::toss::token_path(edir)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("키는 저장했지만 예전 토큰을 지우지 못했습니다(toss_token.json): {e}")),
+        _ => Ok(()),
+    }
 }
 
 /// 비우고 저장하면 Slack 알림을 끈다.

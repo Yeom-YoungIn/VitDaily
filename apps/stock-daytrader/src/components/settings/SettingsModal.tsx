@@ -15,6 +15,9 @@ const currency = { Kr: "원", Us: "달러" };
 const modeLabel = { Paper: "모의 투자", Live: "실전 투자" };
 const modeKey = { Paper: "paper", Live: "live" } as const;
 const blankCredentials = { key: "", secret: "", account: "" };
+const blankToss = { id: "", secret: "", account: "" };
+/** 미장은 토스 실전만 있다. */
+const engineModes = (market: Market) => market === "Us" ? (["Live"] as const) : modes;
 const themes: [ThemePref, string][] = [["light", "라이트"], ["dark", "다크"], ["system", "시스템"]];
 const mappingFields = [["up", "상승"], ["down", "하락"], ["sideways", "횡보"]] as const;
 const riskFields = [
@@ -62,8 +65,10 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [credMode, setCredMode] = useState(mode);
-  const [editMode, setEditMode] = useState(mode);
+  const [chosenEditMode, setEditMode] = useState(mode);
+  const editMode: Mode = market === "Us" ? "Live" : chosenEditMode;
   const [credentials, setCredentials] = useState(blankCredentials);
+  const [toss, setToss] = useState(blankToss);
   const [webhook, setWebhook] = useState("");
   const [slackSet, setSlackSet] = useState<boolean | null>(null);
   const [confirm, setConfirm] = useState<Action | null>(null);
@@ -107,7 +112,9 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
     if (enabled && engine.mode === "Live") {
       setConfirm({
         market: engine.market, mode: engine.mode, enabled,
-        detail: `등록된 실전 계좌에 ${marketLabel[engine.market]} 실제 주문이 나갈 수 있습니다. 앱을 다시 열면 실전 엔진이 자동으로 시작됩니다.`,
+        detail: engine.market === "Us"
+          ? "등록된 토스 계좌에 미장 실제 주문이 나갈 수 있습니다. 직접 보유한 종목은 건드리지 않고 자동매매가 산 수량만 사고팝니다. 앱을 다시 열면 실전 엔진이 자동으로 시작됩니다."
+          : `등록된 실전 계좌에 ${marketLabel[engine.market]} 실제 주문이 나갈 수 있습니다. 앱을 다시 열면 실전 엔진이 자동으로 시작됩니다.`,
       });
       return;
     }
@@ -187,6 +194,23 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
     }
   }
 
+  async function saveToss(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setNote(null);
+    setError(null);
+    try {
+      await api.saveTossCredentials(toss.id, toss.secret, toss.account);
+      setToss(blankToss);
+      setNote("토스 키를 저장했습니다. 미장 엔진을 다시 켜면 적용됩니다.");
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+      onChanged();
+    }
+  }
+
   async function saveWebhook(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
@@ -230,7 +254,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
           <section aria-label="엔진 설정" className="settings-section">
             <h3>거래 엔진</h3>
             <p>엔진 켜기·끄기는 즉시 적용됩니다. 장중에 끄면 보유분을 정리한 뒤 종료합니다.</p>
-            {markets.flatMap((targetMarket) => modes.map((target) => {
+            {markets.flatMap((targetMarket) => engineModes(targetMarket).map((target) => {
               const engine = engines.find((item) => item.market === targetMarket && item.mode === target);
               const waiting = engine?.status === "Starting" || engine?.status === "Stopping";
               const on = engine?.enabled || engine?.status === "Running";
@@ -260,7 +284,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
               <h3>투입금과 위험 한도</h3>
               <p>다음 거래일부터 적용됩니다. 하루 투입금이 0원이면 신규 주문을 내지 않습니다.</p>
               <div className="mode-tabs" role="group" aria-label="편집할 엔진">
-                {modes.map((target) => (
+                {engineModes(market).map((target) => (
                   <button key={target} type="button" aria-pressed={editMode === target} onClick={() => setEditMode(target)}>{modeLabel[target]}</button>
                 ))}
               </div>
@@ -274,7 +298,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                     })} />
                   횡보 판단이면 쉼 (국장 모의)
                 </label>}
-                {markets.flatMap((targetMarket) => modes.map((target) => {
+                {markets.flatMap((targetMarket) => engineModes(targetMarket).map((target) => {
                   const key = modeKey[target];
                   const current = engineSettings(settings, targetMarket);
                   const update = (value: number) => {
@@ -299,6 +323,11 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                       onChange={(event) => update(Number(event.target.value))} />
                   </label>;
                 })}
+                {market === "Us" && <label>미장 월 손실 기준 금액 (달러)
+                  <input className="field" type="number" min="0" step="any" required value={settings.us.monthly_base_usd}
+                    onChange={(event) => setSettings({ ...settings, us: { ...settings.us, monthly_base_usd: Number(event.target.value) } })} />
+                  <small>이번 달 자동매매 손익이 이 금액의 월 누적 손실 한도(%)에 닿으면 정지합니다. 0이면 거래하지 않습니다.</small>
+                </label>}
                 <label>최소 득표율 (0~1)
                   <input className="field" type="number" min="0" max="1" step="any" required value={settings.vote.min_share}
                     onChange={(event) => setSettings({ ...settings, vote: { ...settings.vote, min_share: Number(event.target.value) } })} />
@@ -326,7 +355,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
             <h3>한국투자증권 API 키</h3>
             <p>{isMock
               ? "예시 값을 입력해 저장 과정을 확인할 수 있습니다."
-              : "키는 이 기기의 키체인에 저장되고 국장·미장 엔진이 같이 씁니다. 엔진을 다시 켜면 적용됩니다."}</p>
+              : "키는 이 기기의 키체인에 저장되고 국장 엔진이 씁니다. 엔진을 다시 켜면 적용됩니다."}</p>
             <fieldset className="settings-fields" disabled={busy}>
               <label>저장할 엔진
                 <select className="field" value={credMode} onChange={(event) => {
@@ -350,6 +379,27 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
               </label>
             </fieldset>
             <Button type="submit" variant="primary" disabled={busy}>API 키 저장</Button>
+          </form>
+          <form onSubmit={saveToss} className="settings-section">
+            <h3>토스증권 API 키 (미장)</h3>
+            <p>{isMock
+              ? "예시 값을 입력해 저장 과정을 확인할 수 있습니다."
+              : "토스증권 WTS 설정 > Open API에서 발급하고, 이 기기의 IP를 허용 IP에 등록해야 합니다. 키는 키체인에 저장되고 미장 엔진을 다시 켜면 적용됩니다."}</p>
+            <fieldset className="settings-fields" disabled={busy}>
+              <label>토스 계좌번호
+                <input className="field" autoComplete="off" required value={toss.account}
+                  onChange={(event) => setToss({ ...toss, account: event.target.value })} />
+              </label>
+              <label>클라이언트 ID
+                <input className="field" type="password" autoComplete="off" required value={toss.id}
+                  onChange={(event) => setToss({ ...toss, id: event.target.value })} />
+              </label>
+              <label>클라이언트 시크릿
+                <input className="field" type="password" autoComplete="off" required value={toss.secret}
+                  onChange={(event) => setToss({ ...toss, secret: event.target.value })} />
+              </label>
+            </fieldset>
+            <Button type="submit" variant="primary" disabled={busy}>토스 키 저장</Button>
           </form>
           <form onSubmit={saveWebhook} className="settings-section">
             <h3>Slack 알림 {slackSet !== null && <Badge tone={slackSet ? "success" : "muted"}>{slackSet ? "등록됨" : "미등록"}</Badge>}</h3>

@@ -11,8 +11,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::config::{self, Market, TradingMode};
 use crate::broker::Broker;
 use crate::events::Level;
-use crate::kis::KisClient;
-use crate::kis_us::KisUs;
+use crate::kis::{KisClient, Keychain};
+use crate::toss::{self, TossClient};
 use crate::runtime::{self, ContextWrite, Request, RuntimeView};
 use crate::storage::{data_dir, engine_dir, engine_dir_in, market_dir_in};
 
@@ -260,8 +260,8 @@ fn shared_client(shared: &Shared, mode: TradingMode, build: impl FnOnce() -> any
 
 type EngineRun = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-/// 실제 KIS 런타임. 키가 없거나 설정을 못 읽거나 KIS 인증에 실패하면 알리고 Err.
-pub async fn launch_kis(
+/// 실제 런타임. 국장은 KIS, 미장은 토스(실전만)다. 키가 없거나 설정을 못 읽거나 인증에 실패하면 알리고 Err.
+pub async fn launch(
     app: AppHandle,
     shared: Shared,
     key: EngineKey,
@@ -271,11 +271,27 @@ pub async fn launch_kis(
     let (market, mode) = key;
     let dir = data_dir();
     let edir = engine_dir(market, mode);
+    let broker_name = match market {
+        Market::Kr => "KIS",
+        Market::Us => "토스",
+    };
     let fail = |e: &anyhow::Error| {
-        runtime::record_event(&edir, Level::Error, "Broker API", "KIS 초기 연결 실패", Some(format!("{e:#}")));
-        notify(&app, key, &format!("자동매매가 시작되지 않았습니다(설정 또는 KIS 자격증명 확인): {e:#}"));
+        runtime::record_event(&edir, Level::Error, "Broker API", &format!("{broker_name} 초기 연결 실패"), Some(format!("{e:#}")));
+        notify(&app, key, &format!("자동매매가 시작되지 않았습니다(설정 또는 {broker_name} 자격증명 확인): {e:#}"));
     };
     let settings = config::load_settings(&dir).inspect_err(fail)?;
+    let market_dir = market_dir_in(&dir, market);
+    if market == Market::Us {
+        let broker = launch_toss(&settings, mode, &edir).await.inspect_err(fail)?;
+        runtime::record_event(&edir, Level::Info, "Broker API", "토스 인증 확인", None);
+        {
+            let mut view = view.lock().unwrap();
+            view.api_latency_ms = broker.api_latency_ms();
+            view.broker_ok = view.api_latency_ms.map(|_| true);
+        }
+        let may_write = move |kind| shared.lock().unwrap().may_write(key, kind);
+        return Ok(Box::pin(ENGINE.scope(prefix(key), runtime::run(app, broker, market, mode, edir, market_dir, dir, view, rx, may_write))));
+    }
     // 토큰 파일은 모드별 한 곳(국장 엔진 폴더의 kis_token.json)에 둔다.
     let build = |mode| {
         use std::time::Duration;
@@ -286,12 +302,8 @@ pub async fn launch_kis(
     let index_source = (mode == TradingMode::Paper)
         .then(|| build(TradingMode::Live))
         .and_then(|r| {
-            r.inspect_err(|e| {
-                if market == Market::Kr {
-                    runtime::record_event(&edir, Level::Warn, "Market Data", "실전 키가 없어 KOSPI200 비교용 분봉을 모으지 않습니다", Some(format!("{e:#}")));
-                }
-            })
-            .ok()
+            r.inspect_err(|e| runtime::record_event(&edir, Level::Warn, "Market Data", "실전 키가 없어 KOSPI200 비교용 분봉을 모으지 않습니다", Some(format!("{e:#}"))))
+                .ok()
         })
         .map(Arc::new);
     let kis = shared_client(&shared, mode, || build(mode).map(|c| c.with_index_source(index_source))).inspect_err(fail)?;
@@ -303,15 +315,20 @@ pub async fn launch_kis(
         view.broker_ok = view.api_latency_ms.map(|_| true);
     }
     let may_write = move |kind| shared.lock().unwrap().may_write(key, kind);
-    let market_dir = market_dir_in(&dir, market);
-    Ok(match market {
-        Market::Kr => Box::pin(ENGINE.scope(prefix(key), runtime::run(app, kis, market, mode, edir, market_dir, dir, view, rx, may_write))),
-        Market::Us => {
-            let us = &settings.us;
-            let broker = KisUs::new(kis, edir.clone(), us.exchange.clone(), us.index_code.clone(), us.limit_offset_pct);
-            Box::pin(ENGINE.scope(prefix(key), runtime::run(app, broker, market, mode, edir, market_dir, dir, view, rx, may_write)))
-        }
-    })
+    Ok(Box::pin(ENGINE.scope(prefix(key), runtime::run(app, kis, market, mode, edir, market_dir, dir, view, rx, may_write))))
+}
+
+/// 미장 토스 브로커. 토스에는 모의투자가 없어 실전만 연다.
+async fn launch_toss(settings: &config::Settings, mode: TradingMode, edir: &Path) -> anyhow::Result<TossClient> {
+    if mode == TradingMode::Paper {
+        anyhow::bail!("미장은 모의투자를 지원하지 않습니다(토스 실전만)");
+    }
+    let creds = toss::load_credentials(&Keychain)?.ok_or_else(|| anyhow::anyhow!("키체인 {}/{} 없음", crate::kis::KEYRING_SERVICE, toss::TOSS_ACCOUNT))?;
+    let us = &settings.us;
+    let backoff = std::time::Duration::from_millis(us.toss_rate_limit_backoff_ms);
+    let broker = TossClient::new(creds, edir.to_path_buf(), us.index_code.clone(), us.limit_offset_pct, us.toss_rate_limit_retries, backoff)?;
+    broker.check_connection().await?;
+    Ok(broker)
 }
 
 /// 앱 시작 때 enabled인 엔진을 켠다. 실전이 다시 켜지면 반드시 알린다.
@@ -332,11 +349,12 @@ pub fn start_enabled(app: &AppHandle, shared: &Shared) {
         for market in [Market::Kr, Market::Us] {
             let e = &s.for_market(market).engines;
             for (mode, on) in [(TradingMode::Paper, e.paper.enabled), (TradingMode::Live, e.live.enabled)] {
-                if !on {
+                // 미장 모의는 없다(토스 실전만). 예전 설정에 켜져 있어도 시작하지 않는다.
+                if !on || (market, mode) == (Market::Us, TradingMode::Paper) {
                     continue;
                 }
                 let key = (market, mode);
-                let started = start(&shared, key, |view, rx| launch_kis(app.clone(), shared.clone(), key, view, rx)).await;
+                let started = start(&shared, key, |view, rx| launch(app.clone(), shared.clone(), key, view, rx)).await;
                 if started.is_ok() && mode == TradingMode::Live {
                     notify(&app, key, "앱 재시작으로 실전 엔진이 다시 켜졌습니다");
                 }

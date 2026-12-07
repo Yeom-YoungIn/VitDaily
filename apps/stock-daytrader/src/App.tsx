@@ -68,8 +68,10 @@ function statusLabel(engine: EngineInfo | undefined, dashboard: DashboardView | 
 
 export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
-  const [mode, setMode] = useState<Mode>(initialMode);
+  const [chosenMode, setMode] = useState<Mode>(initialMode);
   const [market, setMarket] = useState<Market>(initialMarket);
+  // 미장은 토스 실전만 있다.
+  const mode: Mode = market === "Us" ? "Live" : chosenMode;
   const viewKey = `${market}/${mode}`;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
@@ -182,7 +184,7 @@ export default function App() {
           try { localStorage.setItem(marketStorageKey, next); } catch { /* 저장소 접근이 막혀도 시장 탭은 바뀐다. */ }
         }} />
         <Header
-          page={page} mode={mode} onMode={(next) => {
+          page={page} mode={mode} showModes={market === "Kr"} onMode={(next) => {
             if (next === mode) return;
             setLoaded(null);
             setMode(next);
