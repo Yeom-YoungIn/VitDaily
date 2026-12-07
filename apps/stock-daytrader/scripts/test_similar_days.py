@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from similar_days import event_tags, flow_days, korean_features, load_config, load_days, main, rank
+from similar_days import decision_label, midday_label, event_tags, flow_days, korean_features, load_config, load_days, main, rank
 
 
 ROWS = [
@@ -25,6 +25,12 @@ class SimilarDays(unittest.TestCase):
         path = self.data / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(obj), encoding="utf-8")
+
+    def test_sideways_rest_labels_distinguish_vote_and_action(self):
+        reason = {"SidewaysVote": {"share": 1, "voters": ["a"]}}
+        self.assertEqual(decision_label({"decision": {"Rest": {"reason": reason}}}), "횡보 판단으로 쉼")
+        outcome = {"KeptMorning": {"reason": "오전 횡보 판단으로 쉼", "vote": {"Trade": {"regime": "down"}}}}
+        self.assertIn("정오 하락", midday_label(outcome))
 
     def test_korean_features_and_events(self):
         earlier = dict(date="2026-11-30", open=100, close=99)

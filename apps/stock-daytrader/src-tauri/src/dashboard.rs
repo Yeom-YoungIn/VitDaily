@@ -390,7 +390,7 @@ fn plan_steps(
     let midday_panel = midday_outcome.zip(day).map(|(outcome, day)| {
         let (label, decision) = match outcome {
             MiddayOutcome::Applied { decision, .. } => (decision_label(decision), Some(decision)),
-            MiddayOutcome::KeptMorning { reason } => (format!("오전 계획 유지 ({reason})"), None),
+            MiddayOutcome::KeptMorning { reason, vote } => (format!("오전 계획 유지 ({reason})"), vote.as_ref()),
             MiddayOutcome::Refused { reason } => (format!("재판단 적용 보류 ({reason})"), None),
             MiddayOutcome::Skipped { reason } => (format!("정오 재판단 건너뜀 ({reason})"), None),
         };
@@ -511,7 +511,7 @@ fn judgment_panel(
         Some(
             Decision::Trade { share, .. }
             | Decision::Rest {
-                reason: RestReason::LowShare { share },
+                reason: RestReason::LowShare { share } | RestReason::SidewaysVote { share, .. },
             },
         ) => Some(*share),
         _ => None,
@@ -599,6 +599,7 @@ mod tests {
         );
         let kept = MiddayOutcome::KeptMorning {
             reason: "유효한 정오 판단 없음".into(),
+            vote: None,
         };
         record.midday_outcome = Some(kept);
         let midday = step("13:00", &record, false, "midday");

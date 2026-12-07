@@ -115,6 +115,7 @@ pub fn decision_label(d: &Decision) -> String {
         Decision::Trade { regime: Regime::Up, .. } => "상승 거래".into(),
         Decision::Trade { regime: Regime::Down, .. } => "하락 거래".into(),
         Decision::Trade { regime: Regime::Sideways, .. } => "횡보 거래".into(),
+        Decision::Rest { reason: RestReason::SidewaysVote { .. } } => "횡보 판단으로 쉼".into(),
         Decision::Rest { reason } => format!("쉼({reason:?})"),
     }
 }

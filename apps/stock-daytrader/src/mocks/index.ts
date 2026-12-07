@@ -22,7 +22,7 @@ let settings: Settings = {
   mode: "Paper",
   daily_budget_krw: 0,
   engines: {
-    paper: { enabled: true, daily_budget_krw: 1_000_000, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
+    paper: { enabled: true, rest_on_sideways: false, daily_budget_krw: 1_000_000, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
     live: { enabled: true, daily_budget_krw: 800_000, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
   },
   times: {
