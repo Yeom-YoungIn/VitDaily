@@ -102,6 +102,70 @@ export function RangeField({ range, onChange }: { range: DateRange; onChange: (r
   );
 }
 
+const weekdays = ["일", "월", "화", "수", "목", "금", "토"];
+
+function weekday(date: string) {
+  return new Date(`${date}T00:00:00Z`).getUTCDay();
+}
+
+/** 하루를 고르는 달력 팝오버. max 이후 날짜는 고를 수 없다. */
+export function DateField({ value, max, onChange, label }: { value: string; max: string; onChange: (date: string) => void; label: string }) {
+  const popup = useRef<HTMLDetailsElement>(null);
+  const [month, setMonth] = useState(value.slice(0, 7));
+  const first = `${month}-01`;
+  const lead = weekday(first);
+  const prev = shiftDate(first, -1).slice(0, 7);
+  const next = shiftDate(first, 31).slice(0, 7);
+  const length = Number(shiftDate(`${next}-01`, -1).slice(8));
+  const days = Array.from({ length }, (_, index) => shiftDate(first, index));
+  const [year, monthNumber] = month.split("-").map(Number);
+
+  function close() {
+    if (!popup.current?.open) return;
+    popup.current.open = false;
+    popup.current.querySelector("summary")?.focus();
+  }
+  useEffect(() => {
+    const outside = (event: PointerEvent) => {
+      if (popup.current?.open && !popup.current.contains(event.target as Node)) popup.current.open = false;
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, []);
+  function pick(date: string) {
+    onChange(date);
+    close();
+  }
+
+  return (
+    <details ref={popup} className="screen-date" onKeyDown={(event) => { if (event.key === "Escape") close(); }}>
+      <summary className="screen-date-trigger" aria-label={`${label} ${value}`} onClick={() => setMonth(value.slice(0, 7))}>
+        {value.replace(/-/g, ".")} <span className="screen-dim">({weekdays[weekday(value)]})</span>
+        <Glyph name="down" />
+      </summary>
+      <div className="screen-date-popover" role="dialog" aria-label={label}>
+        <div className="screen-date-head">
+          <strong aria-live="polite">{year}년 {monthNumber}월</strong>
+          <button type="button" aria-label="이전 달" onClick={() => setMonth(prev)}><Glyph name="left" /></button>
+          <button type="button" aria-label="다음 달" disabled={`${next}-01` > max} onClick={() => setMonth(next)}><Glyph name="right" /></button>
+        </div>
+        <div className="screen-date-grid">
+          {weekdays.map((day) => <span key={day} className="screen-date-weekday">{day}</span>)}
+          {lead > 0 && <span style={{ gridColumn: `span ${lead}` }} />}
+          {days.map((day) => (
+            <button key={day} type="button" className="screen-date-day" disabled={day > max}
+              aria-pressed={day === value} aria-current={day === max ? "date" : undefined} aria-label={day}
+              onClick={() => pick(day)}>
+              {Number(day.slice(8))}
+            </button>
+          ))}
+        </div>
+        <button type="button" className="screen-date-today" disabled={value === max} onClick={() => pick(max)}>오늘로 이동</button>
+      </div>
+    </details>
+  );
+}
+
 export function SearchField({ value, onChange, label }: { value: string; onChange: (value: string) => void; label: string }) {
   return (
     <label className="screen-search">

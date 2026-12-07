@@ -5,7 +5,7 @@ import { Card } from "../components/common/Card";
 import { StatCard } from "../components/common/StatCard";
 import { MinuteChart } from "../components/dashboard/MinuteChart";
 import type { Market, Mode, RetroNote } from "../types";
-import { Glyph, signedPct, signedWon, TableMessage, tone, useScreenData } from "./screenControls";
+import { DateField, Glyph, signedPct, signedWon, TableMessage, tone, useScreenData } from "./screenControls";
 import "./screens.css";
 
 function Note({ note }: { note: RetroNote }) {
@@ -28,7 +28,7 @@ export default function Retro({ market, mode }: { market: Market; mode: Mode }) 
   const nav = (
     <div className="screen-panel-head">
       <button type="button" className="screen-link" onClick={() => setDate(shiftDate(date, -1))}><Glyph name="left" /> 이전 날</button>
-      <strong>{date.replace(/-/g, ".")}</strong>
+      <DateField label="회고 날짜" value={date} max={today} onChange={setDate} />
       <button type="button" className="screen-link" disabled={date >= today} onClick={() => setDate(shiftDate(date, 1))}>다음 날 <Glyph name="right" /></button>
     </div>
   );
