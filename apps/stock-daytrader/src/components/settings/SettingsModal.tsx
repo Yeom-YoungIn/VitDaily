@@ -323,6 +323,14 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                       onChange={(event) => update(Number(event.target.value))} />
                   </label>;
                 })}
+                {market === "Kr" && editMode === "Live" && <label>국장 실전 증권사
+                  <select className="field" value={settings.kr_live_broker}
+                    onChange={(event) => setSettings({ ...settings, kr_live_broker: event.target.value as Settings["kr_live_broker"] })}>
+                    <option value="Kis">한국투자증권</option>
+                    <option value="Toss">토스증권</option>
+                  </select>
+                  <small>국장 실전 엔진이 꺼져 있을 때만 바꿀 수 있습니다. 바꾸기 전 증권사에 남은 보유분은 직접 정리하세요. 토스로 돌려도 KOSPI200 분봉은 한국투자증권 실전 키로 받고, 월 손실 한도는 검사하지 않으며, 직접 산 종목은 건드리지 않습니다.</small>
+                </label>}
                 {market === "Us" && <label>미장 월 손실 기준 금액 (달러)
                   <input className="field" type="number" min="0" step="any" required value={settings.us.monthly_base_usd}
                     onChange={(event) => setSettings({ ...settings, us: { ...settings.us, monthly_base_usd: Number(event.target.value) } })} />
@@ -355,7 +363,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
             <h3>한국투자증권 API 키</h3>
             <p>{isMock
               ? "예시 값을 입력해 저장 과정을 확인할 수 있습니다."
-              : "키는 이 기기의 키체인에 저장되고 국장 엔진이 씁니다. 엔진을 다시 켜면 적용됩니다."}</p>
+              : "키는 이 기기의 키체인에 저장되고 국장 엔진이 씁니다(토스를 고른 국장 실전도 KOSPI200 분봉 조회에 실전 키를 씁니다). 엔진을 다시 켜면 적용됩니다."}</p>
             <fieldset className="settings-fields" disabled={busy}>
               <label>저장할 엔진
                 <select className="field" value={credMode} onChange={(event) => {
@@ -381,10 +389,10 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
             <Button type="submit" variant="primary" disabled={busy}>API 키 저장</Button>
           </form>
           <form onSubmit={saveToss} className="settings-section">
-            <h3>토스증권 API 키 (미장)</h3>
+            <h3>토스증권 API 키</h3>
             <p>{isMock
               ? "예시 값을 입력해 저장 과정을 확인할 수 있습니다."
-              : "토스증권 WTS 설정 > Open API에서 발급하고, 이 기기의 IP를 허용 IP에 등록해야 합니다. 키는 키체인에 저장되고 미장 엔진을 다시 켜면 적용됩니다."}</p>
+              : "토스증권 WTS 설정 > Open API에서 발급하고, 이 기기의 IP를 허용 IP에 등록해야 합니다. 미장 엔진과 토스를 고른 국장 실전 엔진이 같이 씁니다. 키는 키체인에 저장되고 엔진을 다시 켜면 적용됩니다."}</p>
             <fieldset className="settings-fields" disabled={busy}>
               <label>토스 계좌번호
                 <input className="field" autoComplete="off" required value={toss.account}

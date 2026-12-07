@@ -706,8 +706,9 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
         Market::Us => journal::load_all(dir).and_then(|h| {
             let days: Vec<_> = h.iter().map(|r| (r.date, crate::dashboard::day_pnl_krw(r))).collect();
             us_month_value(s.us.monthly_base_usd, &days, &month)
-        }),
-        Market::Kr => broker.account_value_krw().await,
+        }).map(Some),
+        Market::Kr if s.kr_live_toss() => Ok(None),
+        Market::Kr => broker.account_value_krw().await.map(Some),
     };
     let value = match value {
         Ok(v) => v,
@@ -716,8 +717,9 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
             return rest(RestReason::DataError);
         }
     };
-    match &state.monthly_baseline {
-        Some(b) if b.month == month && b.mode == s.mode => {
+    match (value, &state.monthly_baseline) {
+        (None, _) => {}
+        (Some(value), Some(b)) if b.month == month && b.mode == s.mode => {
             if monthly_halt(b.value_krw, value, &s.risk) {
                 state.halted = true;
                 if let Err(e) = config::save_state(dir, &state) {
@@ -727,7 +729,7 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
                 return rest(RestReason::Halted);
             }
         }
-        _ => {
+        (Some(value), _) => {
             state.monthly_baseline = Some(MonthlyBaseline { month, value_krw: value, mode: s.mode });
             if let Err(e) = config::save_state(dir, &state) {
                 notify(&format!("월초 기준 저장 실패로 오늘은 쉽니다: {e:#}"));
@@ -771,12 +773,13 @@ pub(crate) fn us_month_value(base_usd: f64, days: &[(NaiveDate, f64)], month: &s
 
 /// 계좌 쪽 사유라 곧바로 다시 내도 거절될 매수 거절 코드(KIS·토스)와 그 설명.
 // shortcut: 확인된 코드만 담았다, 다른 계좌 거절 코드를 만나면 여기에 추가한다.
-const EXTERNAL_REJECTS: [(&str, &str); 5] = [
+const EXTERNAL_REJECTS: [(&str, &str); 6] = [
     ("APBK0952", "잔액 부족(주문가능금액 초과)"),
     ("APBK1497", "계좌 권한 없음(파생ETF 미신청)"),
     ("insufficient-buying-power", "잔액 부족(주문가능금액 초과)"),
     ("prerequisite-required", "사전 자격 요건 미충족(교육·약관·위험 고지)"),
     ("account-restricted", "계좌 매매 제한"),
+    ("investor-exchange-not-integrated", "토스 투자자지시 거래소 설정이 통합(SOR)이 아님"),
 ];
 
 fn external_reject(why: &str) -> Option<&'static str> {

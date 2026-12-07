@@ -456,9 +456,15 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
             mode,
             enabled,
             status,
-            has_keys: match market {
-                Market::Kr => load_credentials(&Keychain, mode).ok().flatten().is_some(),
-                Market::Us => crate::toss::load_credentials(&Keychain).ok().flatten().is_some(),
+            has_keys: {
+                let kis = |mode| load_credentials(&Keychain, mode).ok().flatten().is_some();
+                let toss = || crate::toss::load_credentials(&Keychain).ok().flatten().is_some();
+                match (market, mode) {
+                    (Market::Us, _) => toss(),
+                    // 국장 토스도 KOSPI200 분봉은 KIS 실전 키로 받는다.
+                    (Market::Kr, TradingMode::Live) if s.kr_live_broker == config::BrokerKind::Toss => toss() && kis(TradingMode::Live),
+                    (Market::Kr, _) => kis(mode),
+                }
             },
         })
         .collect())
@@ -583,6 +589,9 @@ fn normalize_mapping_codes(settings: &mut Settings) -> Result<(), String> {
 /// 엔진 켜기·끄기는 `set_engine_enabled`만 바꾼다. 화면이 들고 있던 오래된 값으로 덮지 않는다.
 fn save_keeping_enabled(dir: &Path, mut settings: Settings) -> anyhow::Result<()> {
     let cur = config::load_settings(dir)?;
+    if cur.kr_live_broker != settings.kr_live_broker && cur.engines.live.enabled {
+        anyhow::bail!("국장 실전 엔진을 끈 뒤 증권사를 바꾸세요. 바꾸기 전 증권사에 남은 보유분은 직접 정리해야 합니다");
+    }
     // 미장 월 평가액은 기준 금액 + 이번 달 손익이라, 기준 금액을 바꾸면 월 기준도 그 시점으로 다시 잡는다.
     if cur.us.monthly_base_usd != settings.us.monthly_base_usd {
         let edir = crate::storage::engine_dir_in(dir, Market::Us, TradingMode::Live);
@@ -621,10 +630,10 @@ pub fn save_kis_credentials(mode: TradingMode, app_key: String, app_secret: Stri
 /// 키체인 `toss` 항목에 저장하고 예전 키로 받은 토큰을 지운다. 값은 로그·반환에 쓰지 않는다.
 #[tauri::command]
 pub fn save_toss_credentials(client_id: String, client_secret: String, account_no: String) -> Result<(), String> {
-    store_toss_credentials(&Keychain, &engine_dir(Market::Us, TradingMode::Live), &client_id, &client_secret, &account_no)
+    store_toss_credentials(&Keychain, &data_dir(), &client_id, &client_secret, &account_no)
 }
 
-fn store_toss_credentials(store: &dyn KeyStore, edir: &Path, client_id: &str, client_secret: &str, account_no: &str) -> Result<(), String> {
+fn store_toss_credentials(store: &dyn KeyStore, root: &Path, client_id: &str, client_secret: &str, account_no: &str) -> Result<(), String> {
     if client_id.trim().is_empty() || client_secret.trim().is_empty() {
         return Err("클라이언트 ID와 시크릿을 입력하세요".into());
     }
@@ -633,7 +642,7 @@ fn store_toss_credentials(store: &dyn KeyStore, edir: &Path, client_id: &str, cl
     }
     let bundle = crate::toss::TossCredentials { client_id: client_id.trim().into(), client_secret: client_secret.trim().into(), account_no: account_no.trim().into() };
     crate::toss::save_credentials(store, &bundle).map_err(|e| format!("키체인 저장 실패(토스): {e:#}"))?;
-    match std::fs::remove_file(crate::toss::token_path(edir)) {
+    match std::fs::remove_file(crate::toss::token_path(root)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("키는 저장했지만 예전 토큰을 지우지 못했습니다(toss_token.json): {e}")),
         _ => Ok(()),
     }
@@ -685,7 +694,7 @@ mod tests {
     #[test]
     fn held_keeps_only_positions_with_qty() {
         let position = |code: &str, qty| Position { code: code.into(), name: String::new(), qty, avg_price: 100.0, current_price: 110.0, eval_krw: 110.0 * qty as f64 };
-        let balance = Balance { positions: vec![position("A", 3), position("B", 0)], cash_krw: 0.0, total_eval_krw: 0.0, fx_krw: None };
+        let balance = Balance { positions: vec![position("A", 3), position("B", 0)], cash_krw: 0.0, total_eval_krw: 0.0, fx_krw: None, engine_only: false };
         assert_eq!(held(Some(&balance)).unwrap().iter().map(|p| p.code.as_str()).collect::<Vec<_>>(), ["A"]);
         assert!(held(None).is_none(), "잔고를 모르면 빈 목록과 구분한다");
     }
@@ -784,6 +793,22 @@ mod tests {
             assert!(!error.starts_with("설정을 저장하지 못했습니다"), "{error}");
             assert!(!dir.path().join("settings.json").exists());
         }
+    }
+
+    #[test]
+    fn kr_live_broker_changes_only_while_engine_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        s.engines.live.enabled = true;
+        config::save_settings(dir.path(), &s).unwrap();
+        s.kr_live_broker = config::BrokerKind::Toss;
+        let error = save_settings_at(dir.path(), s.clone()).unwrap_err();
+        assert!(error.contains("국장 실전 엔진을 끈 뒤"), "{error}");
+        let mut cur = config::load_settings(dir.path()).unwrap();
+        cur.engines.live.enabled = false;
+        config::save_settings(dir.path(), &cur).unwrap();
+        save_settings_at(dir.path(), s).unwrap();
+        assert_eq!(config::load_settings(dir.path()).unwrap().kr_live_broker, config::BrokerKind::Toss);
     }
 
     #[test]

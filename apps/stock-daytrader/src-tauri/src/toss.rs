@@ -43,9 +43,9 @@ pub fn save_credentials(store: &dyn KeyStore, c: &TossCredentials) -> anyhow::Re
     store.set(TOSS_ACCOUNT, &serde_json::to_string(c)?)
 }
 
-/// 키를 바꾸면 예전 키로 받은 토큰을 지운다.
-pub fn token_path(engine_dir: &Path) -> PathBuf {
-    engine_dir.join(TOKEN_FILE)
+/// 국장·미장 엔진이 같이 쓰는 토큰 캐시 위치(데이터 폴더 바로 아래). 키를 바꾸면 지운다.
+pub fn token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(TOKEN_FILE)
 }
 
 fn dec(v: &Value, k: &str) -> anyhow::Result<f64> {
@@ -85,18 +85,23 @@ pub(crate) fn parse_body(status: u16, text: &str) -> anyhow::Result<Value> {
 }
 
 /// 정규장 마감(거래소 시간이라 설정값이 아니다). 조기 마감일은 그 뒤 봉이 오지 않는다.
-fn regular_close() -> NaiveTime {
-    NaiveTime::from_hms_opt(16, 0, 0).expect("valid time")
+fn regular_close(market: Market) -> NaiveTime {
+    match market {
+        Market::Kr => NaiveTime::from_hms_opt(15, 30, 0),
+        Market::Us => NaiveTime::from_hms_opt(16, 0, 0),
+    }
+    .expect("valid time")
 }
 
-/// 미국 동부 날짜 `date`의 정규장 1분봉만 시작 시각 오름차순으로 돌려준다. 토스 분봉 시각은 봉 종료 시각이다.
-pub(crate) fn parse_candles(v: &Value, date: NaiveDate) -> anyhow::Result<Vec<Bar>> {
+/// 현지 날짜 `date`의 정규장 1분봉만 시작 시각 오름차순으로 돌려준다. 토스 분봉 시각은 봉 종료 시각이고,
+/// 국장은 통합 시세(KRX+NXT)라 NXT 프리·애프터 봉을 거른다.
+pub(crate) fn parse_candles(v: &Value, date: NaiveDate, market: Market) -> anyhow::Result<Vec<Bar>> {
     let rows = v["result"]["candles"].as_array().ok_or_else(|| anyhow!("candles 없음"))?;
     let mut bars = BTreeMap::new();
     for r in rows {
-        let start = Market::Us.localize(time_field(r, "timestamp")?) - chrono::Duration::minutes(1);
+        let start = market.localize(time_field(r, "timestamp")?) - chrono::Duration::minutes(1);
         let time = start.time();
-        if start.date_naive() != date || time < Market::Us.open() || time >= regular_close() {
+        if start.date_naive() != date || time < market.open() || time >= regular_close(market) {
             continue;
         }
         let volume = dec(r, "volume")?.max(0.0).floor() as u64;
@@ -105,14 +110,18 @@ pub(crate) fn parse_candles(v: &Value, date: NaiveDate) -> anyhow::Result<Vec<Ba
     Ok(bars.into_values().collect())
 }
 
-/// 장 운영 정보의 오늘이 `date`이고 정규장이 있으면 거래일이다.
-pub(crate) fn parse_trading_day(v: &Value, date: NaiveDate) -> anyhow::Result<bool> {
+/// 장 운영 정보의 오늘이 `date`이고 정규장이 있으면 거래일이다. 국장 세션은 `integrated` 아래에 있다.
+pub(crate) fn parse_trading_day(v: &Value, date: NaiveDate, market: Market) -> anyhow::Result<bool> {
     let today = &v["result"]["today"];
     let got = today["date"].as_str().ok_or_else(|| anyhow!("today.date 없음"))?;
     if got.parse::<NaiveDate>().with_context(|| format!("today.date={got:?}"))? != date {
         bail!("{date} 장 운영 정보가 아닌 {got} 응답");
     }
-    Ok(today["regularMarket"].is_object())
+    let sessions = match market {
+        Market::Kr => &today["integrated"],
+        Market::Us => today,
+    };
+    Ok(sessions["regularMarket"].is_object())
 }
 
 /// 주문 상세의 누적 체결 상태
@@ -139,12 +148,16 @@ pub(crate) fn parse_order_detail(v: &Value) -> anyhow::Result<OrderSnapshot> {
     Ok(OrderSnapshot { filled, amount, filled_at, done })
 }
 
-/// 보유 주식 조회의 미국 종목과 미국 종목 평가금액 합계(달러)
-pub(crate) fn parse_holdings(v: &Value) -> anyhow::Result<(Vec<Held>, f64)> {
+/// 보유 주식 조회에서 그 시장 종목과 그 시장 종목 평가금액 합계(국장 원, 미장 달러)
+pub(crate) fn parse_holdings(v: &Value, market: Market) -> anyhow::Result<(Vec<Held>, f64)> {
+    let (country, currency) = match market {
+        Market::Kr => ("KR", "krw"),
+        Market::Us => ("US", "usd"),
+    };
     let r = &v["result"];
     let items = r["items"].as_array().ok_or_else(|| anyhow!("items 없음"))?;
     let mut held = Vec::new();
-    for i in items.iter().filter(|i| i["marketCountry"].as_str() == Some("US")) {
+    for i in items.iter().filter(|i| i["marketCountry"].as_str() == Some(country)) {
         held.push(Held {
             code: i["symbol"].as_str().ok_or_else(|| anyhow!("symbol 없음"))?.to_string(),
             name: i["name"].as_str().unwrap_or_default().to_string(),
@@ -152,9 +165,9 @@ pub(crate) fn parse_holdings(v: &Value) -> anyhow::Result<(Vec<Held>, f64)> {
             last: dec(i, "lastPrice")?,
         });
     }
-    let total = match &r["marketValue"]["amount"]["usd"] {
+    let total = match &r["marketValue"]["amount"][currency] {
         Value::Null => 0.0,
-        _ => dec(&r["marketValue"]["amount"], "usd")?,
+        _ => dec(&r["marketValue"]["amount"], currency)?,
     };
     Ok((held, total))
 }
@@ -206,7 +219,8 @@ pub(crate) struct Held {
 /// 결과 불명 주문 `u`와 종목·방향·수량·지정가가 같고 보낸 뒤(1분 여유) 접수된 주문 중 장부에 없는 가장 이른 주문번호
 pub(crate) fn match_unresolved(list: &Value, u: &OwnedOrder, known: &[String]) -> Option<String> {
     let earliest = u.placed_at? - chrono::Duration::minutes(1);
-    let price: f64 = u.price.parse().ok()?;
+    // 시장가 주문은 보낸 가격이 없고 목록에서도 price 가 null 이다.
+    let price: Option<f64> = if u.price.is_empty() { None } else { Some(u.price.parse().ok()?) };
     let side = match u.side {
         Side::Buy => "BUY",
         Side::Sell => "SELL",
@@ -215,7 +229,11 @@ pub(crate) fn match_unresolved(list: &Value, u: &OwnedOrder, known: &[String]) -
         .as_array()?
         .iter()
         .filter(|o| o["symbol"].as_str() == Some(u.code.as_str()) && o["side"].as_str() == Some(side))
-        .filter(|o| dec(o, "quantity").ok() == Some(u.qty as f64) && dec(o, "price").is_ok_and(|p| (p - price).abs() < 0.0005))
+        .filter(|o| dec(o, "quantity").ok() == Some(u.qty as f64))
+        .filter(|o| match price {
+            Some(want) => dec(o, "price").is_ok_and(|p| (p - want).abs() < 0.0005),
+            None => o["price"].is_null(),
+        })
         .filter_map(|o| Some((time_field(o, "orderedAt").ok()?, o["orderId"].as_str()?)))
         .filter(|(at, id)| *at >= earliest && !known.iter().any(|k| k == id))
         .min_by_key(|(at, _)| *at)
@@ -299,51 +317,32 @@ struct TossToken {
     expires_at: DateTime<FixedOffset>,
 }
 
-pub struct TossClient {
+/// 토스 인증(토큰·계좌 식별 키). 클라이언트당 유효 토큰이 하나라 재발급하면 이전 토큰이 무효가 되므로,
+/// 국장·미장 엔진이 이 하나를 같이 쓴다.
+pub struct TossAuth {
     http: reqwest::Client,
     creds: TossCredentials,
-    account_seq: Mutex<Option<i64>>,
     token: Mutex<Option<TossToken>>,
-    /// 미장 실전 엔진 폴더. 토큰·장부·이벤트를 여기에 둔다.
-    dir: PathBuf,
-    ledger: Mutex<Ledger>,
-    index_code: String,
-    limit_offset_pct: f64,
-    rate_limit_retries: u32,
-    rate_limit_backoff: Duration,
-    last_latency_ms: AtomicU64,
+    token_path: PathBuf,
+    account_seq: Mutex<Option<i64>>,
 }
 
-impl TossClient {
-    /// 장부 파일이 깨졌으면 시작하지 않는다(엔진 보유분을 잃으면 정리하지 못한다).
-    pub fn new(creds: TossCredentials, dir: PathBuf, index_code: String, limit_offset_pct: f64, rate_limit_retries: u32, rate_limit_backoff: Duration) -> anyhow::Result<Self> {
-        let ledger = crate::storage::read_json::<Ledger>(&dir.join(LEDGER_FILE)).context("자동매매 장부(toss_ledger.json)를 읽지 못함")?.unwrap_or_default();
+impl TossAuth {
+    pub fn new(creds: TossCredentials, token_path: PathBuf) -> anyhow::Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?,
             creds,
-            account_seq: Mutex::new(None),
             token: Mutex::new(None),
-            dir,
-            ledger: Mutex::new(ledger),
-            index_code,
-            limit_offset_pct,
-            rate_limit_retries,
-            rate_limit_backoff,
-            last_latency_ms: AtomicU64::new(NO_LATENCY),
+            token_path,
+            account_seq: Mutex::new(None),
         })
     }
 
-    /// 엔진 시작 전 인증과 계좌 확인
-    pub async fn check_connection(&self) -> anyhow::Result<()> {
-        self.account_seq().await.map(drop).context("토스 인증·계좌 확인 실패")
-    }
-
-    /// 클라이언트당 유효 토큰이 하나라 재발급하면 이전 토큰이 무효가 된다. 만료 5분 전까지 파일 캐시를 재사용한다.
+    /// 만료 5분 전까지 파일 캐시를 재사용한다.
     async fn token(&self) -> anyhow::Result<String> {
         let mut slot = self.token.lock().await;
-        let path = token_path(&self.dir);
         if slot.is_none() {
-            *slot = crate::storage::read_json::<TossToken>(&path).unwrap_or_else(|e| {
+            *slot = crate::storage::read_json::<TossToken>(&self.token_path).unwrap_or_else(|e| {
                 log::warn!("toss token cache unreadable, reissuing: {e:#}");
                 None
             });
@@ -363,15 +362,19 @@ impl TossClient {
         let access_token = body["access_token"].as_str().ok_or_else(|| anyhow!("access_token 없음"))?.to_string();
         let expires_in = body["expires_in"].as_i64().ok_or_else(|| anyhow!("expires_in 없음"))?;
         let t = TossToken { access_token, expires_at: (chrono::Utc::now() + chrono::Duration::seconds(expires_in)).fixed_offset() };
-        crate::kis::write_secret_json(&path, &t)?;
+        crate::kis::write_secret_json(&self.token_path, &t)?;
         log::info!("toss token issued, expires {}", t.expires_at);
         *slot = Some(t.clone());
         Ok(t.access_token)
     }
 
-    async fn drop_token(&self) {
-        *self.token.lock().await = None;
-        let _ = std::fs::remove_file(token_path(&self.dir));
+    /// 401 을 받은 토큰을 버린다. 그사이 다른 엔진이 새로 받은 토큰이면 두고 그것을 쓴다.
+    async fn drop_token(&self, rejected: &str) {
+        let mut slot = self.token.lock().await;
+        if slot.as_ref().is_none_or(|t| t.access_token == rejected) {
+            *slot = None;
+            let _ = std::fs::remove_file(&self.token_path);
+        }
     }
 
     /// 등록한 계좌번호와 숫자가 같은 계좌의 식별 키
@@ -379,7 +382,19 @@ impl TossClient {
         if let Some(seq) = *self.account_seq.lock().await {
             return Ok(seq);
         }
-        let v = self.call(Method::GET, "/api/v1/accounts", &[], None, false).await?;
+        let mut reissued = false;
+        let v = loop {
+            let token = self.token().await?;
+            let res = self.http.get(format!("{BASE_URL}/api/v1/accounts")).bearer_auth(&token).send().await.map_err(reqwest::Error::without_url).context("토스 계좌 목록")?;
+            let status = res.status().as_u16();
+            let text = res.text().await.map_err(reqwest::Error::without_url).context("토스 계좌 목록")?;
+            if status == 401 && !reissued {
+                reissued = true;
+                self.drop_token(&token).await;
+                continue;
+            }
+            break parse_body(status, &text).context("토스 계좌 목록")?;
+        };
         let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
         let want = digits(&self.creds.account_no);
         let seq = v["result"]
@@ -392,15 +407,61 @@ impl TossClient {
         *self.account_seq.lock().await = Some(seq);
         Ok(seq)
     }
+}
+
+/// 장 유형 판단 지수 분봉 출처. 토스는 KOSPI200 지수 분봉을 주지 않아 국장은 KIS 실전 키로 받는다.
+pub enum IndexSource {
+    /// 토스 종목 분봉(미장 QQQ)
+    Symbol(String),
+    /// KIS 실전 업종 분봉(KOSPI200)
+    Kis(std::sync::Arc<crate::kis::KisClient>),
+}
+
+/// 주문 방식. 미장은 시장가 대신 즉시 체결용 지정가, 국장은 KIS 국장과 같은 시장가다.
+#[derive(Debug, Clone, Copy)]
+pub enum OrderStyle {
+    /// 현재가에서 이 %만큼 불리하게 둔 지정가
+    Limit(f64),
+    Market,
+}
+
+pub struct TossClient {
+    auth: std::sync::Arc<TossAuth>,
+    market: Market,
+    /// 엔진 폴더. 장부·이벤트를 여기에 둔다.
+    dir: PathBuf,
+    ledger: Mutex<Ledger>,
+    index: IndexSource,
+    style: OrderStyle,
+    rate_limit_retries: u32,
+    rate_limit_backoff: Duration,
+    last_latency_ms: AtomicU64,
+}
+
+impl TossClient {
+    /// 장부 파일이 깨졌으면 시작하지 않는다(엔진 보유분을 잃으면 정리하지 못한다).
+    pub fn new(auth: std::sync::Arc<TossAuth>, market: Market, dir: PathBuf, index: IndexSource, style: OrderStyle, rate_limit_retries: u32, rate_limit_backoff: Duration) -> anyhow::Result<Self> {
+        let ledger = crate::storage::read_json::<Ledger>(&dir.join(LEDGER_FILE)).context("자동매매 장부(toss_ledger.json)를 읽지 못함")?.unwrap_or_default();
+        Ok(Self { auth, market, dir, ledger: Mutex::new(ledger), index, style, rate_limit_retries, rate_limit_backoff, last_latency_ms: AtomicU64::new(NO_LATENCY) })
+    }
+
+    /// 엔진 시작 전 인증과 계좌 확인
+    pub async fn check_connection(&self) -> anyhow::Result<()> {
+        self.auth.account_seq().await.map(drop).context("토스 인증·계좌 확인 실패")
+    }
+
+    fn today(&self) -> NaiveDate {
+        self.market.now().date_naive()
+    }
 
     /// 한도 초과(429)는 Retry-After 만큼 기다려 다시 보내고, 토큰 만료·무효(401)는 한 번 재발급해 다시 보낸다.
     async fn call(&self, method: Method, path: &str, query: &[(&str, String)], body: Option<&Value>, account: bool) -> anyhow::Result<Value> {
         let (mut reissued, mut attempt) = (false, 0);
         loop {
-            let token = self.token().await?;
-            let mut req = self.http.request(method.clone(), format!("{BASE_URL}{path}")).bearer_auth(token).query(query);
+            let token = self.auth.token().await?;
+            let mut req = self.auth.http.request(method.clone(), format!("{BASE_URL}{path}")).bearer_auth(&token).query(query);
             if account {
-                req = req.header("X-Tossinvest-Account", Box::pin(self.account_seq()).await?.to_string());
+                req = req.header("X-Tossinvest-Account", self.auth.account_seq().await?.to_string());
             }
             if let Some(b) = body {
                 req = req.json(b);
@@ -421,7 +482,7 @@ impl TossClient {
             }
             if status == 401 && !reissued {
                 reissued = true;
-                self.drop_token().await;
+                self.auth.drop_token(&token).await;
                 continue;
             }
             let v = parse_body(status, &text).with_context(|| format!("토스 {path}"))?;
@@ -430,9 +491,13 @@ impl TossClient {
         }
     }
 
-    async fn bars(&self, code: &str) -> anyhow::Result<Vec<Bar>> {
-        let q = [("symbol", code.to_string()), ("interval", "1m".to_string()), ("count", "200".to_string())];
-        parse_candles(&self.call(Method::GET, "/api/v1/candles", &q, None, false).await?, Market::Us.now().date_naive())
+    /// `before`(봉 종료 시각 기준, 포함)까지의 최근 1분봉. 없으면 가장 최근부터.
+    async fn bars(&self, code: &str, before: Option<DateTime<FixedOffset>>) -> anyhow::Result<Vec<Bar>> {
+        let mut q = vec![("symbol", code.to_string()), ("interval", "1m".to_string()), ("count", "200".to_string())];
+        if let Some(b) = before {
+            q.push(("before", b.to_rfc3339()));
+        }
+        parse_candles(&self.call(Method::GET, "/api/v1/candles", &q, None, false).await?, self.today(), self.market)
     }
 
     async fn price(&self, code: &str) -> anyhow::Result<f64> {
@@ -445,11 +510,14 @@ impl TossClient {
         Ok(last)
     }
 
-    /// 즉시 체결용 지정가 주문. 보내기 전에 장부에 적어 두고, 결과를 모르면 같은 멱등키로 한 번 다시 보내 앞 주문의 번호를 받는다.
+    /// 보내기 전에 장부에 적어 두고, 결과를 모르면 같은 멱등키로 한 번 다시 보내 앞 주문의 번호를 받는다.
     /// 그래도 모르면 번호 없이 장부에 남겨 다음 동기화 때 주문 목록에서 찾는다.
     async fn order(&self, side: Side, code: &str, qty: u64) -> anyhow::Result<String> {
-        let price = limit_price(side, self.price(code).await?, self.limit_offset_pct)?;
-        let now = Market::Us.now();
+        let price = match self.style {
+            OrderStyle::Limit(offset) => limit_price(side, self.price(code).await?, offset)?,
+            OrderStyle::Market => String::new(),
+        };
+        let now = self.market.now();
         let client_order_id = format!("sd-{}", chrono::Utc::now().timestamp_micros());
         let intent = OwnedOrder {
             id: String::new(), qty, price: price.clone(), placed_at: Some(now), code: code.to_string(), side,
@@ -464,10 +532,13 @@ impl TossClient {
                 return Err(Rejected(format!("장부 저장 실패로 주문하지 않음: {e:#}")).into());
             }
         }
-        let body = json!({
+        let mut body = json!({
             "clientOrderId": client_order_id, "symbol": code, "side": match side { Side::Buy => "BUY", Side::Sell => "SELL" },
-            "orderType": "LIMIT", "timeInForce": "DAY", "quantity": qty.to_string(), "price": price,
+            "orderType": "MARKET", "timeInForce": "DAY", "quantity": qty.to_string(),
         });
+        if !price.is_empty() {
+            (body["orderType"], body["price"]) = (json!("LIMIT"), json!(price));
+        }
         let sent = match self.call(Method::POST, "/api/v1/orders", &[], Some(&body), true).await {
             Err(e) if e.downcast_ref::<Rejected>().is_none() => {
                 let msg = format!("주문 결과를 몰라 같은 주문번호로 다시 확인합니다({side:?} {code} {qty}주)");
@@ -502,7 +573,7 @@ impl TossClient {
             log::error!("ledger save failed after order: {e:#}");
         }
         if let Ok(id) = &result {
-            log::info!("toss order {side:?} {code} x{qty} @{price} accepted: {id}");
+            log::info!("toss order {side:?} {code} x{qty} @{} accepted: {id}", if price.is_empty() { "MARKET" } else { &price });
         }
         result
     }
@@ -530,7 +601,7 @@ impl TossClient {
     /// 결과 불명 주문을 찾아 잇고, 미종결 엔진 주문의 상세를 읽어 장부에 반영한다. 지난 날짜 주문은 종결로 보고 오래된 것은 지운다.
     async fn sync(&self, ledger: &mut Ledger) -> anyhow::Result<()> {
         let before = ledger.clone();
-        let today = Market::Us.now().date_naive();
+        let today = self.today();
         let result = self.sync_orders(ledger, today).await;
         for n in ledger.close_past(today) {
             log::warn!("{n}");
@@ -600,17 +671,30 @@ pub(crate) fn limit_price(side: Side, last: f64, offset_pct: f64) -> anyhow::Res
 
 impl Broker for TossClient {
     async fn is_trading_day(&self, date: NaiveDate) -> anyhow::Result<bool> {
-        let v = self.call(Method::GET, "/api/v1/market-calendar/US", &[("date", date.to_string())], None, false).await?;
-        parse_trading_day(&v, date)
+        let path = match self.market {
+            Market::Kr => "/api/v1/market-calendar/KR",
+            Market::Us => "/api/v1/market-calendar/US",
+        };
+        let v = self.call(Method::GET, path, &[("date", date.to_string())], None, false).await?;
+        parse_trading_day(&v, date, self.market)
     }
 
     async fn minute_bars(&self, code: &str) -> anyhow::Result<MinuteBars> {
-        // 미장 종목명은 그 엔진 설정 매핑(us.engines.*.mapping)의 name 을 쓴다.
-        Ok(MinuteBars { name: String::new(), bars: self.bars(code).await? })
+        // 종목명은 그 엔진 설정 매핑의 name 을 쓴다(토스 분봉 응답에는 이름이 없다).
+        Ok(MinuteBars { name: String::new(), bars: self.bars(code, None).await? })
+    }
+
+    async fn minute_bars_at(&self, code: &str, end: NaiveTime) -> anyhow::Result<MinuteBars> {
+        // 토스 분봉 시각은 봉 종료 시각이라 `end` 시작 봉까지 받으려면 1분 뒤까지 묻는다.
+        let before = self.market.at(self.today(), end) + chrono::Duration::minutes(1);
+        Ok(MinuteBars { name: String::new(), bars: self.bars(code, Some(before)).await? })
     }
 
     async fn index_minute_bars(&self) -> anyhow::Result<Vec<Bar>> {
-        self.bars(&self.index_code).await
+        match &self.index {
+            IndexSource::Symbol(code) => self.bars(code, None).await,
+            IndexSource::Kis(kis) => kis.real_index_minute_bars(&self.dir).await,
+        }
     }
 
     async fn market_buy(&self, code: &str, qty: u64) -> anyhow::Result<String> {
@@ -627,13 +711,17 @@ impl Broker for TossClient {
         Ok(())
     }
 
-    /// 보유 종목은 자동매매 장부 수량만, 예수금·총평가는 토스 계좌 전체(미국 주식·달러) 기준이다.
+    /// 보유 종목은 자동매매 장부 수량만, 예수금·총평가는 토스 계좌 전체(그 시장 주식·통화) 기준이다.
     async fn balance(&self) -> anyhow::Result<Balance> {
         let mut ledger = self.ledger.lock().await;
         self.sync(&mut ledger).await?;
-        let (held, stock_usd) = parse_holdings(&self.call(Method::GET, "/api/v1/holdings", &[], None, true).await?)?;
-        let cash = dec(&self.call(Method::GET, "/api/v1/buying-power", &[("currency", "USD".to_string())], None, true).await?["result"], "cashBuyingPower")?;
-        let (positions, notes) = ledger.owned_on(&held, Market::Us.now().date_naive());
+        let (held, stock) = parse_holdings(&self.call(Method::GET, "/api/v1/holdings", &[], None, true).await?, self.market)?;
+        let currency = match self.market {
+            Market::Kr => "KRW",
+            Market::Us => "USD",
+        };
+        let cash = dec(&self.call(Method::GET, "/api/v1/buying-power", &[("currency", currency.to_string())], None, true).await?["result"], "cashBuyingPower")?;
+        let (positions, notes) = ledger.owned_on(&held, self.today());
         if !notes.is_empty() {
             self.save(&ledger)?;
         }
@@ -642,7 +730,11 @@ impl Broker for TossClient {
             log::warn!("{n}");
             crate::runtime::record_event(&self.dir, Level::Warn, "Broker API", &n, None);
         }
-        Ok(Balance { positions, cash_krw: cash, total_eval_krw: cash + stock_usd, fx_krw: self.usd_krw().await })
+        let fx_krw = match self.market {
+            Market::Kr => None,
+            Market::Us => self.usd_krw().await,
+        };
+        Ok(Balance { positions, cash_krw: cash, total_eval_krw: cash + stock, fx_krw, engine_only: true })
     }
 
     fn api_latency_ms(&self) -> Option<u64> {
@@ -656,7 +748,7 @@ impl Broker for TossClient {
     async fn today_fills(&self) -> anyhow::Result<Vec<Fill>> {
         let mut ledger = self.ledger.lock().await;
         self.sync(&mut ledger).await?;
-        Ok(ledger.fills(Market::Us.now().date_naive()))
+        Ok(ledger.fills(self.today()))
     }
 }
 
@@ -687,19 +779,19 @@ mod tests {
             candle("2026-12-07T23:31:00+09:00", "11"),
             candle("2026-12-07T23:30:00+09:00", "10"), // 09:29 시작 = 프리마켓
         ], "nextBefore": null}});
-        let bars = parse_candles(&v, d(2026, 12, 7)).unwrap();
+        let bars = parse_candles(&v, d(2026, 12, 7), Market::Us).unwrap();
         assert_eq!(bars.iter().map(|b| (b.time, b.close)).collect::<Vec<_>>(), [(t(9, 30), 11.0), (t(9, 31), 12.0)]);
         assert_eq!((bars[0].open, bars[0].high, bars[0].low, bars[0].volume), (10.0, 11.0, 9.0, 100));
-        assert!(parse_candles(&json!({"result": {}}), d(2026, 12, 7)).is_err(), "candles 없으면 실패");
+        assert!(parse_candles(&json!({"result": {}}), d(2026, 12, 7), Market::Us).is_err(), "candles 없으면 실패");
     }
 
     #[test]
     fn trading_day_needs_regular_market_on_that_date() {
         let open = json!({"result": {"today": {"date": "2026-12-07", "regularMarket": {"startTime": "2026-12-07T23:30:00+09:00", "endTime": "2026-12-08T06:00:00+09:00"}}}});
-        assert!(parse_trading_day(&open, d(2026, 12, 7)).unwrap());
+        assert!(parse_trading_day(&open, d(2026, 12, 7), Market::Us).unwrap());
         let holiday = json!({"result": {"today": {"date": "2026-12-25", "dayMarket": null, "preMarket": null, "regularMarket": null, "afterMarket": null}}});
-        assert!(!parse_trading_day(&holiday, d(2026, 12, 25)).unwrap());
-        assert!(parse_trading_day(&open, d(2026, 12, 8)).is_err(), "다른 날짜 응답은 판단하지 않는다");
+        assert!(!parse_trading_day(&holiday, d(2026, 12, 25), Market::Us).unwrap());
+        assert!(parse_trading_day(&open, d(2026, 12, 8), Market::Us).is_err(), "다른 날짜 응답은 판단하지 않는다");
     }
 
     #[test]
@@ -791,5 +883,45 @@ mod tests {
         let (p, notes) = l.owned_on(&[], d(2026, 12, 7));
         assert!(p.is_empty());
         assert_eq!((l.lots["TQQQ"].qty, notes.len()), (6, 0), "오늘 엔진 주문이 있으면 잔고 반영 지연일 수 있어 장부를 줄이지 않는다");
+    }
+
+    #[test]
+    fn kr_candles_keep_krx_regular_session() {
+        let v = json!({"result": {"candles": [
+            candle("2026-12-08T15:31:00+09:00", "14"), // 15:30 시작 = 장 마감 뒤(NXT 애프터)
+            candle("2026-12-08T15:30:00+09:00", "13"),
+            candle("2026-12-08T09:01:00+09:00", "12"),
+            candle("2026-12-08T08:59:00+09:00", "11"), // 08:58 시작 = NXT 프리
+        ]}});
+        let bars = parse_candles(&v, d(2026, 12, 8), Market::Kr).unwrap();
+        assert_eq!(bars.iter().map(|b| (b.time, b.close)).collect::<Vec<_>>(), [(t(9, 0), 12.0), (t(15, 29), 13.0)]);
+    }
+
+    #[test]
+    fn kr_trading_day_reads_integrated_regular_market() {
+        let open = json!({"result": {"today": {"date": "2026-12-08", "integrated": {"regularMarket": {"startTime": "2026-12-08T09:00:00+09:00", "endTime": "2026-12-08T15:30:00+09:00"}}}}});
+        assert!(parse_trading_day(&open, d(2026, 12, 8), Market::Kr).unwrap());
+        let holiday = json!({"result": {"today": {"date": "2026-12-25", "integrated": null}}});
+        assert!(!parse_trading_day(&holiday, d(2026, 12, 25), Market::Kr).unwrap());
+    }
+
+    #[test]
+    fn holdings_keep_only_that_markets_items_and_total() {
+        let item = |code: &str, country: &str| json!({"symbol": code, "name": code, "marketCountry": country, "quantity": "3", "lastPrice": "100"});
+        let v = json!({"result": {"marketValue": {"amount": {"krw": "50000", "usd": "820.5"}}, "items": [item("122630", "KR"), item("TQQQ", "US")]}});
+        let (kr, kr_total) = parse_holdings(&v, Market::Kr).unwrap();
+        assert_eq!((kr.iter().map(|h| h.code.as_str()).collect::<Vec<_>>(), kr_total), (vec!["122630"], 50000.0));
+        let (us, us_total) = parse_holdings(&v, Market::Us).unwrap();
+        assert_eq!((us.iter().map(|h| h.code.as_str()).collect::<Vec<_>>(), us_total), (vec!["TQQQ"], 820.5));
+    }
+
+    #[test]
+    fn unresolved_market_order_matches_order_without_price() {
+        let placed = DateTime::parse_from_rfc3339("2026-12-08T09:05:00+09:00").unwrap();
+        let u = OwnedOrder { qty: 5, price: String::new(), placed_at: Some(placed), ..order("", "TQQQ", Side::Buy) };
+        let mut market = listed("mkt", "BUY", "5", "0", "2026-12-08T09:05:01+09:00");
+        market["price"] = Value::Null;
+        let list = json!({"result": {"orders": [listed("lmt", "BUY", "5", "80.25", "2026-12-08T09:05:01+09:00"), market]}});
+        assert_eq!(match_unresolved(&list, &u, &[]).as_deref(), Some("mkt"), "시장가 주문은 가격 없는 주문과 맞춘다");
     }
 }

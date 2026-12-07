@@ -20,6 +20,14 @@ pub enum Market {
     Us,
 }
 
+/// 국장 실전 엔진의 증권사. 국장 모의는 항상 KIS, 미장은 항상 토스다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrokerKind {
+    #[default]
+    Kis,
+    Toss,
+}
+
 impl Market {
     /// 그 시장에 있는 엔진인지. 미장은 토스 실전만 있다(토스에는 모의투자가 없다).
     pub fn has_engine(self, mode: TradingMode) -> bool {
@@ -205,6 +213,9 @@ pub struct Settings {
     pub backfill_pages_per_tick: u32,
     #[serde(default)]
     pub us: UsSettings,
+    /// 국장 실전 엔진 증권사. 엔진이 꺼져 있을 때만 바꿀 수 있다.
+    #[serde(default)]
+    pub kr_live_broker: BrokerKind,
     /// 런타임·화면이 쓰는 시장(`for_market`이 정한다). 저장하지 않는다.
     #[serde(skip)]
     pub market: Market,
@@ -256,6 +267,11 @@ impl Default for UsSettings {
 }
 
 impl Settings {
+    /// 국장 실전을 토스로 돌리는지. 토스 계좌에는 직접 보유분이 섞여 국장 월 손실 한도를 보지 않는다.
+    pub fn kr_live_toss(&self) -> bool {
+        self.market == Market::Kr && self.mode == TradingMode::Live && self.kr_live_broker == BrokerKind::Toss
+    }
+
     pub fn rest_on_sideways(&self) -> bool {
         self.market == Market::Kr && self.mode == TradingMode::Paper && self.engines.paper.rest_on_sideways
     }
@@ -389,6 +405,7 @@ impl Default for Settings {
             bars_save_interval_min: default_bars_save_interval_min(),
             backfill_pages_per_tick: default_backfill_pages_per_tick(),
             us: UsSettings::default(),
+            kr_live_broker: BrokerKind::Kis,
             market: Market::Kr,
         }
     }

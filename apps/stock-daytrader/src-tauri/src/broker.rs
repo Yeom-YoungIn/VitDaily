@@ -39,6 +39,9 @@ pub struct Balance {
     /// 미장 달러의 당일 원화 환율(KIS 잔고 응답). 화면 환산용이며 계산에 쓰지 않는다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx_krw: Option<f64>,
+    /// 보유 종목은 자동매매 장부 수량만이고 예수금·총평가는 계좌 전체다(토스). 화면 문구용.
+    #[serde(default)]
+    pub engine_only: bool,
 }
 
 /// 증권사가 요청을 확실히 거부했다(응답 `rt_cd != "0"`). 그 밖의 오류(전송 실패·타임아웃·5xx·해석 불가)는 결과를 모르는 것으로 본다.
@@ -304,7 +307,7 @@ pub(crate) mod fake {
                 }
             }
             let total_eval_krw = cash_krw + positions.iter().map(|p| p.eval_krw).sum::<f64>();
-            Ok(Balance { positions, cash_krw, total_eval_krw, fx_krw: None })
+            Ok(Balance { positions, cash_krw, total_eval_krw, fx_krw: None, engine_only: false })
         }
         async fn today_fills(&self) -> anyhow::Result<Vec<Fill>> {
             if self.fail_next_fills.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {

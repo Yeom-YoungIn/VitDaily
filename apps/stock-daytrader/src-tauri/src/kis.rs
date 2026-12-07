@@ -158,7 +158,7 @@ impl KisClient {
     }
 
     /// 업종 분봉조회(실전 도메인 전용). 이 클라이언트의 키로 부르고 이벤트는 `events_dir`에 남긴다.
-    async fn real_index_minute_bars(&self, events_dir: &Path) -> anyhow::Result<Vec<Bar>> {
+    pub(crate) async fn real_index_minute_bars(&self, events_dir: &Path) -> anyhow::Result<Vec<Bar>> {
         let today = now_kst().date_naive();
         let q = [
             ("FID_COND_MRKT_DIV_CODE", "U".to_string()),
@@ -622,6 +622,7 @@ fn parse_balance(pages: &[Value]) -> anyhow::Result<Balance> {
         cash_krw: num(summary, "dnca_tot_amt")?,
         total_eval_krw: num(summary, "tot_evlu_amt")?,
         fx_krw: None,
+        engine_only: false,
     })
 }
 

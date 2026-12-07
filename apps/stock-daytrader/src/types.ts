@@ -117,6 +117,8 @@ export interface HoldingsView {
   total_eval_krw: number;
   /** 미장: 달러 → 원 당일 환율 */
   fx_krw?: number;
+  /** 토스: 보유 종목은 자동매매 장부 수량만, 예수금·총평가는 계좌 전체 */
+  engine_only?: boolean;
 }
 
 export type EventLevel = "INFO" | "WARN" | "ERROR";
@@ -159,6 +161,8 @@ export interface Settings {
   /** 미장 설정. 시각은 미국 동부, 투입금은 달러 */
   us: { engines: { paper: EngineSettings; live: EngineSettings }; times: Record<string, string>; monthly_base_usd: number; [key: string]: unknown };
   times: { day_close: string; [key: string]: string };
+  /** 국장 실전 증권사. 엔진이 꺼져 있을 때만 바꿀 수 있다 */
+  kr_live_broker: "Kis" | "Toss";
   vote: { window_days: number; top_k: number; min_share: number; use_confidence: boolean };
   [rest: string]: unknown;
 }
