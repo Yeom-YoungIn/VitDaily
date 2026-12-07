@@ -1,13 +1,14 @@
 import { useState, type ReactNode } from "react";
 import { api } from "../api";
-import { kstDate, shiftDate } from "../clock";
+import { marketDate, shiftDate } from "../clock";
 import { Badge } from "../components/common/Badge";
 import { Card } from "../components/common/Card";
 import { StatCard } from "../components/common/StatCard";
-import { MinuteChart } from "../components/dashboard/MinuteChart";
+import { marketChartProps, MinuteChart } from "../components/dashboard/MinuteChart";
 import { regimes } from "../components/dashboard/TradingPlan";
 import type { JudgmentPick, Market, Mode, ModeSummary, Regime, Retro as RetroData, RetroNote } from "../types";
-import { DateField, Glyph, signedPct, signedWon, TableMessage, tone, useScreenData } from "./screenControls";
+import { useMarket } from "../market";
+import { DateField, Glyph, signedPct, TableMessage, tone, useScreenData } from "./screenControls";
 import "./screens.css";
 
 function Note({ note }: { note: RetroNote }) {
@@ -110,7 +111,7 @@ function ModeCompare({ modes }: { modes: ModeSummary[] }) {
     ["오전 계획", (m) => m.morning],
     ["정오", (m) => m.midday ?? "—"],
     ["체결", (m) => m.buys + m.sells ? `매수 ${m.buys} · 매도 ${m.sells}` : "없음"],
-    ["실현 손익", (m) => pnl(m.realized_pnl_krw)],
+    ["실현 손익", (m) => <Pnl value={m.realized_pnl_krw} />],
     ["주문 실패", (m) => m.order_failures ? <span className="tone-warning">{m.order_failures}{m.top_failure && ` (${m.top_failure})`}</span> : "0"],
     ["종료", (m) => m.exit ?? "—"],
   ];
@@ -174,7 +175,10 @@ function Scoring({ retro }: { retro: RetroData }) {
   );
 }
 
-const pnl = (value: number | null) => value == null ? <span className="screen-dim">—</span> : <span className={`tone-${tone(value)}`}>{signedWon(value)}</span>;
+function Pnl({ value }: { value: number | null }) {
+  const { signedMoney } = useMarket();
+  return value == null ? <span className="screen-dim">—</span> : <span className={`tone-${tone(value)}`}>{signedMoney(value)}</span>;
+}
 
 function Instruments({ retro }: { retro: RetroData }) {
   return (
@@ -182,15 +186,15 @@ function Instruments({ retro }: { retro: RetroData }) {
       <h2>세 종목 사후 결과</h2>
       <div className="screen-table-scroll" tabIndex={0} role="region" aria-label="세 종목 사후 결과 표">
         <table className="screen-table">
-          <thead><tr><th scope="col">장 유형</th><th scope="col">종목</th><th scope="col" className="screen-numeric">전략대로</th><th scope="col" className="screen-numeric">시가 보유(15:15)</th></tr></thead>
+          <thead><tr><th scope="col">장 유형</th><th scope="col">종목</th><th scope="col" className="screen-numeric">전략대로</th><th scope="col" className="screen-numeric">시가 보유(강제 청산까지)</th></tr></thead>
           <tbody>
             {!retro.instruments.length && <TableMessage columns={4}>결과가 없습니다.</TableMessage>}
             {retro.instruments.map((o) => (
               <tr key={o.regime}>
                 <td>{regimes[o.regime]}</td>
                 <td>{o.name || o.code}</td>
-                <td className="screen-numeric">{pnl(o.strategy_pnl_krw)}{o.strategy_exit && <span className="screen-dim"> {o.strategy_exit}</span>}</td>
-                <td className="screen-numeric">{pnl(o.hold_pnl_krw)}</td>
+                <td className="screen-numeric"><Pnl value={o.strategy_pnl_krw} />{o.strategy_exit && <span className="screen-dim"> {o.strategy_exit}</span>}</td>
+                <td className="screen-numeric"><Pnl value={o.hold_pnl_krw} /></td>
               </tr>
             ))}
           </tbody>
@@ -225,9 +229,10 @@ function Issues({ retro }: { retro: RetroData }) {
 }
 
 export default function Retro({ market, mode }: { market: Market; mode: Mode }) {
-  const today = kstDate();
+  const { money, signedMoney } = useMarket();
+  const today = marketDate(market);
   const [date, setDate] = useState(today);
-  const state = useScreenData(`${market}/${mode}/${date}`, () => market === "Kr" ? api.getRetro(market, mode, date) : Promise.resolve(null));
+  const state = useScreenData(`${market}/${mode}/${date}`, () => api.getRetro(market, mode, date));
 
   const nav = (
     <div className="screen-panel-head">
@@ -237,10 +242,9 @@ export default function Retro({ market, mode }: { market: Market; mode: Mode }) 
     </div>
   );
   const empty = (text: string, role: "status" | "alert" = "status") => (
-    <div className="screen-data">{market === "Kr" && nav}<Card className="screen-panel screen-state"><p role={role}>{text}</p></Card></div>
+    <div className="screen-data">{nav}<Card className="screen-panel screen-state"><p role={role}>{text}</p></Card></div>
   );
 
-  if (market !== "Kr") return empty("국장만 지원합니다");
   if (state.error) return empty(state.error, "alert");
   if (!("data" in state)) return empty("회고를 불러오는 중입니다.");
   const view = state.data;
@@ -273,17 +277,17 @@ export default function Retro({ market, mode }: { market: Market; mode: Mode }) 
       {nav}
       <div className="stat-grid">
         <StatCard label="실제 수익률" value={actual?.return_pct != null ? signedPct(actual.return_pct) : "—"} tone={actual?.return_pct != null ? tone(actual.return_pct) : "neutral"}
-          detail={actual ? `손익 ${signedWon(actual.pnl_krw)}` : "실제 거래 없음"} />
-        <StatCard label="정오 재계획 득실" value={middayGain != null ? signedWon(middayGain) : "—"} tone={middayGain != null ? tone(middayGain) : "neutral"}
-          detail={!midday ? "정오 재계획 없음" : midday.morning_kept_pnl_krw == null ? "오전 계획 결과를 계산하지 못함" : `오전 유지 시 ${signedWon(midday.morning_kept_pnl_krw)} → 실제 ${signedWon(midday.actual_pnl_krw)}`} />
+          detail={actual ? `손익 ${signedMoney(actual.pnl_krw)}` : "실제 거래 없음"} />
+        <StatCard label="정오 재계획 득실" value={middayGain != null ? signedMoney(middayGain) : "—"} tone={middayGain != null ? tone(middayGain) : "neutral"}
+          detail={!midday ? "정오 재계획 없음" : midday.morning_kept_pnl_krw == null ? "오전 계획 결과를 계산하지 못함" : `오전 유지 시 ${signedMoney(midday.morning_kept_pnl_krw)} → 실제 ${signedMoney(midday.actual_pnl_krw)}`} />
       </div>
       <ModeCompare modes={modes} />
       {!retro.bars.length ? (
-        <Card className="screen-panel screen-state"><p role="status">분봉은 장 마감(15:30) 후에 저장됩니다.</p></Card>
+        <Card className="screen-panel screen-state"><p role="status">분봉은 장 마감 후에 저장됩니다.</p></Card>
       ) : (
         <>
         {/* dashboard-minute의 grid-area가 이 그리드를 깨뜨려 div로 감싼다. */}
-        <div><MinuteChart chart={chart} /></div>
+        <div><MinuteChart chart={chart} money={money} {...marketChartProps(market)} /></div>
         <Card className="screen-panel">
           <h2>규칙 결과</h2>
           <div className="screen-table-scroll" tabIndex={0} role="region" aria-label="규칙 결과 표">
@@ -294,7 +298,7 @@ export default function Retro({ market, mode }: { market: Market; mode: Mode }) 
                 {retro.rules.map((rule) => (
                   <tr key={rule.label}>
                     <td>{rule.label}</td>
-                    <td className={`screen-numeric tone-${tone(rule.pnl_krw)}`}>{signedWon(rule.pnl_krw)}</td>
+                    <td className="screen-numeric"><Pnl value={rule.pnl_krw} /></td>
                     <td>{rule.exit_reason ?? <span className="screen-dim">—</span>}</td>
                   </tr>
                 ))}

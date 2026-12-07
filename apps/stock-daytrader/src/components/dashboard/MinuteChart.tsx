@@ -4,7 +4,8 @@ import {
   CandlestickSeries, createChart, createSeriesMarkers, HistogramSeries, LineSeries, LineStyle,
   type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type Time, type UTCTimestamp,
 } from "lightweight-charts";
-import type { ChartView } from "../../types";
+import { shiftHm } from "../../clock";
+import type { ChartView, Market } from "../../types";
 import { number, signedPct, tone, won } from "../../pages/screenControls";
 import { Card } from "../common/Card";
 import { useThemeVersion } from "../../theme";
@@ -15,6 +16,16 @@ const kindStorageKey = "autotrade.minute-chart-kind";
 /** 장 시간(분)과 축 눈금 시각. 기본은 국장 09:00–15:30. */
 export interface ChartSession { open: number; close: number; hours: number[] }
 const krSession: ChartSession = { open: 9 * 60, close: 15 * 60 + 30, hours: [9, 11, 13, 15] };
+
+/** 미장 분봉 축: 정규장 09:30~16:00 ET, 센트 단위 가격, 시각 라벨에 KST 병기. 국장은 기본값을 쓴다. */
+export function marketChartProps(market: Market, kstOffsetMinutes?: number) {
+  if (market !== "Us") return {};
+  return {
+    session: { open: 9 * 60 + 30, close: 16 * 60, hours: [10, 12, 14, 16] },
+    price: (value: number) => value.toFixed(2),
+    hourLabel: (h: number) => kstOffsetMinutes === undefined ? `${h}시 ET` : `${h}시 ET (${shiftHm(`${String(h).padStart(2, "0")}:00`, kstOffsetMinutes).slice(0, 2)}시 KST)`,
+  };
+}
 
 function initialKind(): Kind {
   try {

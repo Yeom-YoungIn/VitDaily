@@ -464,13 +464,13 @@ fn rules(record: &DayRecord, regime: Regime, instrument: &crate::config::Instrum
         }
     };
     let mut rules = vec![RuleResult { label: "현재 규칙".into(), pnl_krw: sim.pnl, exit_reason: sim.exit.map(|e| exit_ko(e).to_string()) }];
-    let force_close = DayTimes::from(times).map(|t| t.force_close);
-    let held = sim.fills.iter().find(|f| f.side == Side::Buy).zip(force_close.ok()).and_then(|(buy, close)| {
+    let force_close = DayTimes::from(times).map(|t| t.force_close).ok();
+    let held = sim.fills.iter().find(|f| f.side == Side::Buy).zip(force_close).and_then(|(buy, close)| {
         let sell = bars.iter().rfind(|b| b.time <= close)?.close * (1.0 - slippage_pct / 100.0);
-        Some(buy.qty as f64 * (sell - buy.price) - fee_rate * buy.qty as f64 * (buy.price + sell))
+        Some((close, buy.qty as f64 * (sell - buy.price) - fee_rate * buy.qty as f64 * (buy.price + sell)))
     });
-    if let Some(pnl_krw) = held {
-        rules.push(RuleResult { label: "15:15까지 보유".into(), pnl_krw, exit_reason: None });
+    if let Some((close, pnl_krw)) = held {
+        rules.push(RuleResult { label: format!("{}까지 보유", close.format("%H:%M")), pnl_krw, exit_reason: None });
     }
     rules
 }
@@ -775,6 +775,15 @@ mod tests {
         assert_eq!(r.rules[0].label, "현재 규칙");
         assert_eq!(r.rules[1].label, "15:15까지 보유");
         assert!(r.rules[1].pnl_krw > 0.0, "{}", r.rules[1].pnl_krw);
+    }
+
+    #[test]
+    fn hold_rule_label_uses_force_close_time() {
+        let s = Settings::default();
+        let times = crate::config::Times { force_close: "15:00".into(), ..s.times.clone() };
+        let day_bars = BTreeMap::from([("122630".to_string(), rising())]);
+        let r = compute(&record(trade(), Some(inst()), vec![]), &day_bars, &rising(), &[], &s.mapping, &s.risk, &times, 0.001, 0.0);
+        assert_eq!(r.rules[1].label, "15:00까지 보유");
     }
 
     #[test]

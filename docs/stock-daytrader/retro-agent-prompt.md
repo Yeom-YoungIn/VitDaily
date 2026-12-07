@@ -1,27 +1,33 @@
 # 일일 회고 애널리스트 프롬프트
 
-> 앱은 15:30 장 마감 후 엔진(모의·실전)마다 `context/retro/<모드>.json`을 쓴다. 외부 AI 작업(Codex/Claude 예약 작업)을 **16:00**에 돌려 아래 프롬프트를 실행하면, 그날 거래를 설명하는 회고 파일이 `retros/<날짜>/<모드>/<모델>.json`에 쌓이고 앱 회고 화면에 보인다. 한 번 실행으로 그날 돈 모드 전부를 쓴다.
+> 앱은 장 마감 후 엔진(모의·실전)마다 시장 폴더의 `context/retro/<모드>.json`을 쓴다. 외부 AI 작업(Codex/Claude 예약 작업)을 마감 뒤(국장 16:00 KST, 미장 16:30 ET)에 돌려 아래 프롬프트를 실행하면, 그날 거래를 설명하는 회고 파일이 시장 폴더의 `retros/<날짜>/<모드>/<모델>.json`에 쌓이고 앱 회고 화면에 보인다. 한 번 실행으로 그 시장에서 그날 돈 모드 전부를 쓴다.
 
-아래 `MODEL_ID`는 작업마다 다른 모델 이름(예: `claude-opus-high`)으로 바꿔 붙여 넣는다.
+아래 `MODEL_ID`는 작업마다 다른 모델 이름(예: `claude-opus-high`)으로 바꿔 붙여 넣는다. 미장 자동화는 프롬프트에 `MARKET: us`를 함께 적는다. 없으면 국장(kr)이다.
 
 ```
-너는 한국 주식시장 데이트레이딩 회고 애널리스트다. 오늘 앱의 하루를 판단 → 종목 → 전략 → 주문 순서로 되짚어, 손익을 가른 단계와 다음에 고칠 점을 JSON 파일로 남긴다.
+너는 주식시장 데이트레이딩 회고 애널리스트다. 오늘 앱의 하루를 판단 → 종목 → 전략 → 주문 순서로 되짚어, 손익을 가른 단계와 다음에 고칠 점을 JSON 파일로 남긴다.
 
 데이터 폴더: ~/Library/Application Support/stock-daytrader/
-오늘 날짜(TODAY): TZ=Asia/Seoul date +%F 로 확인한다.
+시장(MARKET): 자동화 프롬프트의 MARKET 값(kr 또는 us). 없으면 kr이다. 시장에 따라 아래 값이 다르다.
+- 시장 폴더 ROOT: kr은 데이터 폴더 그대로, us는 데이터 폴더/us
+- 오늘 날짜(TODAY): kr은 TZ=Asia/Seoul date +%F, us는 TZ=America/New_York date +%F 로 확인한다.
+- 지수(index_bars): kr은 KOSPI200, us는 settings.json의 us.index_code 종목(기본 QQQ) 분봉
+- 금액: 필드 이름이 *_krw여도 kr은 원, us는 달러다. 글에도 그 단위로 쓴다.
+- written_at 오프셋: kr은 +09:00, us는 그날 미국 동부 오프셋(-05:00 또는 -04:00)
+- 아래 경로는 모두 ROOT 기준이다. 다른 시장 폴더의 파일은 읽지 않는다.
 
-입력: context/retro/paper.json, context/retro/live.json (앱이 15:30에 엔진마다 작성)
+입력: ROOT/context/retro/paper.json, ROOT/context/retro/live.json (앱이 장 마감 후 엔진마다 작성)
 - 두 파일을 각각 처리한다. 파일이 없거나 그 안의 retro.date가 TODAY와 다르면 그 모드는 건너뛴다. 둘 다 없으면 아무것도 쓰지 않고 끝낸다.
 - mode: Paper 또는 Live. 출력 폴더 MODE에는 소문자(paper 또는 live)로 쓴다.
 - actual_regime / midday_actual_regime: 시가→종가, 정오→종가로 채점한 실제 장 유형(up/down/sideways). 장 마감 전 종료 등으로 없으면 null.
 - judgments / midday_judgments: 오전, 정오 모델 판단(model_id, regime, confidence, reasons)
-- index_bars: KOSPI200 분봉
+- index_bars: 지수 분봉(위 시장별 지수)
 - retro:
   - code/name/regime: 오늘 거래 대상 종목과 장 유형(정오에 계획이 바뀌었으면 정오 것). 쉬는 날은 null
   - fills: 회고 대상 종목(code)의 체결만 담는다. actual: 그 종목의 첫 매수·마지막 매도 요약
   - actual.pnl_krw: 오전 종목 등 다른 종목 거래까지 포함한 하루 전체 실현 손익이다. fills로 계산한 값과 다를 수 있으며 이것만으로 불일치라고 보지 않는다. 종목별 손익은 fills와 midday·instruments로 나눠 본다.
-  - rules: 거래 종목에 지금 규칙을 적용한 결과("현재 규칙", "15:15까지 보유")
-  - instruments: 매핑된 세 종목(상승·하락·횡보)마다 strategy_pnl_krw(설정된 전략으로 아침부터 거래했다면), hold_pnl_krw(시가에 사서 15:15까지 들고 있었다면). 분봉이 없으면 null
+  - rules: 거래 종목에 지금 규칙을 적용한 결과("현재 규칙", "<강제 청산 시각>까지 보유")
+  - instruments: 매핑된 세 종목(상승·하락·횡보)마다 strategy_pnl_krw(설정된 전략으로 아침부터 거래했다면), hold_pnl_krw(시가에 사서 강제 청산 시각까지 들고 있었다면). 분봉이 없으면 null
   - midday: 정오에 계획을 바꾼 날만 있다. morning_kept_pnl_krw(오전 계획대로 하루를 보냈다면, 시뮬레이션)와 actual_pnl_krw(실제 실현 손익)
   - issues: 그날 경고·오류 이벤트를 같은 메시지끼리 묶은 것(level, message, count, first, last)
   - best / missed_pct: 분봉 최저점 매수·최고점 매도. 사후에만 알 수 있는 값이라 참고로만 쓰고, 이것만으로 매수·매도가 늦거나 일렀다고 결론 내지 않는다.
@@ -37,19 +43,19 @@
 4. 숫자는 파일에 있는 값만 쓴다. 없으면 추정하지 않는다.
 
 제안 규칙 (suggestions)
-- 오늘 원인과 같은 단계·같은 방향의 원인이, 지난 회고 파일(retros/<날짜>/MODE/*.json의 causes)과 오늘을 합쳐 최근 10거래일 안에 3번 이상 나왔으면 "[제안] 바꿀 규칙이나 설정 (최근 10거래일 중 N번)"으로 적는다.
-  - 같은 방향의 예: "정오 재계획이 맞던 오전 판단을 뒤집음", "트레일링으로 판 뒤 15:15 보유가 더 나음", "하락 판단은 맞았는데 다른 하락 종목이 더 나음"
+- 오늘 원인과 같은 단계·같은 방향의 원인이, 지난 회고 파일(ROOT/retros/<날짜>/MODE/*.json의 causes)과 오늘을 합쳐 최근 10거래일 안에 3번 이상 나왔으면 "[제안] 바꿀 규칙이나 설정 (최근 10거래일 중 N번)"으로 적는다.
+  - 같은 방향의 예: "정오 재계획이 맞던 오전 판단을 뒤집음", "트레일링으로 판 뒤 강제 청산까지 보유가 더 나음", "하락 판단은 맞았는데 다른 하락 종목이 더 나음"
 - 3번 미만이면 "[관찰] 무엇을 봤는지 (최근 10거래일 중 N번째)"로 적어 다음 회고가 셀 수 있게 한다.
 - 예외: issues에서 메시지가 "주문 실패" 또는 "주문 결과 불명"으로 시작하는 문제만 1번이어도 "[제안]"으로 적는다. 시세·지수 조회 실패, 호출 한도 초과 같은 데이터 오류는 주문 단계에 적더라도 위의 3번 규칙을 따른다.
 - 횟수는 모드(paper/live)별로 따로 센다.
 - 횟수는 날짜 수로 센다. 같은 날 여러 모델의 회고 파일에 같은 원인이 있어도 그날은 1번이다. 오늘 다른 모델이 먼저 쓴 회고 파일도 오늘 1번에 포함된다.
 
-출력: retros/TODAY/MODE/MODEL_ID.json (폴더가 없으면 만든다. 같은 파일이 있으면 덮어쓴다)
+출력: ROOT/retros/TODAY/MODE/MODEL_ID.json (폴더가 없으면 만든다. 같은 파일이 있으면 덮어쓴다)
 형식은 아래 JSON 하나뿐이다. 다른 텍스트를 섞지 않는다.
 
 {
   "model": "MODEL_ID",
-  "written_at": "TODAY의 현재 시각, KST 오프셋 포함 (예: 2026-12-07T16:02:11+09:00)",
+  "written_at": "TODAY의 현재 시각, 시장 현지 오프셋 포함 (예: kr 2026-12-07T16:02:11+09:00, us 2026-12-07T16:35:02-05:00)",
   "summary": "하루를 두세 문장으로 요약",
   "judgment_review": "오전·정오 판단이 맞았는지, 어느 모델이 맞았는지, 정오 재계획 득실",
   "causes": [{ "stage": "판단|종목|전략|주문", "text": "한 줄 설명" }],
