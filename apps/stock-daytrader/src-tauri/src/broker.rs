@@ -298,6 +298,9 @@ pub(crate) mod fake {
         }
         async fn limit_buy(&self, code: &str, qty: u64, price: u64) -> anyhow::Result<String> {
             self.calls.lock().unwrap().push(format!("limit:{code}@{price}"));
+            if let Some(msg) = self.reject_buys_with.lock().unwrap().clone() {
+                return Err(Rejected(msg).into());
+            }
             self.fill(Side::Buy, code, qty)
         }
         async fn market_sell(&self, code: &str, qty: u64) -> anyhow::Result<String> {

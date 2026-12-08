@@ -548,7 +548,6 @@ mod tests {
     #[test]
     fn buy_limit_offset_is_for_kr_live_limit_by_instrument_name() {
         let mut s = Settings { mode: TradingMode::Live, kr_live_order: OrderKind::Limit, ..Settings::default() }.for_engine(Market::Kr, TradingMode::Live);
-        s.mode = TradingMode::Live;
         assert_eq!((s.buy_limit_offset("122630"), s.buy_limit_offset("069500")), (Some(0.5), Some(0.3)));
         s.kr_live_order = OrderKind::Market;
         assert_eq!(s.buy_limit_offset("122630"), None);

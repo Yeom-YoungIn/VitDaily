@@ -611,8 +611,9 @@ fn save_keeping_enabled(dir: &Path, mut settings: Settings, kr_live_running: boo
         }
         set_toss_ledger_aside(dir, Market::Kr)?;
     }
-    if cur.kr_live_order != settings.kr_live_order && (cur.engines.live.enabled || kr_live_running) {
-        anyhow::bail!("국장 실전 엔진을 끈 뒤 매수 주문 방식을 바꾸세요");
+    let order = |s: &Settings| (s.kr_live_order, s.kr_limit_offset_pct, s.kr_limit_offset_leverage_pct);
+    if order(&cur) != order(&settings) && (cur.engines.live.enabled || kr_live_running) {
+        anyhow::bail!("국장 실전 엔진을 끈 뒤 매수 주문 방식·지정가 여유를 바꾸세요");
     }
     // 미장 월 평가액은 기준 금액 + 이번 달 손익이라, 기준 금액을 바꾸면 월 기준도 그 시점으로 다시 잡는다.
     if cur.us.monthly_base_usd != settings.us.monthly_base_usd {
@@ -850,6 +851,8 @@ mod tests {
         let mut s = Settings::default();
         s.engines.live.enabled = true;
         config::save_settings(dir.path(), &s).unwrap();
+        let offset = Settings { kr_limit_offset_pct: 0.4, ..s.clone() };
+        assert!(save_settings_at(dir.path(), offset, false).is_err(), "켜져 있으면 지정가 여유도 못 바꾼다");
         s.kr_live_order = config::OrderKind::Limit;
         let error = save_settings_at(dir.path(), s.clone(), false).unwrap_err();
         assert!(error.contains("국장 실전 엔진을 끈 뒤"), "{error}");

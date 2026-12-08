@@ -83,7 +83,8 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
   const [slackSet, setSlackSet] = useState<boolean | null>(null);
   const [confirm, setConfirm] = useState<Action | null>(null);
   const [pendingBroker, setPendingBroker] = useState<Settings["kr_live_broker"] | null>(null);
-  const [pendingOrder, setPendingOrder] = useState<Settings["kr_live_order"] | null>(null);
+  /** 안내 금액은 기본 설정 탭의 저장 안 한 편집이 아니라 저장된 설정(`saved`)으로 계산한다. */
+  const [pendingOrder, setPendingOrder] = useState<{ order: Settings["kr_live_order"]; saved: Settings } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -208,6 +209,15 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
       setPendingOrder(null);
       setBusy(false);
       onChanged();
+    }
+  }
+
+  async function requestOrderChange(order: Settings["kr_live_order"]) {
+    setError(null);
+    try {
+      setPendingOrder({ order, saved: await api.getSettings() });
+    } catch (cause) {
+      setError(errorText(cause));
     }
   }
 
@@ -423,7 +433,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                 <div className="engine-name"><b>국장 실전 매수 주문</b></div>
                 <select className="field" aria-label="국장 실전 매수 주문 방식" value={settings.kr_live_order}
                   disabled={busy || krLiveLocked(engines.find((item) => item.market === "Kr" && item.mode === "Live"))}
-                  onChange={(event) => setPendingOrder(event.target.value as Settings["kr_live_order"])}>
+                  onChange={(event) => void requestOrderChange(event.target.value as Settings["kr_live_order"])}>
                   {Object.entries(orderLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                 </select>
               </div>
@@ -520,12 +530,12 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
           </div>
         </Modal>
       )}
-      {pendingOrder && settings && (
+      {pendingOrder && (
         <Modal title="국장 실전 매수 주문 방식 바꾸기" onClose={() => setPendingOrder(null)} busy={busy}>
-          <OrderChangeDetail order={pendingOrder} settings={settings} />
+          <OrderChangeDetail order={pendingOrder.order} settings={pendingOrder.saved} />
           <div className="modal-actions">
             <Button disabled={busy} onClick={() => setPendingOrder(null)}>취소</Button>
-            <Button variant="primary" disabled={busy} onClick={() => void saveKrLive({ kr_live_order: pendingOrder }, `국장 실전 매수 주문을 ${orderLabel[pendingOrder]}(으)로 바꿨습니다. 다음에 엔진을 켤 때부터 적용됩니다.`)}>변경 완료</Button>
+            <Button variant="primary" disabled={busy} onClick={() => void saveKrLive({ kr_live_order: pendingOrder.order }, `국장 실전 매수 주문을 ${orderLabel[pendingOrder.order]}(으)로 바꿨습니다. 다음에 엔진을 켤 때부터 적용됩니다.`)}>변경 완료</Button>
           </div>
         </Modal>
       )}

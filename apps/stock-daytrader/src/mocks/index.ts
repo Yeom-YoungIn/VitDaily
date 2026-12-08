@@ -462,7 +462,7 @@ export const mockApi = {
       throw new Error("설정을 저장하지 못했습니다: 국장 실전 엔진을 끈 뒤 증권사를 바꾸세요. 바꾸기 전 증권사에 남은 보유분은 직접 정리해야 합니다");
     }
     if (next.kr_live_order !== settings.kr_live_order && settings.engines.live.enabled) {
-      throw new Error("설정을 저장하지 못했습니다: 국장 실전 엔진을 끈 뒤 매수 주문 방식을 바꾸세요");
+      throw new Error("설정을 저장하지 못했습니다: 국장 실전 엔진을 끈 뒤 매수 주문 방식·지정가 여유를 바꾸세요");
     }
     const kr = { paper: settings.engines.paper.enabled, live: settings.engines.live.enabled };
     const us = { paper: settings.us.engines.paper.enabled, live: settings.us.engines.live.enabled };
