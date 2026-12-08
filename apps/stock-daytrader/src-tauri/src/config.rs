@@ -20,6 +20,21 @@ pub enum Market {
     Us,
 }
 
+/// 국장 실전 엔진의 증권사. 국장 모의는 항상 KIS, 미장은 항상 토스다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrokerKind {
+    #[default]
+    Kis,
+    Toss,
+}
+
+impl Market {
+    /// 그 시장에 있는 엔진인지. 미장은 토스 실전만 있다(토스에는 모의투자가 없다).
+    pub fn has_engine(self, mode: TradingMode) -> bool {
+        !(self == Market::Us && mode == TradingMode::Paper)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Times {
     pub judge_deadline: String,
@@ -198,6 +213,9 @@ pub struct Settings {
     pub backfill_pages_per_tick: u32,
     #[serde(default)]
     pub us: UsSettings,
+    /// 국장 실전 엔진 증권사. 엔진이 꺼져 있을 때만 바꿀 수 있다.
+    #[serde(default)]
+    pub kr_live_broker: BrokerKind,
     /// 런타임·화면이 쓰는 시장(`for_market`이 정한다). 저장하지 않는다.
     #[serde(skip)]
     pub market: Market,
@@ -211,10 +229,14 @@ pub struct UsSettings {
     pub times: Times,
     /// 장 유형 판단에 쓰는 지수 대용 종목(KOSPI200 지수 역할)
     pub index_code: String,
-    /// KIS 주문 거래소 코드. 매핑 종목과 지수 종목이 모두 이 거래소에 상장돼 있어야 한다.
-    pub exchange: String,
     /// 즉시 체결용 지정가 여유(%). 매수는 현재가보다 높게, 매도는 낮게 낸다.
     pub limit_offset_pct: f64,
+    /// 월 손실 한도 기준 금액(달러). 토스 계좌에 자동매매와 무관한 보유분이 있어 계좌 평가액 대신 쓴다. 0이면 거래하지 않는다.
+    pub monthly_base_usd: f64,
+    /// 토스 초당 호출 한도(429) 재시도 횟수
+    pub toss_rate_limit_retries: u32,
+    /// 429 응답에 Retry-After 가 없을 때 재시도 전 대기
+    pub toss_rate_limit_backoff_ms: u64,
 }
 
 impl Default for UsSettings {
@@ -236,8 +258,10 @@ impl Default for UsSettings {
                 midday_plan: s("11:30"),
             },
             index_code: s("QQQ"),
-            exchange: s("NASD"),
             limit_offset_pct: 0.3,
+            monthly_base_usd: 0.0,
+            toss_rate_limit_retries: 3,
+            toss_rate_limit_backoff_ms: 1000,
         }
     }
 }
@@ -376,6 +400,7 @@ impl Default for Settings {
             bars_save_interval_min: default_bars_save_interval_min(),
             backfill_pages_per_tick: default_backfill_pages_per_tick(),
             us: UsSettings::default(),
+            kr_live_broker: BrokerKind::Kis,
             market: Market::Kr,
         }
     }
@@ -481,7 +506,7 @@ mod tests {
             let m = &engine.mapping;
             assert_eq!([m.up.code.as_str(), m.down.code.as_str(), m.sideways.code.as_str()], ["TQQQ", "SQQQ", "QQQ"]);
         }
-        assert_eq!((s.us.limit_offset_pct, s.us.index_code.as_str(), s.us.exchange.as_str()), (0.3, "QQQ", "NASD"));
+        assert_eq!((s.us.limit_offset_pct, s.us.index_code.as_str(), s.us.monthly_base_usd), (0.3, "QQQ", 0.0));
         assert!(!s.us.engines.paper.enabled && !s.us.engines.live.enabled, "기존 사용자에게 미장 엔진이 저절로 켜지지 않는다");
 
         v["us"] = serde_json::json!({ "times": 1 });

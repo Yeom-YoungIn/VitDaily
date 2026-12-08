@@ -30,9 +30,12 @@ export default function Holdings({ market, mode }: { market: Market; mode: Mode 
   const stockValue = positions.reduce((sum, position) => sum + position.eval_krw, 0);
   const cost = positions.reduce((sum, position) => sum + position.avg_price * position.qty, 0);
   const pnl = stockValue - cost;
-  const composition = stockValue + data.cash_krw;
-  const compositionKnown = composition > 0 && stockValue >= 0 && data.cash_krw >= 0;
-  const stockShare = compositionKnown ? 100 * stockValue / composition : null;
+  // 미장 총 평가 자산은 토스 계좌 전체라 구성도 직접 보유분을 포함한 주식 평가금액으로 나눈다.
+  const tossAccount = data.engine_only === true;
+  const accountStock = tossAccount ? data.total_eval_krw - data.cash_krw : stockValue;
+  const composition = accountStock + data.cash_krw;
+  const compositionKnown = composition > 0 && accountStock >= 0 && data.cash_krw >= 0;
+  const stockShare = compositionKnown ? 100 * accountStock / composition : null;
   const cashShare = stockShare === null ? null : 100 - stockShare;
   const term = query.trim().toLowerCase();
   const shown = positions.filter((position) => !term || `${position.name} ${position.code}`.toLowerCase().includes(term));
@@ -52,14 +55,14 @@ export default function Holdings({ market, mode }: { market: Market; mode: Mode 
       <div className="screen-holdings-charts">
         <Card className="screen-panel">
           <h2>자산 구성</h2>
-          <div className="screen-total-label">총 평가 자산</div>
+          <div className="screen-total-label">{tossAccount ? `토스 계좌 총 평가 자산(${market === "Us" ? "미국 주식·달러" : "국내 주식·원화"})` : "총 평가 자산"}</div>
           <strong className="screen-total-amount"><Money value={data.total_eval_krw} /></strong>
           <div className="screen-composition" aria-hidden="true">
             {stockShare !== null && <span style={{ width: `${stockShare}%` }} />}
             {cashShare !== null && <span style={{ width: `${cashShare}%` }} />}
           </div>
           <div className="screen-composition-key">
-            <div><span className="screen-dot screen-dot-blue" />주식 평가금액<strong>{won(stockValue)}{shareText(stockShare)}</strong></div>
+            <div><span className="screen-dot screen-dot-blue" />{tossAccount ? "주식 평가금액(직접 보유 포함)" : "주식 평가금액"}<strong>{won(accountStock)}{shareText(stockShare)}</strong></div>
             <div><span className="screen-dot screen-dot-light" />예수금<strong>{won(data.cash_krw)}{shareText(cashShare)}</strong></div>
           </div>
         </Card>
@@ -105,6 +108,7 @@ export default function Holdings({ market, mode }: { market: Market; mode: Mode 
             </tbody>
           </table>
         </div>
+        {tossAccount && <p className="screen-footer">보유 종목은 자동매매가 산 수량만 보여줍니다. 직접 산 종목은 총 평가 자산에만 들어갑니다.</p>}
         {isMock && <p className="screen-footer">평가 금액은 예시 시세 기준입니다.</p>}
       </Card>
     </div>

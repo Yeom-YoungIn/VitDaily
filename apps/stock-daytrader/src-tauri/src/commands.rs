@@ -445,9 +445,10 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
                 let e = s.for_market(market).engines;
                 [(TradingMode::Paper, e.paper.enabled), (TradingMode::Live, e.live.enabled)].map(|(mode, on)| (market, mode, on, m.status((market, mode))))
             })
+            .filter(|(market, mode, ..)| market.has_engine(*mode))
             .collect()
     };
-    // 키는 시장과 상관없이 모드별 하나다.
+    // 국장 키는 모드별 KIS 묶음, 미장 키는 토스 묶음이다.
     Ok(modes
         .into_iter()
         .map(|(market, mode, enabled, status)| EngineInfo {
@@ -455,7 +456,16 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
             mode,
             enabled,
             status,
-            has_keys: load_credentials(&Keychain, mode).ok().flatten().is_some(),
+            has_keys: {
+                let kis = |mode| load_credentials(&Keychain, mode).ok().flatten().is_some();
+                let toss = || crate::toss::load_credentials(&Keychain).ok().flatten().is_some();
+                match (market, mode) {
+                    (Market::Us, _) => toss(),
+                    // 국장 토스도 KOSPI200 분봉은 KIS 실전 키로 받는다.
+                    (Market::Kr, TradingMode::Live) if s.kr_live_broker == config::BrokerKind::Toss => toss() && kis(TradingMode::Live),
+                    (Market::Kr, _) => kis(mode),
+                }
+            },
         })
         .collect())
 }
@@ -466,7 +476,7 @@ pub async fn set_engine_enabled(app: AppHandle, engines: State<'_, Shared>, mark
     let shared = engines.inner().clone();
     let s2 = shared.clone();
     let key = (market, mode);
-    engine::set_enabled(&shared, &data_dir(), key, enabled, confirmed, market.now(), move |view, rx| engine::launch_kis(app, s2, key, view, rx)).await
+    engine::set_enabled(&shared, &data_dir(), key, enabled, confirmed, market.now(), move |view, rx| engine::launch(app, s2, key, view, rx)).await
 }
 
 #[tauri::command]
@@ -499,11 +509,13 @@ fn validate_times(t: &config::Times) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn save_settings(settings: Settings) -> Result<(), String> {
-    save_settings_at(&data_dir(), settings)
+pub fn save_settings(settings: Settings, engines: State<Shared>) -> Result<(), String> {
+    let status = engines.lock().unwrap().status((Market::Kr, TradingMode::Live));
+    save_settings_at(&data_dir(), settings, matches!(status, EngineStatus::Starting | EngineStatus::Running | EngineStatus::Stopping))
 }
 
-fn save_settings_at(dir: &Path, mut settings: Settings) -> Result<(), String> {
+/// `kr_live_running`: 국장 실전 엔진이 켜지는 중·실행 중·정리 중이면 true
+fn save_settings_at(dir: &Path, mut settings: Settings, kr_live_running: bool) -> Result<(), String> {
     validate_risk(&settings)?;
     if settings.bars_save_interval_min == 0 {
         return Err("분봉 저장 간격은 1분 이상이어야 합니다".into());
@@ -516,8 +528,11 @@ fn save_settings_at(dir: &Path, mut settings: Settings) -> Result<(), String> {
     if !(settings.us.limit_offset_pct > 0.0 && settings.us.limit_offset_pct < 100.0) {
         return Err("미장 지정가 여유는 0 초과 100 미만이어야 합니다".into());
     }
+    if !(settings.us.monthly_base_usd.is_finite() && settings.us.monthly_base_usd >= 0.0) {
+        return Err("미장 월 손실 기준 금액은 0 이상이어야 합니다".into());
+    }
     normalize_mapping_codes(&mut settings)?;
-    save_keeping_enabled(dir, settings).map_err(|e| format!("설정을 저장하지 못했습니다: {e:#}"))
+    save_keeping_enabled(dir, settings, kr_live_running).map_err(|e| format!("설정을 저장하지 못했습니다: {e:#}"))
 }
 
 /// 위험 한도는 네 엔진(국장·미장 × 모의·실전) 모두 본다.
@@ -573,9 +588,32 @@ fn normalize_mapping_codes(settings: &mut Settings) -> Result<(), String> {
     Ok(())
 }
 
+/// 이전 증권사·계좌의 토스 장부가 남으면 나중에 직접 보유분을 엔진 보유로 보고 팔 수 있어 치워 둔다.
+fn set_toss_ledger_aside(root: &Path, market: Market) -> std::io::Result<()> {
+    let ledger = crate::storage::engine_dir_in(root, market, TradingMode::Live).join("toss_ledger.json");
+    if ledger.exists() {
+        std::fs::rename(&ledger, ledger.with_file_name("toss_ledger.before-switch.json"))?;
+    }
+    Ok(())
+}
+
 /// 엔진 켜기·끄기는 `set_engine_enabled`만 바꾼다. 화면이 들고 있던 오래된 값으로 덮지 않는다.
-fn save_keeping_enabled(dir: &Path, mut settings: Settings) -> anyhow::Result<()> {
+fn save_keeping_enabled(dir: &Path, mut settings: Settings, kr_live_running: bool) -> anyhow::Result<()> {
     let cur = config::load_settings(dir)?;
+    if cur.kr_live_broker != settings.kr_live_broker {
+        if cur.engines.live.enabled || kr_live_running {
+            anyhow::bail!("국장 실전 엔진을 끈 뒤 증권사를 바꾸세요. 바꾸기 전 증권사에 남은 보유분은 직접 정리해야 합니다");
+        }
+        set_toss_ledger_aside(dir, Market::Kr)?;
+    }
+    // 미장 월 평가액은 기준 금액 + 이번 달 손익이라, 기준 금액을 바꾸면 월 기준도 그 시점으로 다시 잡는다.
+    if cur.us.monthly_base_usd != settings.us.monthly_base_usd {
+        let edir = crate::storage::engine_dir_in(dir, Market::Us, TradingMode::Live);
+        let mut st = config::load_state(&edir)?;
+        if st.monthly_baseline.take().is_some() {
+            config::save_state(&edir, &st)?;
+        }
+    }
     for market in [Market::Kr, Market::Us] {
         let (from, to) = (cur.for_market(market).engines, settings.engines_mut(market));
         to.paper.enabled = from.paper.enabled;
@@ -601,6 +639,37 @@ fn validate_credentials(app_key: &str, app_secret: &str, account_no: &str) -> Re
 #[tauri::command]
 pub fn save_kis_credentials(mode: TradingMode, app_key: String, app_secret: String, account_no: String) -> Result<(), String> {
     store_credentials(&Keychain, &engine_dir(Market::Kr, mode), mode, &app_key, &app_secret, &account_no)
+}
+
+/// 키체인 `toss` 항목에 저장하고 예전 키로 받은 토큰을 지운다. 값은 로그·반환에 쓰지 않는다.
+#[tauri::command]
+pub fn save_toss_credentials(client_id: String, client_secret: String, account_no: String, engines: State<Shared>) -> Result<(), String> {
+    // 실행 중인 엔진은 공유 인증에 예전 키를 들고 있어, 새 키는 토스 엔진을 모두 끈 뒤에만 받는다.
+    if engines.lock().unwrap().toss.as_ref().and_then(std::sync::Weak::upgrade).is_some() {
+        return Err("토스를 쓰는 엔진(미장·토스 국장 실전)을 모두 끈 뒤 키를 바꾸세요".into());
+    }
+    store_toss_credentials(&Keychain, &data_dir(), &client_id, &client_secret, &account_no)
+}
+
+fn store_toss_credentials(store: &dyn KeyStore, root: &Path, client_id: &str, client_secret: &str, account_no: &str) -> Result<(), String> {
+    if client_id.trim().is_empty() || client_secret.trim().is_empty() {
+        return Err("클라이언트 ID와 시크릿을 입력하세요".into());
+    }
+    if !account_no.chars().any(|c| c.is_ascii_digit()) || account_no.chars().any(|c| !(c.is_ascii_digit() || c == '-' || c == ' ')) {
+        return Err("토스 계좌번호는 숫자와 하이픈(-)으로 입력하세요".into());
+    }
+    let bundle = crate::toss::TossCredentials { client_id: client_id.trim().into(), client_secret: client_secret.trim().into(), account_no: account_no.trim().into() };
+    let prev = crate::toss::load_credentials(store).ok().flatten();
+    crate::toss::save_credentials(store, &bundle).map_err(|e| format!("키체인 저장 실패(토스): {e:#}"))?;
+    if prev.is_some_and(|p| p.account_no != bundle.account_no) {
+        for market in [Market::Kr, Market::Us] {
+            set_toss_ledger_aside(root, market).map_err(|e| format!("키는 저장했지만 이전 계좌 장부를 치우지 못했습니다(toss_ledger.json): {e}"))?;
+        }
+    }
+    match std::fs::remove_file(crate::toss::token_path(root)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("키는 저장했지만 예전 토큰을 지우지 못했습니다(toss_token.json): {e}")),
+        _ => Ok(()),
+    }
 }
 
 /// 비우고 저장하면 Slack 알림을 끈다.
@@ -649,7 +718,7 @@ mod tests {
     #[test]
     fn held_keeps_only_positions_with_qty() {
         let position = |code: &str, qty| Position { code: code.into(), name: String::new(), qty, avg_price: 100.0, current_price: 110.0, eval_krw: 110.0 * qty as f64 };
-        let balance = Balance { positions: vec![position("A", 3), position("B", 0)], cash_krw: 0.0, total_eval_krw: 0.0, fx_krw: None };
+        let balance = Balance { positions: vec![position("A", 3), position("B", 0)], cash_krw: 0.0, total_eval_krw: 0.0, fx_krw: None, engine_only: false };
         assert_eq!(held(Some(&balance)).unwrap().iter().map(|p| p.code.as_str()).collect::<Vec<_>>(), ["A"]);
         assert!(held(None).is_none(), "잔고를 모르면 빈 목록과 구분한다");
     }
@@ -678,7 +747,7 @@ mod tests {
         let mut document = serde_json::to_value(Settings::default()).unwrap();
         document["engines"]["paper"]["rest_on_sideways"] = true.into();
         document["us"]["engines"]["live"]["daily_budget_krw"] = 123.into();
-        save_settings_at(dir.path(), serde_json::from_value(document).unwrap()).unwrap();
+        save_settings_at(dir.path(), serde_json::from_value(document).unwrap(), false).unwrap();
         let saved = serde_json::to_value(config::load_settings(dir.path()).unwrap()).unwrap();
         assert_eq!(saved["engines"]["paper"]["rest_on_sideways"], true);
         assert_eq!(saved["us"]["engines"]["live"]["daily_budget_krw"], 123);
@@ -730,7 +799,7 @@ mod tests {
         settings.engines.live.mapping.down.code = " Q500001 ".into();
         settings.us.engines.paper.mapping.up.code = " TQQQ ".into();
 
-        save_settings_at(dir.path(), settings).unwrap();
+        save_settings_at(dir.path(), settings, false).unwrap();
         let saved = config::load_settings(dir.path()).unwrap();
         assert_eq!(saved.engines.paper.mapping.up.code, "0080G0");
         assert_eq!(saved.engines.live.mapping.down.code, "Q500001");
@@ -743,11 +812,58 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut settings = Settings::default();
             settings.engines_mut(market).live.mapping.sideways.code = code.into();
-            let error = save_settings_at(dir.path(), settings).unwrap_err();
+            let error = save_settings_at(dir.path(), settings, false).unwrap_err();
             assert!(error.contains("실전 투자 횡보 종목 코드"), "{error}");
             assert!(!error.starts_with("설정을 저장하지 못했습니다"), "{error}");
             assert!(!dir.path().join("settings.json").exists());
         }
+    }
+
+    #[test]
+    fn kr_live_broker_changes_only_while_engine_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        s.engines.live.enabled = true;
+        config::save_settings(dir.path(), &s).unwrap();
+        s.kr_live_broker = config::BrokerKind::Toss;
+        let error = save_settings_at(dir.path(), s.clone(), false).unwrap_err();
+        assert!(error.contains("국장 실전 엔진을 끈 뒤"), "{error}");
+        let mut cur = config::load_settings(dir.path()).unwrap();
+        cur.engines.live.enabled = false;
+        config::save_settings(dir.path(), &cur).unwrap();
+        assert!(save_settings_at(dir.path(), s.clone(), true).is_err(), "꺼짐으로 저장됐어도 아직 정리 중이면 바꾸지 못한다");
+        save_settings_at(dir.path(), s, false).unwrap();
+        assert_eq!(config::load_settings(dir.path()).unwrap().kr_live_broker, config::BrokerKind::Toss);
+    }
+
+    #[test]
+    fn switching_kr_live_broker_sets_toss_ledger_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = crate::storage::engine_dir_in(dir.path(), Market::Kr, TradingMode::Live).join("toss_ledger.json");
+        crate::storage::write_json_atomic(&ledger, &serde_json::json!({"orders": [], "lots": {"122630": {"qty": 10, "avg_price": 20000.0}}})).unwrap();
+        let mut s = Settings::default();
+        save_settings_at(dir.path(), s.clone(), false).unwrap();
+        assert!(ledger.exists(), "증권사를 그대로 두면 장부를 건드리지 않는다");
+        s.kr_live_broker = config::BrokerKind::Toss;
+        save_settings_at(dir.path(), s, false).unwrap();
+        assert!(!ledger.exists(), "증권사를 바꾸면 이전 장부로 남의 보유분을 이월로 팔지 않게 치운다");
+        assert!(ledger.with_file_name("toss_ledger.before-switch.json").exists(), "치운 장부는 지우지 않고 남긴다");
+    }
+
+    #[test]
+    fn changing_us_monthly_base_resets_us_month_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let edir = crate::storage::engine_dir_in(dir.path(), Market::Us, TradingMode::Live);
+        let baseline = |d: &Path| config::load_state(d).unwrap().monthly_baseline;
+        let mut st = config::load_state(&edir).unwrap();
+        st.monthly_baseline = Some(config::MonthlyBaseline { month: "2026-12".into(), value_krw: 100.0, mode: TradingMode::Live });
+        config::save_state(&edir, &st).unwrap();
+        let mut s = Settings::default();
+        save_settings_at(dir.path(), s.clone(), false).unwrap();
+        assert!(baseline(&edir).is_some(), "기준 금액이 그대로면 월 기준을 유지한다");
+        s.us.monthly_base_usd = 200.0;
+        save_settings_at(dir.path(), s, false).unwrap();
+        assert!(baseline(&edir).is_none(), "기준 금액을 바꾸면 다음 계획에서 월 기준을 다시 잡는다");
     }
 
     #[test]
@@ -772,22 +888,42 @@ mod tests {
         assert!(validate_times(&bad).is_err(), "읽을 수 없는 시각은 거부");
     }
 
+    struct Mem(std::cell::RefCell<std::collections::HashMap<String, String>>);
+    impl KeyStore for Mem {
+        fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+            Ok(self.0.borrow().get(key).cloned())
+        }
+        fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
+            self.0.borrow_mut().insert(key.into(), value.into());
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> anyhow::Result<()> {
+            self.0.borrow_mut().remove(key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn new_toss_account_sets_toss_ledgers_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Mem(Default::default());
+        let ledgers = [Market::Kr, Market::Us].map(|m| crate::storage::engine_dir_in(dir.path(), m, TradingMode::Live).join("toss_ledger.json"));
+        assert_eq!(store_toss_credentials(&store, dir.path(), "id", "secret", "111-22"), Ok(()));
+        for l in &ledgers {
+            std::fs::create_dir_all(l.parent().unwrap()).unwrap();
+            std::fs::write(l, "{}").unwrap();
+        }
+        assert_eq!(store_toss_credentials(&store, dir.path(), "id2", "secret2", "111-22"), Ok(()));
+        assert!(ledgers.iter().all(|l| l.exists()), "같은 계좌면 장부를 둔다");
+        assert_eq!(store_toss_credentials(&store, dir.path(), "id2", "secret2", "333-44"), Ok(()));
+        for l in &ledgers {
+            assert!(!l.exists(), "다른 계좌의 장부로 직접 보유분을 팔지 않게 치운다");
+            assert!(l.with_file_name("toss_ledger.before-switch.json").exists());
+        }
+    }
+
     #[test]
     fn new_credentials_clear_cached_token() {
-        struct Mem(std::cell::RefCell<std::collections::HashMap<String, String>>);
-        impl KeyStore for Mem {
-            fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
-                Ok(self.0.borrow().get(key).cloned())
-            }
-            fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
-                self.0.borrow_mut().insert(key.into(), value.into());
-                Ok(())
-            }
-            fn delete(&self, key: &str) -> anyhow::Result<()> {
-                self.0.borrow_mut().remove(key);
-                Ok(())
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
         let store = Mem(Default::default());
         std::fs::write(dir.path().join("kis_token.json"), "{}").unwrap();

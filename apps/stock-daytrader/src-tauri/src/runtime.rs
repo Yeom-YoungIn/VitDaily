@@ -701,16 +701,26 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     if state.halted {
         return rest(RestReason::Halted);
     }
-    let value = match broker.account_value_krw().await {
+    let month = format!("{:04}-{:02}", date.year(), date.month());
+    let value = match s.market {
+        Market::Us => journal::load_all(dir).and_then(|h| {
+            let days: Vec<_> = h.iter().map(|r| (r.date, crate::dashboard::day_pnl_krw(r))).collect();
+            us_month_value(s.us.monthly_base_usd, &days, &month)
+        }).map(Some),
+        // 국장 토스는 계좌에 직접 보유분이 섞여 월 손실 한도를 보지 않는다(기획 결정).
+        Market::Kr if broker.mixed_account() => Ok(None),
+        Market::Kr => broker.account_value_krw().await.map(Some),
+    };
+    let value = match value {
         Ok(v) => v,
         Err(e) => {
-            notify(&format!("계좌 평가액을 읽지 못해 오늘은 쉽니다: {e:#}"));
+            notify(&format!("월 손실 기준 평가액을 정하지 못해 오늘은 쉽니다: {e:#}"));
             return rest(RestReason::DataError);
         }
     };
-    let month = format!("{:04}-{:02}", date.year(), date.month());
-    match &state.monthly_baseline {
-        Some(b) if b.month == month && b.mode == s.mode => {
+    match (value, &state.monthly_baseline) {
+        (None, _) => {}
+        (Some(value), Some(b)) if b.month == month && b.mode == s.mode => {
             if monthly_halt(b.value_krw, value, &s.risk) {
                 state.halted = true;
                 if let Err(e) = config::save_state(dir, &state) {
@@ -720,7 +730,7 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
                 return rest(RestReason::Halted);
             }
         }
-        _ => {
+        (Some(value), _) => {
             state.monthly_baseline = Some(MonthlyBaseline { month, value_krw: value, mode: s.mode });
             if let Err(e) = config::save_state(dir, &state) {
                 notify(&format!("월초 기준 저장 실패로 오늘은 쉽니다: {e:#}"));
@@ -754,9 +764,24 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     (decision, true)
 }
 
-/// 계좌 쪽 사유라 곧바로 다시 내도 거절될 KIS 매수 거절 코드와 그 설명.
+/// 미장 월 손실 판단용 평가액: 직접 넣은 기준 금액 + 이번 달 일지 손익. 계좌에 자동매매와 무관한 보유분이 있어 계좌 평가액을 쓰지 않는다.
+pub(crate) fn us_month_value(base_usd: f64, days: &[(NaiveDate, f64)], month: &str) -> anyhow::Result<f64> {
+    if base_usd.is_nan() || base_usd <= 0.0 {
+        anyhow::bail!("미장 월 손실 기준 금액이 설정되지 않았습니다. 설정에서 입력하세요");
+    }
+    Ok(base_usd + days.iter().filter(|(d, _)| d.format("%Y-%m").to_string() == month).map(|(_, pnl)| pnl).sum::<f64>())
+}
+
+/// 계좌 쪽 사유라 곧바로 다시 내도 거절될 매수 거절 코드(KIS·토스)와 그 설명.
 // shortcut: 확인된 코드만 담았다, 다른 계좌 거절 코드를 만나면 여기에 추가한다.
-const EXTERNAL_REJECTS: [(&str, &str); 2] = [("APBK0952", "잔액 부족(주문가능금액 초과)"), ("APBK1497", "계좌 권한 없음(파생ETF 미신청)")];
+const EXTERNAL_REJECTS: [(&str, &str); 6] = [
+    ("APBK0952", "잔액 부족(주문가능금액 초과)"),
+    ("APBK1497", "계좌 권한 없음(파생ETF 미신청)"),
+    ("insufficient-buying-power", "잔액 부족(주문가능금액 초과)"),
+    ("prerequisite-required", "사전 자격 요건 미충족(교육·약관·위험 고지)"),
+    ("account-restricted", "계좌 매매 제한"),
+    ("investor-exchange-not-integrated", "토스 투자자지시 거래소 설정이 통합(SOR)이 아님"),
+];
 
 fn external_reject(why: &str) -> Option<&'static str> {
     EXTERNAL_REJECTS.iter().find(|(code, _)| why.contains(code)).map(|(_, cause)| *cause)
@@ -1819,8 +1844,9 @@ mod tests {
         let bars = |close: f64| (9 * 60..=16 * 60).map(|m| Bar { time: t(m / 60, m % 60), open: close, high: close, low: close, close, volume: 1 }).collect::<Vec<_>>();
         let broker = FakeBroker::new(bars(80.0), bars(500.0), 100_000.0);
         let mut settings = Settings::default();
-        settings.us.engines.paper.daily_budget_krw = budget_usd;
-        let settings = settings.for_engine(Market::Us, TradingMode::Paper);
+        settings.us.engines.live.daily_budget_krw = budget_usd;
+        settings.us.monthly_base_usd = 1_000.0;
+        let settings = settings.for_engine(Market::Us, TradingMode::Live);
         let mut ticks = vec![t(9, 10)];
         ticks.extend((9 * 60 + 30..=16 * 60).map(|m| t(m / 60, m % 60)));
         let ticks = ticks.into_iter().inspect(|n| *broker.now.lock().unwrap() = Some(*n));
@@ -2785,6 +2811,14 @@ mod tests {
         day.run();
         let notes = day.notes.lock().unwrap();
         assert!(notes.iter().any(|n| n.contains("이월분 122630 10주")), "{notes:?}");
+    }
+
+    #[test]
+    fn us_month_value_adds_this_months_pnl_to_base() {
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        let days = [(d(11, 28), -9.0), (d(12, 1), -3.0), (d(12, 2), 1.5)];
+        assert_eq!(us_month_value(100.0, &days, "2026-12").unwrap(), 98.5);
+        assert!(us_month_value(0.0, &days, "2026-12").is_err(), "기준 금액이 없으면 판단하지 않는다");
     }
 
     fn save_baseline(day: &Day, value_krw: f64, mode: crate::config::TradingMode) {

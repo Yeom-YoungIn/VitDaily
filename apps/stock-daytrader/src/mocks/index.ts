@@ -30,16 +30,17 @@ let settings: Settings = {
     force_close: "15:15", day_close: "15:30", midday_context: "12:00", midday_deadline: "12:45", midday_plan: "12:50",
   },
   vote: { window_days: 20, top_k: 3, min_share: 0.6, use_confidence: false },
+  kr_live_broker: "Kis",
   us: {
     engines: {
-      paper: { enabled: true, daily_budget_krw: 1_000, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
-      live: { enabled: false, daily_budget_krw: 500, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
+      paper: { enabled: false, daily_budget_krw: 0, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
+      live: { enabled: true, daily_budget_krw: 500, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
     },
     times: {
       judge_deadline: "09:05", plan: "09:10", entry_start: "09:35", invalidation_until: "10:30",
       force_close: "15:45", day_close: "16:00", midday_context: "10:40", midday_deadline: "11:25", midday_plan: "11:30",
     },
-    index_code: "QQQ", exchange: "NASD", limit_offset_pct: 0.3,
+    index_code: "QQQ", limit_offset_pct: 0.3, monthly_base_usd: 1_000, toss_rate_limit_retries: 3, toss_rate_limit_backoff_ms: 1000,
   },
 };
 /** 예시 환율(브라우저 예시 화면 전용) */
@@ -51,6 +52,7 @@ const modes = ["Paper", "Live"] as const;
 const markets = ["Kr", "Us"] as const;
 const getConfig = (mode: Mode, market: Market = "Kr") => (market === "Us" ? settings.us.engines : settings.engines)[mode === "Paper" ? "paper" : "live"];
 const hasKeys = { Paper: true, Live: true };
+let hasTossKeys = true;
 const stopped: Record<string, boolean> = { "Kr/Paper": true, "Kr/Live": false, "Us/Paper": false, "Us/Live": false };
 
 const usInstruments = [
@@ -415,7 +417,8 @@ export const mockApi = {
   },
   async getHoldings(market: Market, mode: Mode) {
     if (!getConfig(mode, market).enabled) throw new Error("엔진 꺼짐");
-    return market === "Us" ? usHoldings(mode) : holdings(mode);
+    const view = market === "Us" ? usHoldings(mode) : holdings(mode);
+    return { ...view, engine_only: market === "Us" || (mode === "Live" && settings.kr_live_broker === "Toss") };
   },
   async getSystemLog(market: Market, mode: Mode, from: string, to: string, level?: EventLevel, service?: string, search?: string): Promise<SystemLogView> {
     const today = market === "Us" ? usEvents(mode) : events(mode);
@@ -437,9 +440,10 @@ export const mockApi = {
     };
   },
   async getEngines(): Promise<EngineInfo[]> {
-    return markets.flatMap((market) => modes.map((mode) => {
+    return markets.flatMap((market) => modes.filter((mode) => market === "Kr" || mode === "Live").map((mode) => {
       const { enabled } = getConfig(mode, market);
-      return { market, mode, enabled, status: enabled ? "Running" : "Off", has_keys: hasKeys[mode] } as EngineInfo;
+      const toss = market === "Us" || (mode === "Live" && settings.kr_live_broker === "Toss");
+      return { market, mode, enabled, status: enabled ? "Running" : "Off", has_keys: toss ? hasTossKeys && (market === "Us" || hasKeys.Live) : hasKeys[mode] } as EngineInfo;
     }));
   },
   async setEngineEnabled(market: Market, mode: Mode, enabled: boolean, confirmed: boolean) {
@@ -451,6 +455,9 @@ export const mockApi = {
   async setAutostart(on: boolean) { autostart = on; },
   async getSettings() { return structuredClone(settings); },
   async saveSettings(next: Settings) {
+    if (next.kr_live_broker !== settings.kr_live_broker && settings.engines.live.enabled) {
+      throw new Error("설정을 저장하지 못했습니다: 국장 실전 엔진을 끈 뒤 증권사를 바꾸세요. 바꾸기 전 증권사에 남은 보유분은 직접 정리해야 합니다");
+    }
     const kr = { paper: settings.engines.paper.enabled, live: settings.engines.live.enabled };
     const us = { paper: settings.us.engines.paper.enabled, live: settings.us.engines.live.enabled };
     settings = structuredClone(next);
@@ -472,6 +479,10 @@ export const mockApi = {
   async saveKisCredentials(mode: Mode, key: string, secret: string, account: string) {
     if (!key.trim() || !secret.trim() || !/^\d{8}-\d{2}$/.test(account)) throw new Error("키와 계좌번호(12345678-01)를 확인해 주세요");
     hasKeys[mode] = true;
+  },
+  async saveTossCredentials(clientId: string, clientSecret: string, account: string) {
+    if (!clientId.trim() || !clientSecret.trim() || !/^[\d -]*\d[\d -]*$/.test(account)) throw new Error("클라이언트 ID·시크릿과 계좌번호를 확인해 주세요");
+    hasTossKeys = true;
   },
   async stopToday(market: Market, mode: Mode) {
     if (!getConfig(mode, market).enabled) throw new Error("엔진 꺼짐");

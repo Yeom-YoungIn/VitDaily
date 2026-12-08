@@ -16,6 +16,9 @@ export const api = {
   saveKisCredentials: (mode: Mode, appKey: string, appSecret: string, accountNo: string) => isMock
     ? mockApi.saveKisCredentials(mode, appKey, appSecret, accountNo)
     : invoke<void>("save_kis_credentials", { mode, appKey, appSecret, accountNo }),
+  saveTossCredentials: (clientId: string, clientSecret: string, accountNo: string) => isMock
+    ? mockApi.saveTossCredentials(clientId, clientSecret, accountNo)
+    : invoke<void>("save_toss_credentials", { clientId, clientSecret, accountNo }),
   saveSlackWebhook: (url: string) => isMock ? mockApi.saveSlackWebhook(url) : invoke<void>("save_slack_webhook", { url }),
   getSlackWebhookSet: () => isMock ? mockApi.getSlackWebhookSet() : invoke<boolean>("get_slack_webhook_set"),
   sendSlackTest: () => isMock ? mockApi.sendSlackTest() : invoke<void>("send_slack_test"),

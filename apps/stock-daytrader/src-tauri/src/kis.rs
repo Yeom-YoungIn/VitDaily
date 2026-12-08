@@ -158,7 +158,7 @@ impl KisClient {
     }
 
     /// 업종 분봉조회(실전 도메인 전용). 이 클라이언트의 키로 부르고 이벤트는 `events_dir`에 남긴다.
-    async fn real_index_minute_bars(&self, events_dir: &Path) -> anyhow::Result<Vec<Bar>> {
+    pub(crate) async fn real_index_minute_bars(&self, events_dir: &Path) -> anyhow::Result<Vec<Bar>> {
         let today = now_kst().date_naive();
         let q = [
             ("FID_COND_MRKT_DIV_CODE", "U".to_string()),
@@ -196,9 +196,6 @@ impl KisClient {
         }
     }
 
-    pub(crate) fn mode(&self) -> TradingMode {
-        self.mode
-    }
 
     pub(crate) fn account(&self) -> (String, String) {
         let (cano, prdt) = self.account_no.split_once('-').expect("validated in new");
@@ -530,7 +527,7 @@ fn parse_response(status: reqwest::StatusCode, text: &str, tr_id: &str) -> anyho
 }
 
 /// 토큰 파일은 비밀이므로 0600으로 만든다.
-fn write_secret_json<T: Serialize>(path: &Path, v: &T) -> anyhow::Result<()> {
+pub(crate) fn write_secret_json<T: Serialize>(path: &Path, v: &T) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -625,6 +622,7 @@ fn parse_balance(pages: &[Value]) -> anyhow::Result<Balance> {
         cash_krw: num(summary, "dnca_tot_amt")?,
         total_eval_krw: num(summary, "tot_evlu_amt")?,
         fx_krw: None,
+        engine_only: false,
     })
 }
 
