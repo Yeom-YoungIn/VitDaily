@@ -51,12 +51,32 @@
   font-variant-numeric: tabular-nums;
 }
 .dashboard-chart text { fill: currentColor; font-size: 10px; }
-.dashboard-daily-chart { margin-block-start: 32px; }
+.daily-chart-wrap { margin-block-start: 32px; }
 .dashboard-hourly-chart { margin-block-start: 1px; }
 .chart-line { stroke: var(--line); vector-effect: non-scaling-stroke; }
 .chart-zero { stroke: var(--chart-zero); vector-effect: non-scaling-stroke; }
 .chart-gain { fill: var(--chart-gain); }
 .chart-loss { fill: var(--chart-loss); }
+.chart-hover { fill: var(--hover); }
+.chart-hit { fill: transparent; }
+.daily-chart-wrap { position: relative; }
+.chart-tooltip {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: 0 4px 12px rgb(0 0 0 / .12);
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}
+.chart-tooltip span { color: var(--secondary); }
+.chart-tooltip strong { font-size: 14px; }
 
 .plan-progress-count { color: var(--primary-text); font-size: 13px; flex: none; }
 .plan-progress {
@@ -165,7 +185,7 @@
 @media (max-width: 720px) {
   .dashboard-panels { grid-template-columns: minmax(0, 1fr); grid-template-areas: "minute" "holdings" "plan" "pnl" "today" "recent"; }
   .dashboard-card-heading { gap: 5px; }
-  .dashboard-daily-chart { margin-block-start: 22px; }
+  .daily-chart-wrap { margin-block-start: 22px; }
   .dashboard-daily-chart text { font-size: 17px; }
   .dashboard-hourly-chart text { font-size: 11px; }
   .dashboard-pnl-total { font-size: 27px; }
