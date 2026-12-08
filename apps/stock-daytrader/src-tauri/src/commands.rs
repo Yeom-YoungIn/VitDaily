@@ -528,6 +528,11 @@ fn save_settings_at(dir: &Path, mut settings: Settings, kr_live_running: bool) -
     if !(settings.us.limit_offset_pct > 0.0 && settings.us.limit_offset_pct < 100.0) {
         return Err("미장 지정가 여유는 0 초과 100 미만이어야 합니다".into());
     }
+    for pct in [settings.kr_limit_offset_pct, settings.kr_limit_offset_leverage_pct] {
+        if !(pct > 0.0 && pct < 30.0) {
+            return Err("국장 지정가 여유는 0 초과 30 미만이어야 합니다".into());
+        }
+    }
     if !(settings.us.monthly_base_usd.is_finite() && settings.us.monthly_base_usd >= 0.0) {
         return Err("미장 월 손실 기준 금액은 0 이상이어야 합니다".into());
     }
@@ -605,6 +610,9 @@ fn save_keeping_enabled(dir: &Path, mut settings: Settings, kr_live_running: boo
             anyhow::bail!("국장 실전 엔진을 끈 뒤 증권사를 바꾸세요. 바꾸기 전 증권사에 남은 보유분은 직접 정리해야 합니다");
         }
         set_toss_ledger_aside(dir, Market::Kr)?;
+    }
+    if cur.kr_live_order != settings.kr_live_order && (cur.engines.live.enabled || kr_live_running) {
+        anyhow::bail!("국장 실전 엔진을 끈 뒤 매수 주문 방식을 바꾸세요");
     }
     // 미장 월 평가액은 기준 금액 + 이번 달 손익이라, 기준 금액을 바꾸면 월 기준도 그 시점으로 다시 잡는다.
     if cur.us.monthly_base_usd != settings.us.monthly_base_usd {
@@ -834,6 +842,22 @@ mod tests {
         assert!(save_settings_at(dir.path(), s.clone(), true).is_err(), "꺼짐으로 저장됐어도 아직 정리 중이면 바꾸지 못한다");
         save_settings_at(dir.path(), s, false).unwrap();
         assert_eq!(config::load_settings(dir.path()).unwrap().kr_live_broker, config::BrokerKind::Toss);
+    }
+
+    #[test]
+    fn kr_live_order_changes_only_while_engine_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        s.engines.live.enabled = true;
+        config::save_settings(dir.path(), &s).unwrap();
+        s.kr_live_order = config::OrderKind::Limit;
+        let error = save_settings_at(dir.path(), s.clone(), false).unwrap_err();
+        assert!(error.contains("국장 실전 엔진을 끈 뒤"), "{error}");
+        let mut cur = config::load_settings(dir.path()).unwrap();
+        cur.engines.live.enabled = false;
+        config::save_settings(dir.path(), &cur).unwrap();
+        save_settings_at(dir.path(), s, false).unwrap();
+        assert_eq!(config::load_settings(dir.path()).unwrap().kr_live_order, config::OrderKind::Limit);
     }
 
     #[test]

@@ -1152,7 +1152,13 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     async fn execute(&mut self, actions: Vec<Action>) {
         for a in actions {
             let res = match &a {
-                Action::Buy { code, qty } => self.broker.market_buy(code, *qty).await,
+                Action::Buy { code, qty } => match self.settings.buy_limit_offset(code) {
+                    Some(offset) => match self.broker.last_price(code).await.and_then(|p| config::kr_limit_price(p, offset)) {
+                        Ok(price) => self.broker.limit_buy(code, *qty, price).await,
+                        Err(e) => Err(Rejected(format!("지정가를 정하지 못해 주문하지 않음: {e:#}")).into()),
+                    },
+                    None => self.broker.market_buy(code, *qty).await,
+                },
                 Action::Sell { code, qty, .. } => self.broker.market_sell(code, *qty).await,
             };
             match res {
@@ -2175,6 +2181,16 @@ mod tests {
             "매도 체결 · KODEX 레버리지(122630) · 100주 · 10,000원".to_string(),
             format!("매도 완료 · KODEX 레버리지(122630) · 손익 -{fee}원"),
         ]);
+    }
+
+    #[test]
+    fn kr_live_limit_order_buys_at_limit_and_sells_at_market() {
+        let mut day = Day::new();
+        (day.settings.mode, day.settings.kr_live_order) = (TradingMode::Live, config::OrderKind::Limit);
+        day.run();
+        // 10,000원 × 1.005(레버리지 여유) = 10,050원, 10원 단위
+        let calls: Vec<String> = day.calls().into_iter().filter(|c| c.starts_with("limit:") || c.starts_with("buy:") || c.starts_with("sell:")).collect();
+        assert_eq!(calls, ["limit:122630@10050", "sell:122630"]);
     }
 
     #[test]

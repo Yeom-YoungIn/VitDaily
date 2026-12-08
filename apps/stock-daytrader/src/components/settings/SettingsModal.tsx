@@ -20,6 +20,9 @@ const blankToss = { id: "", secret: "", account: "" };
 const engineModes = (market: Market) => market === "Us" ? (["Live"] as const) : modes;
 const tabs = [["basic", "기본 설정"], ["slack", "Slack"], ["keys", "API 키"]] as const;
 const brokerLabel = { Kis: "한국투자증권", Toss: "토스증권" };
+const orderLabel = { Market: "시장가", Limit: "지정가" };
+/** 시장가는 증권사가 상한가 기준으로 주문가능금액을 묶는다. KRX는 2배 레버리지 ETF 가격제한폭을 60%로 안내한다. */
+const marketReservePct = { normal: 30, leverage: 60 };
 const themes: [ThemePref, string][] = [["light", "라이트"], ["dark", "다크"], ["system", "시스템"]];
 const mappingFields = [["up", "상승"], ["down", "하락"], ["sideways", "횡보"]] as const;
 const riskFields = [
@@ -54,6 +57,11 @@ function outsideSession(settings: Settings, market: Market) {
   return day === 0 || day === 6 || time < open || time >= close;
 }
 
+/** 백엔드(save_keeping_enabled)와 같이 켜짐 설정이거나 시작·실행·정리 중이면 국장 실전 증권사·주문 방식을 못 바꾼다. 꺼진 연결 실패는 허용. */
+function krLiveLocked(engine: EngineInfo | undefined) {
+  return !engine || engine.enabled || (typeof engine.status === "string" && engine.status !== "Off");
+}
+
 function engineSettings(settings: Settings, market: Market) {
   return market === "Us" ? settings.us.engines : settings.engines;
 }
@@ -75,6 +83,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
   const [slackSet, setSlackSet] = useState<boolean | null>(null);
   const [confirm, setConfirm] = useState<Action | null>(null);
   const [pendingBroker, setPendingBroker] = useState<Settings["kr_live_broker"] | null>(null);
+  const [pendingOrder, setPendingOrder] = useState<Settings["kr_live_order"] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -182,20 +191,21 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
     }
   }
 
-  /** 기본 설정 탭에서 저장 안 한 편집이 같이 저장되지 않게 저장된 설정을 다시 읽어 증권사만 바꾼다. */
-  async function saveBroker(broker: Settings["kr_live_broker"]) {
+  /** 기본 설정 탭에서 저장 안 한 편집이 같이 저장되지 않게 저장된 설정을 다시 읽어 이 값만 바꾼다. */
+  async function saveKrLive(patch: Pick<Settings, "kr_live_broker"> | Pick<Settings, "kr_live_order">, done: string) {
     setBusy(true);
     setNote(null);
     setError(null);
     try {
       const saved = await api.getSettings();
-      await api.saveSettings({ ...saved, kr_live_broker: broker });
-      setSettings((current) => current && { ...current, kr_live_broker: broker });
-      setNote(`국장 실전 증권사를 ${brokerLabel[broker]}(으)로 바꿨습니다.`);
+      await api.saveSettings({ ...saved, ...patch });
+      setSettings((current) => current && { ...current, ...patch });
+      setNote(done);
     } catch (cause) {
       setError(errorText(cause));
     } finally {
       setPendingBroker(null);
+      setPendingOrder(null);
       setBusy(false);
       onChanged();
     }
@@ -400,9 +410,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                     {engine && <Badge tone={engine.has_keys ? "success" : "muted"}>{engine.has_keys ? "키 등록됨" : "키 미등록"}</Badge>}
                   </div>
                   {switchable && settings ? (
-                    <select className="field" aria-label="국장 실전 증권사" value={settings.kr_live_broker}
-                      // 백엔드(save_keeping_enabled)와 같이 켜짐 설정이거나 시작·실행·정리 중이면 막는다. 꺼진 연결 실패는 허용.
-                      disabled={busy || !engine || engine.enabled || (typeof engine.status === "string" && engine.status !== "Off")}
+                    <select className="field" aria-label="국장 실전 증권사" value={settings.kr_live_broker} disabled={busy || krLiveLocked(engine)}
                       onChange={(event) => setPendingBroker(event.target.value as Settings["kr_live_broker"])}>
                       {Object.entries(brokerLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                     </select>
@@ -410,6 +418,16 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                 </div>
               );
             }))}
+            {settings && (
+              <div className="engine-row">
+                <div className="engine-name"><b>국장 실전 매수 주문</b></div>
+                <select className="field" aria-label="국장 실전 매수 주문 방식" value={settings.kr_live_order}
+                  disabled={busy || krLiveLocked(engines.find((item) => item.market === "Kr" && item.mode === "Live"))}
+                  onChange={(event) => setPendingOrder(event.target.value as Settings["kr_live_order"])}>
+                  {Object.entries(orderLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </div>
+            )}
           </section>
           <form onSubmit={saveCredentials} className="settings-section">
             <h3>한국투자증권 API 키</h3>
@@ -498,11 +516,45 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
           <p className="confirm-detail">국장 실전 증권사를 {brokerLabel[pendingBroker]}(으)로 바꿉니다. 바꾸기 전 증권사에 남은 보유분은 직접 정리해야 합니다.</p>
           <div className="modal-actions">
             <Button disabled={busy} onClick={() => setPendingBroker(null)}>취소</Button>
-            <Button variant="primary" disabled={busy} onClick={() => void saveBroker(pendingBroker)}>증권사 바꾸기</Button>
+            <Button variant="primary" disabled={busy} onClick={() => void saveKrLive({ kr_live_broker: pendingBroker }, `국장 실전 증권사를 ${brokerLabel[pendingBroker]}(으)로 바꿨습니다.`)}>증권사 바꾸기</Button>
+          </div>
+        </Modal>
+      )}
+      {pendingOrder && settings && (
+        <Modal title="국장 실전 매수 주문 방식 바꾸기" onClose={() => setPendingOrder(null)} busy={busy}>
+          <OrderChangeDetail order={pendingOrder} settings={settings} />
+          <div className="modal-actions">
+            <Button disabled={busy} onClick={() => setPendingOrder(null)}>취소</Button>
+            <Button variant="primary" disabled={busy} onClick={() => void saveKrLive({ kr_live_order: pendingOrder }, `국장 실전 매수 주문을 ${orderLabel[pendingOrder]}(으)로 바꿨습니다. 다음에 엔진을 켤 때부터 적용됩니다.`)}>변경 완료</Button>
           </div>
         </Modal>
       )}
     </>
+  );
+}
+
+/** 하루 투입금 외에 계좌에 더 넣어 둘 금액. 매도는 항상 시장가다. */
+function OrderChangeDetail({ order, settings }: { order: Settings["kr_live_order"]; settings: Settings }) {
+  const budget = settings.engines.live.daily_budget_krw;
+  const won = marketFormat("Kr").money;
+  const [normal, leverage] = order === "Market"
+    ? [marketReservePct.normal, marketReservePct.leverage]
+    : [settings.kr_limit_offset_pct, settings.kr_limit_offset_leverage_pct];
+  const row = (label: string, pct: number) => {
+    const extra = Math.ceil(budget * pct / 100);
+    return <li>{label}: {pct}% 더, 약 {won(extra)} (계좌에 총 {won(budget + extra)})</li>;
+  };
+  return (
+    <div className="confirm-detail">
+      <p>국장 실전 매수를 {orderLabel[order]}(으)로 냅니다. 매도는 계속 시장가입니다. 하루 투입금 {won(budget)} 기준으로 계좌에 이만큼 더 있어야 합니다.</p>
+      <ul>
+        {row("일반 종목", normal)}
+        {row(order === "Market" ? "레버리지 종목(최대)" : "레버리지 종목", leverage)}
+      </ul>
+      <p>{order === "Market"
+        ? "시장가는 증권사가 상한가 기준으로 주문가능금액을 묶습니다. 레버리지는 거래소 안내상 가격제한폭이 60%라 최대치로 안내합니다."
+        : "지정가는 현재가에 위 여유를 얹어 호가 단위로 올린 가격으로 내고, 체결은 그보다 싼 매도호가에 됩니다. 가격이 급히 오르면 체결되지 않고 취소될 수 있습니다. 레버리지는 이름에 '레버리지'·'2X'가 들어간 종목입니다."}</p>
+    </div>
   );
 }
 

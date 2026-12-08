@@ -28,6 +28,15 @@ pub enum BrokerKind {
     Toss,
 }
 
+/// 국장 실전 매수 주문 방식. 매도는 항상 시장가다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrderKind {
+    #[default]
+    Market,
+    /// 현재가에 여유(%)를 얹은 지정가. 시장가는 증권사가 상한가 기준으로 주문가능금액을 묶는다.
+    Limit,
+}
+
 impl Market {
     /// 그 시장에 있는 엔진인지. 미장은 토스 실전만 있다(토스에는 모의투자가 없다).
     pub fn has_engine(self, mode: TradingMode) -> bool {
@@ -216,6 +225,15 @@ pub struct Settings {
     /// 국장 실전 엔진 증권사. 엔진이 꺼져 있을 때만 바꿀 수 있다.
     #[serde(default)]
     pub kr_live_broker: BrokerKind,
+    /// 국장 실전 매수 주문 방식. 엔진이 꺼져 있을 때만 바꿀 수 있다.
+    #[serde(default)]
+    pub kr_live_order: OrderKind,
+    /// 지정가 매수 여유(%). 일반 종목
+    #[serde(default = "default_kr_limit_offset_pct")]
+    pub kr_limit_offset_pct: f64,
+    /// 지정가 매수 여유(%). 종목 이름에 "레버리지"·"2X"가 들어간 종목
+    #[serde(default = "default_kr_limit_offset_leverage_pct")]
+    pub kr_limit_offset_leverage_pct: f64,
     /// 런타임·화면이 쓰는 시장(`for_market`이 정한다). 저장하지 않는다.
     #[serde(skip)]
     pub market: Market,
@@ -290,6 +308,19 @@ impl Settings {
         s
     }
 
+    /// 이 엔진이 `code`를 지정가로 살 때의 여유(%). 시장가로 사면 None.
+    pub fn buy_limit_offset(&self, code: &str) -> Option<f64> {
+        if (self.market, self.mode, self.kr_live_order) != (Market::Kr, TradingMode::Live, OrderKind::Limit) {
+            return None;
+        }
+        let m = &self.mapping;
+        let leverage = [&m.up, &m.down, &m.sideways]
+            .into_iter()
+            .find(|i| i.code == code)
+            .is_some_and(|i| i.name.contains("레버리지") || i.name.to_uppercase().contains("2X"));
+        Some(if leverage { self.kr_limit_offset_leverage_pct } else { self.kr_limit_offset_pct })
+    }
+
     pub fn engines_mut(&mut self, market: Market) -> &mut Engines {
         match market {
             Market::Kr => &mut self.engines,
@@ -324,6 +355,14 @@ fn default_kis_min_interval_ms() -> u64 {
 
 fn default_kis_rate_limit_backoff_ms() -> u64 {
     1500
+}
+
+fn default_kr_limit_offset_pct() -> f64 {
+    0.3
+}
+
+fn default_kr_limit_offset_leverage_pct() -> f64 {
+    0.5
 }
 
 fn default_three() -> u32 {
@@ -401,6 +440,9 @@ impl Default for Settings {
             backfill_pages_per_tick: default_backfill_pages_per_tick(),
             us: UsSettings::default(),
             kr_live_broker: BrokerKind::Kis,
+            kr_live_order: OrderKind::Market,
+            kr_limit_offset_pct: default_kr_limit_offset_pct(),
+            kr_limit_offset_leverage_pct: default_kr_limit_offset_leverage_pct(),
             market: Market::Kr,
         }
     }
@@ -421,6 +463,26 @@ pub struct RuntimeState {
     pub halted: bool,
     pub monthly_baseline: Option<MonthlyBaseline>,
     pub stopped_on: Option<NaiveDate>,
+}
+
+/// 국장 지정가 매수 가격(원). 현재가에 `offset_pct`를 얹어 호가 단위로 올린다.
+pub fn kr_limit_price(last: f64, offset_pct: f64) -> anyhow::Result<u64> {
+    if !(last.is_finite() && last > 0.0) {
+        anyhow::bail!("현재가가 올바르지 않아 지정가를 정하지 못함: {last}");
+    }
+    let target = last * (1.0 + offset_pct / 100.0);
+    // 주식 호가 단위. ETF 호가 단위(1·5원)의 배수라 ETF에도 유효하다.
+    let tick: u64 = match target {
+        t if t < 2_000.0 => 1,
+        t if t < 5_000.0 => 5,
+        t if t < 20_000.0 => 10,
+        t if t < 50_000.0 => 50,
+        t if t < 200_000.0 => 100,
+        t if t < 500_000.0 => 500,
+        _ => 1_000,
+    };
+    // 1e-6원 여유: 10,000 × 1.005 가 10,049.999… 로 계산돼도 10,050 에 머문다.
+    Ok(((target - 1e-6) / tick as f64).ceil() as u64 * tick)
 }
 
 pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
@@ -475,6 +537,22 @@ pub fn save_state(dir: &Path, s: &RuntimeState) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kr_limit_price_rounds_up_to_tick() {
+        // 82,000 × 1.003 = 82,246 → 50,000~200,000원 구간 100원 단위로 올림
+        assert_eq!(kr_limit_price(82_000.0, 0.3).unwrap(), 82_300);
+        assert!(kr_limit_price(f64::NAN, 0.3).is_err());
+    }
+
+    #[test]
+    fn buy_limit_offset_is_for_kr_live_limit_by_instrument_name() {
+        let mut s = Settings { mode: TradingMode::Live, kr_live_order: OrderKind::Limit, ..Settings::default() }.for_engine(Market::Kr, TradingMode::Live);
+        s.mode = TradingMode::Live;
+        assert_eq!((s.buy_limit_offset("122630"), s.buy_limit_offset("069500")), (Some(0.5), Some(0.3)));
+        s.kr_live_order = OrderKind::Market;
+        assert_eq!(s.buy_limit_offset("122630"), None);
+    }
 
     #[test]
     fn settings_without_midday_fields_load_defaults() {

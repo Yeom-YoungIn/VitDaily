@@ -166,6 +166,9 @@ Orca 일정은 한국 시간으로 넣는다. **미국 서머타임이 바뀌는
 | `us.limit_offset_pct` | `0.3` | 즉시 체결용 지정가 여유(%) |
 | `us.monthly_base_usd` | `0` | 미장 월 손실 한도 기준 금액(달러). 0이면 거래하지 않는다 |
 | `kr_live_broker` | `"Kis"` | 국장 실전 증권사(`Kis` 또는 `Toss`). 국장 실전 엔진이 꺼져 있을 때만 바꿀 수 있다 |
+| `kr_live_order` | `"Market"` | 국장 실전 매수 주문 방식(`Market` 또는 `Limit`). 매도는 항상 시장가. 국장 실전 엔진이 꺼져 있을 때만 바꿀 수 있다 |
+| `kr_limit_offset_pct` | `0.3` | 국장 지정가 매수 여유(%). 현재가에 얹어 호가 단위로 올린다 |
+| `kr_limit_offset_leverage_pct` | `0.5` | 종목 이름에 "레버리지"·"2X"가 들어간 종목의 지정가 매수 여유(%) |
 | `us.toss_rate_limit_retries` | `3` | 토스 호출 한도 초과(429) 재시도 횟수(토스를 고른 국장 실전도 같은 값) |
 | `us.toss_rate_limit_backoff_ms` | `1000` | 429 응답에 `Retry-After`가 없을 때 재시도 전 대기(ms) |
 
