@@ -19,7 +19,7 @@
 .confirm-detail { color: var(--secondary); overflow-wrap: anywhere; }
 .settings-modal { width: min(610px, calc(100% - 24px)); }
 .settings-example { display: inline-block; margin-block-end: 8px; font-size: 12px; }
-.settings-content { display: grid; gap: 14px; }
+.settings-content, .settings-panel { display: grid; gap: 14px; }
 .settings-section { display: grid; gap: 10px; padding-block-end: 16px; }
 .settings-section + .settings-section { border-top: 1px solid var(--line); padding-block-start: 16px; }
 .settings-section h3 { font-size: 18px; font-weight: 750; }
@@ -38,3 +38,4 @@
   .settings-fields { grid-template-columns: minmax(0, 1fr); }
 }
 .settings-section > .mode-tabs { justify-self: start; grid-template-columns: repeat(3, 1fr); }
+.settings-content > .mode-tabs { grid-template-columns: repeat(3, 1fr); }

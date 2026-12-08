@@ -352,7 +352,8 @@ impl KisClient {
         .await
     }
 
-    async fn order(&self, side: Side, code: &str, qty: u64) -> anyhow::Result<String> {
+    /// `price`가 있으면 지정가(00), 없으면 시장가(01)
+    async fn order(&self, side: Side, code: &str, qty: u64, price: Option<u64>) -> anyhow::Result<String> {
         let (cano, prdt) = self.account();
         let (tr, sll_type) = match side {
             Side::Sell => (self.tr("TTTC0011U", "VTTC0011U"), "01"),
@@ -360,7 +361,7 @@ impl KisClient {
         };
         let body = json!({
             "CANO": cano, "ACNT_PRDT_CD": prdt, "PDNO": code,
-            "ORD_DVSN": "01", "ORD_QTY": qty.to_string(), "ORD_UNPR": "0",
+            "ORD_DVSN": if price.is_some() { "00" } else { "01" }, "ORD_QTY": qty.to_string(), "ORD_UNPR": price.unwrap_or(0).to_string(),
             "EXCG_ID_DVSN_CD": "KRX", "SLL_TYPE": sll_type,
         });
         let id = parse_order(&self.post("/uapi/domestic-stock/v1/trading/order-cash", tr, body).await?)?;
@@ -432,11 +433,15 @@ impl Broker for KisClient {
     }
 
     async fn market_buy(&self, code: &str, qty: u64) -> anyhow::Result<String> {
-        self.order(Side::Buy, code, qty).await
+        self.order(Side::Buy, code, qty, None).await
+    }
+
+    async fn limit_buy(&self, code: &str, qty: u64, price: u64) -> anyhow::Result<String> {
+        self.order(Side::Buy, code, qty, Some(price)).await
     }
 
     async fn market_sell(&self, code: &str, qty: u64) -> anyhow::Result<String> {
-        self.order(Side::Sell, code, qty).await
+        self.order(Side::Sell, code, qty, None).await
     }
 
     async fn cancel_order(&self, order_id: &str) -> anyhow::Result<()> {

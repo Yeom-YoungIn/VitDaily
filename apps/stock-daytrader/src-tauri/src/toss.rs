@@ -503,10 +503,12 @@ impl TossClient {
 
     /// 보내기 전에 장부에 적어 두고, 결과를 모르면 같은 멱등키로 한 번 다시 보내 앞 주문의 번호를 받는다.
     /// 그래도 모르면 번호 없이 장부에 남겨 다음 동기화 때 주문 목록에서 찾는다.
-    async fn order(&self, side: Side, code: &str, qty: u64) -> anyhow::Result<String> {
-        let price = match self.style {
-            OrderStyle::Limit(offset) => limit_price(side, self.price(code).await?, offset)?,
-            OrderStyle::Market => String::new(),
+    /// `limit`이 있으면 그 가격의 지정가, 없으면 `style`대로 낸다.
+    async fn order(&self, side: Side, code: &str, qty: u64, limit: Option<String>) -> anyhow::Result<String> {
+        let price = match (limit, self.style) {
+            (Some(p), _) => p,
+            (None, OrderStyle::Limit(offset)) => limit_price(side, self.price(code).await?, offset)?,
+            (None, OrderStyle::Market) => String::new(),
         };
         let now = self.market.now();
         let client_order_id = format!("sd-{}", chrono::Utc::now().timestamp_micros());
@@ -687,11 +689,15 @@ impl Broker for TossClient {
     }
 
     async fn market_buy(&self, code: &str, qty: u64) -> anyhow::Result<String> {
-        self.order(Side::Buy, code, qty).await
+        self.order(Side::Buy, code, qty, None).await
+    }
+
+    async fn limit_buy(&self, code: &str, qty: u64, price: u64) -> anyhow::Result<String> {
+        self.order(Side::Buy, code, qty, Some(price.to_string())).await
     }
 
     async fn market_sell(&self, code: &str, qty: u64) -> anyhow::Result<String> {
-        self.order(Side::Sell, code, qty).await
+        self.order(Side::Sell, code, qty, None).await
     }
 
     async fn cancel_order(&self, order_id: &str) -> anyhow::Result<()> {

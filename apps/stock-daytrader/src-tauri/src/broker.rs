@@ -81,6 +81,10 @@ pub trait Broker: Send + Sync {
     /// 즉시 체결을 노리는 주문(국장 시장가, 미장은 시장가가 없어 현재가에 여유를 둔 지정가). 주문번호를 돌려준다
     fn market_buy(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
     fn market_sell(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
+    /// 국장 지정가 매수(원). 주문번호를 돌려준다
+    fn limit_buy(&self, _code: &str, _qty: u64, _price: u64) -> impl Future<Output = anyhow::Result<String>> + Send {
+        async { anyhow::bail!("이 증권사는 지정가 매수를 지원하지 않습니다") }
+    }
     /// 미체결 잔량 취소
     fn cancel_order(&self, order_id: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
     fn balance(&self) -> impl Future<Output = anyhow::Result<Balance>> + Send;
@@ -127,6 +131,9 @@ impl<B: Broker> Broker for std::sync::Arc<B> {
     }
     fn market_sell(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send {
         (**self).market_sell(code, qty)
+    }
+    fn limit_buy(&self, code: &str, qty: u64, price: u64) -> impl Future<Output = anyhow::Result<String>> + Send {
+        (**self).limit_buy(code, qty, price)
     }
     fn cancel_order(&self, order_id: &str) -> impl Future<Output = anyhow::Result<()>> + Send {
         (**self).cancel_order(order_id)
@@ -284,6 +291,13 @@ pub(crate) mod fake {
             if self.unknown_next_buys.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
                 anyhow::bail!("injected timeout");
             }
+            if let Some(msg) = self.reject_buys_with.lock().unwrap().clone() {
+                return Err(Rejected(msg).into());
+            }
+            self.fill(Side::Buy, code, qty)
+        }
+        async fn limit_buy(&self, code: &str, qty: u64, price: u64) -> anyhow::Result<String> {
+            self.calls.lock().unwrap().push(format!("limit:{code}@{price}"));
             if let Some(msg) = self.reject_buys_with.lock().unwrap().clone() {
                 return Err(Rejected(msg).into());
             }

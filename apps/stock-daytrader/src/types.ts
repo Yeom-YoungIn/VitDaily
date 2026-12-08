@@ -163,6 +163,12 @@ export interface Settings {
   times: { day_close: string; [key: string]: string };
   /** 국장 실전 증권사. 엔진이 꺼져 있을 때만 바꿀 수 있다 */
   kr_live_broker: "Kis" | "Toss";
+  /** 국장 실전 매수 주문 방식(매도는 항상 시장가). 엔진이 꺼져 있을 때만 바꿀 수 있다 */
+  kr_live_order: "Market" | "Limit";
+  /** 지정가 매수 여유(%). 일반 종목 */
+  kr_limit_offset_pct: number;
+  /** 지정가 매수 여유(%). 이름에 "레버리지"·"2X"가 들어간 종목 */
+  kr_limit_offset_leverage_pct: number;
   vote: { window_days: number; top_k: number; min_share: number; use_confidence: boolean };
   [rest: string]: unknown;
 }
