@@ -588,6 +588,15 @@ fn normalize_mapping_codes(settings: &mut Settings) -> Result<(), String> {
     Ok(())
 }
 
+/// 이전 증권사·계좌의 토스 장부가 남으면 나중에 직접 보유분을 엔진 보유로 보고 팔 수 있어 치워 둔다.
+fn set_toss_ledger_aside(root: &Path, market: Market) -> std::io::Result<()> {
+    let ledger = crate::storage::engine_dir_in(root, market, TradingMode::Live).join("toss_ledger.json");
+    if ledger.exists() {
+        std::fs::rename(&ledger, ledger.with_file_name("toss_ledger.before-switch.json"))?;
+    }
+    Ok(())
+}
+
 /// 엔진 켜기·끄기는 `set_engine_enabled`만 바꾼다. 화면이 들고 있던 오래된 값으로 덮지 않는다.
 fn save_keeping_enabled(dir: &Path, mut settings: Settings, kr_live_running: bool) -> anyhow::Result<()> {
     let cur = config::load_settings(dir)?;
@@ -595,11 +604,7 @@ fn save_keeping_enabled(dir: &Path, mut settings: Settings, kr_live_running: boo
         if cur.engines.live.enabled || kr_live_running {
             anyhow::bail!("국장 실전 엔진을 끈 뒤 증권사를 바꾸세요. 바꾸기 전 증권사에 남은 보유분은 직접 정리해야 합니다");
         }
-        // 이전 토스 장부가 남으면 나중에 토스로 돌아왔을 때 직접 보유분을 이월로 팔 수 있어 치워 둔다.
-        let ledger = crate::storage::engine_dir_in(dir, Market::Kr, TradingMode::Live).join("toss_ledger.json");
-        if ledger.exists() {
-            std::fs::rename(&ledger, ledger.with_file_name("toss_ledger.before-switch.json"))?;
-        }
+        set_toss_ledger_aside(dir, Market::Kr)?;
     }
     // 미장 월 평가액은 기준 금액 + 이번 달 손익이라, 기준 금액을 바꾸면 월 기준도 그 시점으로 다시 잡는다.
     if cur.us.monthly_base_usd != settings.us.monthly_base_usd {
@@ -654,7 +659,13 @@ fn store_toss_credentials(store: &dyn KeyStore, root: &Path, client_id: &str, cl
         return Err("토스 계좌번호는 숫자와 하이픈(-)으로 입력하세요".into());
     }
     let bundle = crate::toss::TossCredentials { client_id: client_id.trim().into(), client_secret: client_secret.trim().into(), account_no: account_no.trim().into() };
+    let prev = crate::toss::load_credentials(store).ok().flatten();
     crate::toss::save_credentials(store, &bundle).map_err(|e| format!("키체인 저장 실패(토스): {e:#}"))?;
+    if prev.is_some_and(|p| p.account_no != bundle.account_no) {
+        for market in [Market::Kr, Market::Us] {
+            set_toss_ledger_aside(root, market).map_err(|e| format!("키는 저장했지만 이전 계좌 장부를 치우지 못했습니다(toss_ledger.json): {e}"))?;
+        }
+    }
     match std::fs::remove_file(crate::toss::token_path(root)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("키는 저장했지만 예전 토큰을 지우지 못했습니다(toss_token.json): {e}")),
         _ => Ok(()),
@@ -877,22 +888,42 @@ mod tests {
         assert!(validate_times(&bad).is_err(), "읽을 수 없는 시각은 거부");
     }
 
+    struct Mem(std::cell::RefCell<std::collections::HashMap<String, String>>);
+    impl KeyStore for Mem {
+        fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+            Ok(self.0.borrow().get(key).cloned())
+        }
+        fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
+            self.0.borrow_mut().insert(key.into(), value.into());
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> anyhow::Result<()> {
+            self.0.borrow_mut().remove(key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn new_toss_account_sets_toss_ledgers_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Mem(Default::default());
+        let ledgers = [Market::Kr, Market::Us].map(|m| crate::storage::engine_dir_in(dir.path(), m, TradingMode::Live).join("toss_ledger.json"));
+        assert_eq!(store_toss_credentials(&store, dir.path(), "id", "secret", "111-22"), Ok(()));
+        for l in &ledgers {
+            std::fs::create_dir_all(l.parent().unwrap()).unwrap();
+            std::fs::write(l, "{}").unwrap();
+        }
+        assert_eq!(store_toss_credentials(&store, dir.path(), "id2", "secret2", "111-22"), Ok(()));
+        assert!(ledgers.iter().all(|l| l.exists()), "같은 계좌면 장부를 둔다");
+        assert_eq!(store_toss_credentials(&store, dir.path(), "id2", "secret2", "333-44"), Ok(()));
+        for l in &ledgers {
+            assert!(!l.exists(), "다른 계좌의 장부로 직접 보유분을 팔지 않게 치운다");
+            assert!(l.with_file_name("toss_ledger.before-switch.json").exists());
+        }
+    }
+
     #[test]
     fn new_credentials_clear_cached_token() {
-        struct Mem(std::cell::RefCell<std::collections::HashMap<String, String>>);
-        impl KeyStore for Mem {
-            fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
-                Ok(self.0.borrow().get(key).cloned())
-            }
-            fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
-                self.0.borrow_mut().insert(key.into(), value.into());
-                Ok(())
-            }
-            fn delete(&self, key: &str) -> anyhow::Result<()> {
-                self.0.borrow_mut().remove(key);
-                Ok(())
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
         let store = Mem(Default::default());
         std::fs::write(dir.path().join("kis_token.json"), "{}").unwrap();

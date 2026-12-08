@@ -78,7 +78,8 @@ pub(crate) fn parse_body(status: u16, text: &str) -> anyhow::Result<Value> {
     let err = serde_json::from_str::<Value>(text).ok().map(|v| v["error"].clone()).filter(Value::is_object);
     let Some(err) = err else { bail!("HTTP {status}") };
     let why = format!("{}: {}", err["code"].as_str().unwrap_or("?"), err["message"].as_str().unwrap_or(""));
-    if (400..500).contains(&status) && status != 429 {
+    // 429 도 재시도를 다 쓴 뒤라 처리되지 않은 확실한 거부로 본다.
+    if (400..500).contains(&status) {
         return Err(Rejected(why).into());
     }
     bail!("HTTP {status} {why}")
@@ -216,9 +217,10 @@ pub(crate) struct Held {
     pub last: f64,
 }
 
-/// 결과 불명 주문 `u`와 종목·방향·수량·지정가가 같고 보낸 뒤(1분 여유) 접수된 주문 중 장부에 없는 가장 이른 주문번호
+/// 결과 불명 주문 `u`와 종목·방향·수량·지정가가 같고 보낸 앞뒤(1분 전~5분 뒤)에 접수된 주문 중 장부에 없는 가장 이른 주문번호
 pub(crate) fn match_unresolved(list: &Value, u: &OwnedOrder, known: &[String]) -> Option<String> {
-    let earliest = u.placed_at? - chrono::Duration::minutes(1);
+    // 5분: 재전송·429 대기를 다 거쳐도 그 안에 접수된다. 그 뒤 같은 조건 주문은 직접 주문으로 본다.
+    let (earliest, latest) = (u.placed_at? - chrono::Duration::minutes(1), u.placed_at? + chrono::Duration::minutes(5));
     // 시장가 주문은 보낸 가격이 없고 목록에서도 price 가 null 이다.
     let price: Option<f64> = if u.price.is_empty() { None } else { Some(u.price.parse().ok()?) };
     let side = match u.side {
@@ -235,7 +237,7 @@ pub(crate) fn match_unresolved(list: &Value, u: &OwnedOrder, known: &[String]) -
             None => o["price"].is_null(),
         })
         .filter_map(|o| Some((time_field(o, "orderedAt").ok()?, o["orderId"].as_str()?)))
-        .filter(|(at, id)| *at >= earliest && !known.iter().any(|k| k == id))
+        .filter(|(at, id)| *at >= earliest && *at <= latest && !known.iter().any(|k| k == id))
         .min_by_key(|(at, _)| *at)
         .map(|(_, id)| id.to_string())
 }
@@ -591,19 +593,22 @@ impl TossClient {
     async fn sync(&self, ledger: &mut Ledger) -> anyhow::Result<()> {
         let before = ledger.clone();
         let today = self.today();
-        let result = self.sync_orders(ledger, today).await;
-        for n in ledger.close_past(today) {
-            log::warn!("{n}");
-            crate::runtime::record_event(&self.dir, Level::Warn, "Broker API", &n, None);
+        let result = self.sync_orders(ledger).await;
+        // 조회가 중간에 실패하면 지난 주문의 마지막 체결을 못 읽었을 수 있어 닫지 않고 다음 동기화를 기다린다.
+        if result.is_ok() {
+            for n in ledger.close_past(today) {
+                log::warn!("{n}");
+                crate::runtime::record_event(&self.dir, Level::Warn, "Broker API", &n, None);
+            }
+            ledger.orders.retain(|o| !o.done || o.date >= today);
         }
-        ledger.orders.retain(|o| !o.done || o.date >= today);
         if *ledger != before {
             self.save(ledger)?;
         }
         result
     }
 
-    async fn sync_orders(&self, ledger: &mut Ledger, today: NaiveDate) -> anyhow::Result<()> {
+    async fn sync_orders(&self, ledger: &mut Ledger) -> anyhow::Result<()> {
         for i in 0..ledger.orders.len() {
             if ledger.orders[i].id.is_empty() {
                 let known: Vec<String> = ledger.orders.iter().map(|o| o.id.clone()).filter(|id| !id.is_empty()).collect();
@@ -619,13 +624,8 @@ impl TossClient {
             let id = o.id.clone();
             match self.call(Method::GET, &format!("/api/v1/orders/{id}"), &[], None, true).await.and_then(|v| parse_order_detail(&v)) {
                 Ok(s) => ledger.apply(&id, &s, self.market),
-                // 주문을 찾을 수 없는 등 확실한 거부는 다시 물어도 같으므로 추적을 멈춘다(계좌를 바꾼 경우 등).
-                Err(e) if e.downcast_ref::<Rejected>().is_some() && ledger.orders[i].date <= today => {
-                    let msg = format!("엔진 주문 {} {} 상세를 조회할 수 없어 장부 추적을 멈춥니다. 토스 앱에서 체결을 확인하세요", ledger.orders[i].code, id);
-                    log::warn!("{msg}");
-                    crate::runtime::record_event(&self.dir, Level::Warn, "Broker API", &msg, Some(format!("{e:#}")));
-                    ledger.orders[i].done = true;
-                }
+                // IP 차단 등 4xx 는 풀릴 수 있어 종결하지 않고 다른 주문만 계속 본다. 지난 주문은 close_past 가 닫는다.
+                Err(e) if e.downcast_ref::<Rejected>().is_some() => log::warn!("toss order {} {id} detail rejected, retry next sync: {e:#}", ledger.orders[i].code),
                 Err(e) => return Err(e.context("엔진 주문 체결 조회 실패")),
             }
         }
@@ -795,6 +795,8 @@ mod tests {
         assert!(r.0.contains("insufficient-buying-power"));
         let unknown = parse_body(500, r#"{"error": {"code": "internal-error", "message": "x"}}"#).unwrap_err();
         assert!(unknown.downcast_ref::<Rejected>().is_none(), "5xx는 결과 불명");
+        let limited = parse_body(429, r#"{"error": {"code": "rate-limit-exceeded", "message": "x"}}"#).unwrap_err();
+        assert!(limited.downcast_ref::<Rejected>().is_some(), "재시도를 다 쓴 429는 처리되지 않은 확실한 거부");
     }
 
     fn snap(filled: u64, amount: f64, done: bool) -> OrderSnapshot {
@@ -822,8 +824,10 @@ mod tests {
             listed("mine", "BUY", "5", "80.250", "2026-12-07T23:35:02+09:00"),
         ]}});
         assert_eq!(match_unresolved(&list, &u, &["known".to_string()]).as_deref(), Some("mine"));
-        let sell = OwnedOrder { side: Side::Sell, ..u };
+        let sell = OwnedOrder { side: Side::Sell, ..u.clone() };
         assert_eq!(match_unresolved(&list, &sell, &[]), None, "방향이 다르면 엔진 주문이 아니다");
+        let later = json!({"result": {"orders": [listed("manual-later", "BUY", "5", "80.25", "2026-12-08T01:35:00+09:00")]}});
+        assert_eq!(match_unresolved(&later, &u, &[]), None, "한참 뒤 들어온 같은 조건 주문은 직접 주문이다");
     }
 
     #[test]
