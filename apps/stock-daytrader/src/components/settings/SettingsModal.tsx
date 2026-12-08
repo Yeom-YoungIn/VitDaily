@@ -18,6 +18,8 @@ const blankCredentials = { key: "", secret: "", account: "" };
 const blankToss = { id: "", secret: "", account: "" };
 /** 미장은 토스 실전만 있다. */
 const engineModes = (market: Market) => market === "Us" ? (["Live"] as const) : modes;
+const tabs = [["basic", "기본 설정"], ["slack", "Slack"], ["keys", "API 키"]] as const;
+const brokerLabel = { Kis: "한국투자증권", Toss: "토스증권" };
 const themes: [ThemePref, string][] = [["light", "라이트"], ["dark", "다크"], ["system", "시스템"]];
 const mappingFields = [["up", "상승"], ["down", "하락"], ["sideways", "횡보"]] as const;
 const riskFields = [
@@ -72,9 +74,12 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
   const [webhook, setWebhook] = useState("");
   const [slackSet, setSlackSet] = useState<boolean | null>(null);
   const [confirm, setConfirm] = useState<Action | null>(null);
+  const [pendingBroker, setPendingBroker] = useState<Settings["kr_live_broker"] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [tab, setTab] = useState<typeof tabs[number][0]>("basic");
   const editEngineKey = modeKey[editMode];
   const mapping = settings && engineSettings(settings, market)[editEngineKey].mapping;
 
@@ -82,7 +87,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
     let active = true;
     api.getSettings().then(
       (value) => { if (active) setSettings(value); },
-      (cause: unknown) => { if (active) setError(errorText(cause)); },
+      (cause: unknown) => { if (active) setLoadError(errorText(cause)); },
     );
     api.getSlackWebhookSet().then(
       (value) => { if (active) setSlackSet(value); },
@@ -177,6 +182,25 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
     }
   }
 
+  /** 기본 설정 탭에서 저장 안 한 편집이 같이 저장되지 않게 저장된 설정을 다시 읽어 증권사만 바꾼다. */
+  async function saveBroker(broker: Settings["kr_live_broker"]) {
+    setBusy(true);
+    setNote(null);
+    setError(null);
+    try {
+      const saved = await api.getSettings();
+      await api.saveSettings({ ...saved, kr_live_broker: broker });
+      setSettings((current) => current && { ...current, kr_live_broker: broker });
+      setNote(`국장 실전 증권사를 ${brokerLabel[broker]}(으)로 바꿨습니다.`);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setPendingBroker(null);
+      setBusy(false);
+      onChanged();
+    }
+  }
+
   async function saveCredentials(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
@@ -249,6 +273,13 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
         <div className="settings-content" aria-busy={busy}>
           {error && <p className="notice notice-error" role="alert">{error}</p>}
           {note && <p className="notice" role="status">{note}</p>}
+          <div className="mode-tabs" role="tablist" aria-label="설정 분류">
+            {tabs.map(([value, label]) => (
+              <button key={value} type="button" role="tab" id={`settings-tab-${value}`} aria-controls={`settings-panel-${value}`} aria-selected={tab === value}
+                onClick={() => { setTab(value); setError(null); setNote(null); }}>{label}</button>
+            ))}
+          </div>
+          {tab === "basic" && <div className="settings-panel" role="tabpanel" id="settings-panel-basic" aria-labelledby="settings-tab-basic">
           <ThemeSection />
           <AutostartSection />
           <section aria-label="엔진 설정" className="settings-section">
@@ -323,14 +354,6 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                       onChange={(event) => update(Number(event.target.value))} />
                   </label>;
                 })}
-                {market === "Kr" && editMode === "Live" && <label>국장 실전 증권사
-                  <select className="field" value={settings.kr_live_broker}
-                    onChange={(event) => setSettings({ ...settings, kr_live_broker: event.target.value as Settings["kr_live_broker"] })}>
-                    <option value="Kis">한국투자증권</option>
-                    <option value="Toss">토스증권</option>
-                  </select>
-                  <small>국장 실전 엔진이 꺼져 있을 때만 바꿀 수 있습니다. 바꾸기 전 증권사에 남은 보유분은 직접 정리하세요. 토스로 돌려도 KOSPI200 분봉은 한국투자증권 실전 키로 받고, 월 손실 한도는 검사하지 않으며, 직접 산 종목은 건드리지 않습니다.</small>
-                </label>}
                 {market === "Us" && <label>미장 월 손실 기준 금액 (달러)
                   <input className="field" type="number" min="0" step="any" required value={settings.us.monthly_base_usd}
                     onChange={(event) => setSettings({ ...settings, us: { ...settings.us, monthly_base_usd: Number(event.target.value) } })} />
@@ -358,7 +381,36 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
               </fieldset>
               <Button type="submit" variant="primary" disabled={busy}>거래 설정 저장</Button>
             </form>
-          ) : !error && <p role="status" className="empty-state">거래 설정을 불러오는 중…</p>}
+          ) : loadError
+            ? <p className="notice notice-error" role="alert">거래 설정을 불러오지 못했습니다. {loadError}</p>
+            : <p role="status" className="empty-state">거래 설정을 불러오는 중…</p>}
+          </div>}
+          {tab === "keys" && <div className="settings-panel" role="tabpanel" id="settings-panel-keys" aria-labelledby="settings-tab-keys">
+          <section aria-label="사용 중인 증권사" className="settings-section">
+            <h3>사용 중인 증권사</h3>
+            <p>국장 모의는 한국투자증권, 미장은 토스증권만 지원합니다. 국장 실전 증권사는 국장 실전 엔진이 꺼져 있을 때만 바꿀 수 있고, 바꾸기 전 증권사에 남은 보유분은 직접 정리해야 합니다. 토스로 돌려도 KOSPI200 분봉은 한국투자증권 실전 키로 받습니다.</p>
+            {markets.flatMap((targetMarket) => engineModes(targetMarket).map((target) => {
+              const engine = engines.find((item) => item.market === targetMarket && item.mode === target);
+              const switchable = targetMarket === "Kr" && target === "Live";
+              const broker = targetMarket === "Us" ? "Toss" : target === "Paper" ? "Kis" : settings?.kr_live_broker;
+              return (
+                <div className="engine-row" key={`${targetMarket}/${target}`}>
+                  <div className="engine-name">
+                    <b>{marketLabel[targetMarket]} {modeLabel[target]}</b>
+                    {engine && <Badge tone={engine.has_keys ? "success" : "muted"}>{engine.has_keys ? "키 등록됨" : "키 미등록"}</Badge>}
+                  </div>
+                  {switchable && settings ? (
+                    <select className="field" aria-label="국장 실전 증권사" value={settings.kr_live_broker}
+                      // 백엔드(save_keeping_enabled)와 같이 켜짐 설정이거나 시작·실행·정리 중이면 막는다. 꺼진 연결 실패는 허용.
+                      disabled={busy || !engine || engine.enabled || (typeof engine.status === "string" && engine.status !== "Off")}
+                      onChange={(event) => setPendingBroker(event.target.value as Settings["kr_live_broker"])}>
+                      {Object.entries(brokerLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                    </select>
+                  ) : <span>{broker ? brokerLabel[broker] : "…"}</span>}
+                </div>
+              );
+            }))}
+          </section>
           <form onSubmit={saveCredentials} className="settings-section">
             <h3>한국투자증권 API 키</h3>
             <p>{isMock
@@ -409,6 +461,8 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
             </fieldset>
             <Button type="submit" variant="primary" disabled={busy}>토스 키 저장</Button>
           </form>
+          </div>}
+          {tab === "slack" && <div className="settings-panel" role="tabpanel" id="settings-panel-slack" aria-labelledby="settings-tab-slack">
           <form onSubmit={saveWebhook} className="settings-section">
             <h3>Slack 알림 {slackSet !== null && <Badge tone={slackSet ? "success" : "muted"}>{slackSet ? "등록됨" : "미등록"}</Badge>}</h3>
             <p>실전 엔진의 체결·매도 완료와 앱 알림을 Slack으로 보냅니다. URL은 키체인에 저장되고, 비우고 저장하면 알림을 끕니다.</p>
@@ -423,6 +477,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
               <Button type="submit" variant="primary" disabled={busy}>Slack 알림 저장</Button>
             </div>
           </form>
+          </div>}
         </div>
       </Modal>
       {confirm && (
@@ -435,6 +490,15 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
               onClick={() => void setEnabled(confirm.market, confirm.mode, confirm.enabled, true)}>
               {confirm.enabled ? "실전 엔진 켜기" : "엔진 끄기"}
             </Button>
+          </div>
+        </Modal>
+      )}
+      {pendingBroker && (
+        <Modal title="국장 실전 증권사 바꾸기" onClose={() => setPendingBroker(null)} busy={busy}>
+          <p className="confirm-detail">국장 실전 증권사를 {brokerLabel[pendingBroker]}(으)로 바꿉니다. 바꾸기 전 증권사에 남은 보유분은 직접 정리해야 합니다.</p>
+          <div className="modal-actions">
+            <Button disabled={busy} onClick={() => setPendingBroker(null)}>취소</Button>
+            <Button variant="primary" disabled={busy} onClick={() => void saveBroker(pendingBroker)}>증권사 바꾸기</Button>
           </div>
         </Modal>
       )}
