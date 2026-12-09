@@ -1250,7 +1250,10 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
         self.view.lock().unwrap().market_data_ok = Some(market_data_ok);
         let from = self.fed_until.map_or(Bound::Unbounded, Bound::Excluded);
-        let mut new: Vec<Bar> = self.bars.range((from, Bound::Included(now))).map(|(_, b)| b.clone()).collect();
+        // 진행 중인 봉은 한 번만 넣으면 이후 값이 반영되지 않으므로 완성된 봉만 넣는다. 강제 정리 시각부터는 늦지 않게 현재 봉도 넣는다.
+        let to = if now >= self.times.force_close { Bound::Included(now) } else { Bound::Excluded(now) };
+        // 재계획으로 fed_until이 now까지 왔으면 범위가 비고, 양끝 제외 범위는 BTreeMap이 패닉한다.
+        let mut new: Vec<Bar> = if self.fed_until.is_some_and(|f| f >= now) { vec![] } else { self.bars.range((from, to)).map(|(_, b)| b.clone()).collect() };
         // 동시호가나 조회 실패로 새 봉이 없어도 강제 정리·매도 재시도는 매 틱 돌아야 한다.
         if new.is_empty() && now >= self.times.force_close {
             if let Some(c) = self.bars.values().next_back().map(|b| b.close).or(self.prev_close) {
@@ -1878,7 +1881,7 @@ mod tests {
     fn us_day_trades_on_new_york_times() {
         let (dir, broker) = run_us_day(1_000);
         let fills: Vec<_> = broker.fills.lock().unwrap().iter().map(|f| (f.side, f.code.clone(), f.qty, f.time)).collect();
-        assert_eq!(fills, [(Side::Buy, "TQQQ".to_string(), 12, t(9, 35)), (Side::Sell, "TQQQ".to_string(), 12, t(15, 45))], "진입 09:35, 전량 정리 15:45");
+        assert_eq!(fills, [(Side::Buy, "TQQQ".to_string(), 12, t(9, 36)), (Side::Sell, "TQQQ".to_string(), 12, t(15, 45))], "진입 09:36(09:35 봉 완성 후), 전량 정리 15:45");
         assert!(dir.path().join(format!("bars/{}/index.json", date())).exists());
     }
 
@@ -1888,6 +1891,24 @@ mod tests {
         assert!(broker.fills.lock().unwrap().is_empty());
         let r: DayRecord = read_json(&dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap();
         assert_eq!(r.plan.decision, Decision::Rest { reason: RestReason::BudgetBelowOneShare });
+    }
+
+    #[test]
+    fn opening_range_ignores_forming_bar_snapshot() {
+        let mut day = Day::new();
+        day.settings.mapping.up.strategy = StrategyKind::OpeningRangeBreakout { minutes: 15 };
+        let real: Vec<Bar> = flat(10_000.0).into_iter().map(|b| if b.time >= t(9, 20) { Bar { open: 10_100.0, high: 10_100.0, low: 10_100.0, close: 10_100.0, ..b } } else { b }).collect();
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        // 개장 틱에는 체결 전 09:00 봉이 전일 종가(11,000원)로 보이고 다음 틱부터 실제 값이 된다.
+        day.run_on(&mut rx, |n| {
+            let mut bars = real.clone();
+            if n == t(9, 0) {
+                bars[0] = Bar { open: 11_000.0, high: 11_000.0, low: 11_000.0, close: 11_000.0, volume: 0, ..bars[0].clone() };
+            }
+            *day.broker.bars.lock().unwrap() = bars;
+        });
+        let buys: Vec<_> = day.broker.fills.lock().unwrap().iter().filter(|f| f.side == Side::Buy).map(|f| f.code.clone()).collect();
+        assert_eq!(buys, ["122630"], "완성된 봉으로 잡은 시초 고가 10,000원을 09:20 봉이 돌파한다");
     }
 
     #[test]
@@ -1918,7 +1939,7 @@ mod tests {
         day.run();
         let v: Vec<Bar> = read_json(&day.dir.path().join(format!("bars/{}/kospi200.json", date()))).unwrap().unwrap();
         assert!(v.len() > 300 && v.iter().all(|b| b.close == 2000.0), "매매용 지수가 아닌 비교용 분봉만 저장");
-        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(15, 15))], "매매는 그대로");
+        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(15, 15))], "매매는 그대로");
 
         let no_source = Day::new();
         *no_source.broker.comparison_index.lock().unwrap() = Some(vec![]);
@@ -1968,7 +1989,7 @@ mod tests {
         std::fs::create_dir_all(day.dir.path().join("bars")).unwrap();
         std::fs::write(day.bars_dir(), "폴더 자리를 파일이 막는다").unwrap();
         day.run();
-        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(15, 15))], "매매는 그대로");
+        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(15, 15))], "매매는 그대로");
         let events = std::fs::read_to_string(day.dir.path().join("events.jsonl")).unwrap();
         assert!(events.contains("분봉 중간 저장 실패"), "시스템 로그에 남긴다");
     }
@@ -2233,8 +2254,8 @@ mod tests {
             }
         });
         live.run_on(&mut lrx, |_| {});
-        assert_eq!(paper.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(10, 0))]);
-        assert_eq!(live.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(15, 15))], "모의 중지가 실전에 닿지 않는다");
+        assert_eq!(paper.fills(), [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(10, 0))]);
+        assert_eq!(live.fills(), [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(15, 15))], "모의 중지가 실전에 닿지 않는다");
         assert_eq!(config::load_state(paper.dir.path()).unwrap().stopped_on, Some(date()));
         assert_eq!(config::load_state(live.dir.path()).unwrap().stopped_on, None);
     }
@@ -2318,7 +2339,7 @@ mod tests {
         let (tx, mut reply) = oneshot::channel();
         assert!(day.run_with(Some((t(10, 0), Request::Shutdown(tx)))), "정리를 마치면 엔진이 끝난다");
         assert_eq!(reply.try_recv(), Ok(None), "장중 끄기는 경고 없이 정리 중으로 둔다");
-        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(10, 1))], "두 번 실패한 매도를 재시도한다");
+        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(10, 1))], "두 번 실패한 매도를 재시도한다");
         assert_eq!(*day.broker.now.lock().unwrap(), Some(t(10, 2)), "정리가 확인된 틱에서 끝난다");
         assert_eq!(day.record().index_close, None, "장 마감 전에 끝난 날은 실제 장 유형을 채점하지 않는다");
 
@@ -2354,7 +2375,7 @@ mod tests {
         let at_ten = at_ten.expect("10시에 일지가 있어야 한다");
         assert_eq!(at_ten.actual_regime, None, "장중 저장은 실제 장 유형을 채점하지 않는다");
         let fills = at_ten.fills;
-        assert_eq!(fills.iter().map(|f| (f.side, f.time)).collect::<Vec<_>>(), [(Side::Buy, t(9, 5))], "체결 직후 일지에 남는다");
+        assert_eq!(fills.iter().map(|f| (f.side, f.time)).collect::<Vec<_>>(), [(Side::Buy, t(9, 6))], "체결 직후 일지에 남는다");
     }
 
     #[test]
@@ -2410,7 +2431,7 @@ mod tests {
         day.run_from(t(11, 0));
         let r = day.record();
         let fills: Vec<_> = r.fills.iter().map(|f| (f.side, f.time)).collect();
-        assert_eq!(fills, [(Side::Buy, t(9, 5)), (Side::Sell, t(11, 1))], "재시작 전 체결이 한 번씩 남는다");
+        assert_eq!(fills, [(Side::Buy, t(9, 6)), (Side::Sell, t(11, 1))], "재시작 전 체결이 한 번씩 남는다");
     }
 
     #[test]
@@ -2491,7 +2512,7 @@ mod tests {
         let day = experiment_day();
         day.write_judgments("midday/", &["a", "b"], Regime::Sideways);
         day.run();
-        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(15, 15))]);
+        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(15, 15))]);
         let record = day.record();
         let mut json = serde_json::to_value(record).unwrap();
         assert_eq!(json["midday_outcome"]["KeptMorning"]["vote"]["Trade"]["regime"], "sideways");
@@ -2579,7 +2600,7 @@ mod tests {
         day.run();
         assert_eq!(
             day.fills(),
-            [fill(Side::Buy, "069500", t(9, 5)), fill(Side::Sell, "069500", t(12, 50)), fill(Side::Buy, "252670", t(12, 51)), fill(Side::Sell, "252670", t(15, 15))]
+            [fill(Side::Buy, "069500", t(9, 6)), fill(Side::Sell, "069500", t(12, 50)), fill(Side::Buy, "252670", t(12, 52)), fill(Side::Sell, "252670", t(15, 15))]
         );
         let r = day.record();
         assert!(matches!(r.plan.decision, Decision::Trade { regime: Regime::Sideways, .. }), "오전 계획은 그대로 기록한다");
@@ -2604,7 +2625,7 @@ mod tests {
         };
         write_json_atomic(&day.dir.path().join(format!("judgments/{}/midday/late.json", date())), &late).unwrap();
         day.run();
-        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(15, 15))]);
+        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(15, 15))]);
         let r = day.record();
         assert!(matches!(r.midday_outcome, Some(MiddayOutcome::KeptMorning { .. })), "{:?}", r.midday_outcome);
         assert!(r.midday_judgments.is_empty());
@@ -2616,7 +2637,7 @@ mod tests {
         write_json_atomic(&day.dir.path().join("context/midday.json"), &"어제 파일").unwrap();
         day.write_judgments("midday/", &["a", "b", "c"], Regime::Down);
         day.run_with_stop(Some(t(10, 0)));
-        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(10, 0))]);
+        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(10, 0))]);
         let r = day.record();
         assert!(matches!(r.midday_outcome, Some(MiddayOutcome::Skipped { .. })), "{:?}", r.midday_outcome);
         assert_eq!(r.midday_judgments.len(), 3, "건너뛴 날도 정오 채점용으로 판단을 남긴다");
@@ -2632,7 +2653,7 @@ mod tests {
         day.run();
         assert_eq!(
             day.fills(),
-            [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(9, 30)), fill(Side::Buy, "252670", t(12, 51)), fill(Side::Sell, "252670", t(15, 15))]
+            [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(9, 30)), fill(Side::Buy, "252670", t(12, 52)), fill(Side::Sell, "252670", t(15, 15))]
         );
         assert!(matches!(day.record().midday_outcome, Some(MiddayOutcome::Applied { .. })));
         let notes = day.notes.lock().unwrap();
@@ -2649,7 +2670,7 @@ mod tests {
         assert!(reply.as_ref().is_ok_and(|m| m.contains("정오")), "{reply:?}");
         assert_eq!(
             day.fills(),
-            [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(9, 30)), fill(Side::Buy, "252670", t(10, 1)), fill(Side::Sell, "252670", t(15, 15))],
+            [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(9, 30)), fill(Side::Buy, "252670", t(10, 2)), fill(Side::Sell, "252670", t(15, 15))],
             "오전 세트였다면 122630을 다시 샀다"
         );
         assert_eq!(day.record().manual_resumes, [t(10, 0)]);
@@ -2706,7 +2727,7 @@ mod tests {
         day.broker.fail_next_sells.store(1, std::sync::atomic::Ordering::SeqCst); // 12:50 갈아타기 매도 실패
         day.run();
         // 가짜 체결 시각은 마지막으로 보인 분봉(12:50)이다. 매도는 15:15 강제 정리에서 나간다.
-        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 5)), fill(Side::Sell, "122630", t(12, 50))]);
+        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(12, 50))]);
         assert_eq!(day.record().exit_reason, Some(ExitReason::ForceClose));
     }
 
@@ -2763,7 +2784,7 @@ mod tests {
         let day = Day::new();
         day.run();
         let fills = day.broker.fills.lock().unwrap().clone();
-        assert_eq!(fills.iter().map(|f| (f.side, f.qty, f.time)).collect::<Vec<_>>(), [(Side::Buy, 100, t(9, 5)), (Side::Sell, 100, t(15, 15))]);
+        assert_eq!(fills.iter().map(|f| (f.side, f.qty, f.time)).collect::<Vec<_>>(), [(Side::Buy, 100, t(9, 6)), (Side::Sell, 100, t(15, 15))]);
         let r = day.record();
         assert!(matches!(r.plan.decision, Decision::Trade { regime: Regime::Up, .. }));
         assert_eq!(r.judgments.len(), 2);
