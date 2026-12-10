@@ -1,3 +1,4 @@
+use crate::quantity::Quantity;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -152,7 +153,7 @@ pub struct MorningSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PositionView {
     pub code: String,
-    pub qty: u64,
+    pub qty: Quantity,
     pub avg_price: f64,
     pub unrealized_pct: Option<f64>,
 }
@@ -202,7 +203,7 @@ mod tests {
             date: NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
             generated_at: DateTime::parse_from_rfc3339("2026-12-02T12:00:00+09:00").unwrap(),
             morning: MorningSummary { decision_label: "상승 거래".into(), judgments: vec![] },
-            position: Some(PositionView { code: "122630".into(), qty: 10, avg_price: 1000.0, unrealized_pct: None }),
+            position: Some(PositionView { code: "122630".into(), qty: 10.into(), avg_price: 1000.0, unrealized_pct: None }),
             fills: vec![],
             realized_pnl_krw: -1500.0,
             entries_used: 1,

@@ -51,6 +51,8 @@ pub struct Times {
     pub entry_start: String,
     pub invalidation_until: String,
     pub force_close: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fractional_close: Option<String>,
     pub day_close: String,
     #[serde(default = "default_midday_context")]
     pub midday_context: String,
@@ -254,6 +256,8 @@ pub struct UsSettings {
     pub limit_offset_pct: f64,
     /// 월 손실 한도 기준 금액(달러). 토스 계좌에 자동매매와 무관한 보유분이 있어 계좌 평가액 대신 쓴다. 0이면 거래하지 않는다.
     pub monthly_base_usd: f64,
+    pub fractional_buffer_pct: f64,
+    pub fractional_min_usd: f64,
     /// 토스 초당 호출 한도(429) 재시도 횟수
     pub toss_rate_limit_retries: u32,
     /// 429 응답에 Retry-After 가 없을 때 재시도 전 대기
@@ -273,6 +277,7 @@ impl Default for UsSettings {
                 entry_start: s("09:35"),
                 invalidation_until: s("10:30"),
                 force_close: s("15:45"),
+                fractional_close: Some(s("14:50")),
                 day_close: s("16:00"),
                 midday_context: s("10:40"),
                 midday_deadline: s("11:25"),
@@ -282,10 +287,43 @@ impl Default for UsSettings {
             index_code: s("QQQ"),
             limit_offset_pct: 0.3,
             monthly_base_usd: 0.0,
+            fractional_buffer_pct: 0.5,
+            fractional_min_usd: 1.0,
             toss_rate_limit_retries: 3,
             toss_rate_limit_backoff_ms: 1000,
         }
     }
+}
+
+impl UsSettings {
+    pub fn fractional_close(&self) -> anyhow::Result<chrono::NaiveTime> {
+        let time = crate::clock::parse_hm(self.times.fractional_close.as_deref().unwrap_or(""))?;
+        anyhow::ensure!(time > Market::Us.open() && time < fractional_deadline(), "소수점 정리 시각은 09:30 이후 15:00 전이어야 합니다");
+        Ok(time)
+    }
+
+    pub fn fractional_cents(&self, budget: f64, cash: f64) -> Option<u64> {
+        if !(budget.is_finite() && cash.is_finite() && (0.0..100.0).contains(&self.fractional_buffer_pct) && self.fractional_min_usd > 0.0) {
+            return None;
+        }
+        // 센트 경계의 1.13달러가 이진 곱셈 뒤 112센트로 내림되지 않게 십진 분수로 계산한다.
+        fn ratio(value: f64) -> Option<(u128, u128)> {
+            let text = value.to_string();
+            let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+            let units = format!("{whole}{fraction}").parse().ok()?;
+            Some((units, 10u128.checked_pow(fraction.len() as u32)?))
+        }
+        let (available, unit) = ratio(budget.min(cash))?;
+        let (buffer, pct_unit) = ratio(self.fractional_buffer_pct)?;
+        let remaining = 100u128.checked_mul(pct_unit)?.checked_sub(buffer)?;
+        let cents = available.checked_mul(remaining)? / unit / pct_unit;
+        let (minimum, min_unit) = ratio(self.fractional_min_usd)?;
+        (cents.checked_mul(min_unit)? >= minimum.checked_mul(100)?).then(|| u64::try_from(cents).ok())?
+    }
+}
+
+pub fn fractional_deadline() -> chrono::NaiveTime {
+    chrono::NaiveTime::from_hms_opt(15, 0, 0).unwrap()
 }
 
 impl Settings {
@@ -421,6 +459,7 @@ impl Default for Settings {
                 entry_start: s("09:05"),
                 invalidation_until: s("10:00"),
                 force_close: s("15:15"),
+                fractional_close: None,
                 day_close: s("15:30"),
                 midday_context: s("12:00"),
                 midday_deadline: s("12:45"),
@@ -504,6 +543,9 @@ pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
         let kr = o.get("mapping").cloned();
         fill_engines(o.get_mut("engines"), kr, risk.clone());
         if let Some(us) = o.entry("us").or_insert_with(|| json!({})).as_object_mut() {
+            if let Some(times) = us.get_mut("times").and_then(|t| t.as_object_mut()) {
+                times.entry("fractional_close").or_insert_with(|| json!(UsSettings::default().times.fractional_close));
+            }
             let off = json!({ "enabled": false, "daily_budget_krw": 0 });
             us.entry("engines").or_insert_with(|| json!({ "paper": off, "live": off }));
             let mapping = us.get("mapping").cloned().unwrap_or(serde_json::to_value(us_mapping())?);
@@ -734,6 +776,31 @@ mod tests {
         assert_eq!(s.risk.per_trade_stop_pct, 1.5);
         assert_eq!(s.mapping.up.code, "122630");
         assert_eq!(s.times.force_close, "15:15");
+    }
+
+    #[test]
+    fn fractional_cents_caps_at_cash_and_floors_before_minimum() {
+        let mut us = UsSettings::default();
+        assert_eq!(us.fractional_cents(75.0, 30.27), Some(3011));
+        assert_eq!(us.fractional_cents(1.0, 75.0), None);
+        us.fractional_buffer_pct = 0.0;
+        assert_eq!(us.fractional_cents(75.0, 1.13), Some(113));
+    }
+
+    #[test]
+    fn fractional_settings_legacy_defaults() {
+        let mut legacy = serde_json::to_value(Settings::default()).unwrap();
+        legacy["us"]["times"].as_object_mut().unwrap().remove("fractional_close");
+        legacy["us"].as_object_mut().unwrap().remove("fractional_buffer_pct");
+        legacy["us"].as_object_mut().unwrap().remove("fractional_min_usd");
+        let dir = tempfile::tempdir().unwrap();
+        save_settings(dir.path(), &Settings::default()).unwrap();
+        std::fs::write(dir.path().join("settings.json"), legacy.to_string()).unwrap();
+        let got = serde_json::to_value(load_settings(dir.path()).unwrap()).unwrap();
+        assert_eq!(got["us"]["times"]["fractional_close"], "14:50");
+        assert_eq!(got["us"]["fractional_buffer_pct"], 0.5);
+        assert_eq!(got["us"]["fractional_min_usd"], 1.0);
+        assert!(got["times"].get("fractional_close").is_none());
     }
 
     #[test]

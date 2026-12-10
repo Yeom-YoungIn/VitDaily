@@ -43,7 +43,8 @@ pub fn simulate_day(input: &DayInput, risk: &RiskSettings, times: &Times, fee_ra
     let mut fill_at = |session: &mut DaySession, actions: Vec<Action>, bar: &Bar, price: f64| {
         for a in actions {
             let (side, code, qty) = match a {
-                Action::Buy { code, qty } => (Side::Buy, code, qty),
+                Action::BuyAmount { .. } => unreachable!("백테스트는 정수 주문만 구성한다"),
+                Action::Buy { code, qty } => (Side::Buy, code, qty.into()),
                 Action::Sell { code, qty, reason } => {
                     exit = reason.or(exit);
                     (Side::Sell, code, qty)
@@ -52,7 +53,7 @@ pub fn simulate_day(input: &DayInput, risk: &RiskSettings, times: &Times, fee_ra
             // 매수는 불리하게 비싸게, 매도는 싸게 체결된 것으로 본다.
             let price = price * if side == Side::Buy { 1.0 + slippage_pct / 100.0 } else { 1.0 - slippage_pct / 100.0 };
             let fill = Fill { side, code, qty, price, time: bar.time };
-            fees += fee_rate * price * qty as f64;
+            fees += fee_rate * price * qty.shares();
             session.on_fill(&fill);
             fills.push(fill);
         }
@@ -120,7 +121,7 @@ mod tests {
         let bars = day(|m| if m >= 12 * 60 { 10_100.0 } else { 10_000.0 });
         let (base, slipped) = (run(&bars, 0.0), run(&bars, 0.1));
         let (buy, sell) = (&base.fills[0], &base.fills[1]);
-        let expected = (buy.price + sell.price) * buy.qty as f64 * 0.001;
+        let expected = (buy.price + sell.price) * buy.qty.shares() * 0.001;
         assert!((base.pnl - slipped.pnl - expected).abs() < 1.0, "{} {}", base.pnl, slipped.pnl);
     }
 }

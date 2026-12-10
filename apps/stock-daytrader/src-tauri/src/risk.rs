@@ -1,3 +1,4 @@
+use crate::quantity::Quantity;
 use chrono::NaiveTime;
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +28,7 @@ impl DayTimes {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Holding {
     pub entry_price: f64,
-    pub qty: u64,
+    pub qty: Quantity,
 }
 
 pub struct RiskInput<'a> {
@@ -71,7 +72,7 @@ pub fn evaluate(i: &RiskInput, s: &RiskSettings, t: &DayTimes) -> RiskVerdict {
         return RiskVerdict::EndDay(ExitReason::ForceClose);
     }
 
-    let unrealized = i.holding.map_or(0.0, |h| (i.last_price - h.entry_price) * h.qty as f64);
+    let unrealized = i.holding.map_or(0.0, |h| (i.last_price - h.entry_price) * h.qty.shares());
     if i.daily_budget > 0.0 && (i.realized_pnl + unrealized) * 100.0 <= -s.daily_loss_pct * i.daily_budget {
         return RiskVerdict::EndDay(ExitReason::DailyLossLimit);
     }
@@ -150,7 +151,7 @@ mod tests {
     #[test]
     fn trailing_stop_after_start_only() {
         let s = Settings::default().risk; // 시작 2%, 되돌림 1%
-        let h = Holding { entry_price: 10000.0, qty: 1 };
+        let h = Holding { entry_price: 10000.0, qty: 1.into() };
         let v = |peak, last| {
             let mut i = input(hm(11, 0), Regime::Down, Some(&h), last);
             i.trailing_peak = peak;
@@ -171,7 +172,7 @@ mod tests {
     #[test]
     fn per_trade_stop_triggers_at_threshold() {
         let s = Settings::default().risk;
-        let h = Holding { entry_price: 10000.0, qty: 1 };
+        let h = Holding { entry_price: 10000.0, qty: 1.into() };
         let v = |last| evaluate(&input(hm(11, 0), Regime::Up, Some(&h), last), &s, &times());
         assert_eq!(v(9850.0), RiskVerdict::ExitPosition(ExitReason::PerTradeStop));
         assert_eq!(v(9851.0), RiskVerdict::Ok);
@@ -201,7 +202,7 @@ mod tests {
     #[test]
     fn force_close_wins() {
         let s = Settings::default().risk;
-        let h = Holding { entry_price: 10000.0, qty: 1000 };
+        let h = Holding { entry_price: 10000.0, qty: 1000.into() };
         let mut i = input(hm(15, 15), Regime::Up, Some(&h), 9000.0);
         i.realized_pnl = -1_000_000.0;
         assert_eq!(evaluate(&i, &s, &times()), RiskVerdict::EndDay(ExitReason::ForceClose));
@@ -210,7 +211,7 @@ mod tests {
     #[test]
     fn daily_loss_counts_unrealized_and_ignores_zero_budget() {
         let s = Settings::default().risk;
-        let h = Holding { entry_price: 10000.0, qty: 100 };
+        let h = Holding { entry_price: 10000.0, qty: 100.into() };
         let mut i = input(hm(11, 0), Regime::Up, Some(&h), 9000.0);
         i.daily_budget = 5_000_000.0; // 한도 100,000, 미실현 -100,000
         assert_eq!(evaluate(&i, &s, &times()), RiskVerdict::EndDay(ExitReason::DailyLossLimit));

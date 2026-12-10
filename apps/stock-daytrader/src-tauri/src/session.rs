@@ -1,3 +1,4 @@
+use crate::quantity::Quantity;
 use chrono::{NaiveDate, NaiveTime};
 use serde::{Deserialize, Serialize};
 
@@ -19,8 +20,9 @@ pub struct DayPlan {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Action {
+    BuyAmount { code: String, budget: f64 },
     Buy { code: String, qty: u64 },
-    Sell { code: String, qty: u64, reason: Option<ExitReason> },
+    Sell { code: String, qty: Quantity, reason: Option<ExitReason> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -34,6 +36,7 @@ pub struct DaySession {
     plan: DayPlan,
     risk: RiskSettings,
     times: DayTimes,
+    fractional: bool,
     exit_only: bool,
     /// Trade이고 종목이 있을 때만 Some
     strategy: Option<(Regime, Box<dyn Strategy>)>,
@@ -41,8 +44,8 @@ pub struct DaySession {
     carry: Option<(String, Holding)>,
     carry_pnl: f64,
     holding: Option<(String, Holding)>,
-    /// (주문, 남은 체결 수량). 전량 체결되거나 실패해야 풀린다.
-    pending: Option<(Action, u64)>,
+    /// 수량 주문은 잔량, 금액 주문은 누적 체결량을 기록한다. 전량 체결되거나 실패해야 풀린다.
+    pending: Option<(Action, Quantity)>,
     /// 매도를 결정했으면 보유가 0이 될 때까지 유지한다(실패·일부 체결 재시도).
     exiting: Option<Option<ExitReason>>,
     ended: Option<ExitReason>,
@@ -78,6 +81,7 @@ impl DaySession {
             plan,
             risk,
             times,
+            fractional: false,
             exit_only,
             strategy,
             carry: None,
@@ -97,6 +101,11 @@ impl DaySession {
             peak: None,
             replaced_codes: Vec::new(),
         }
+    }
+
+    pub fn configure_orders(&mut self, fractional: bool, force_close: NaiveTime) {
+        self.fractional = fractional;
+        self.times.force_close = force_close;
     }
 
     pub fn on_bar(&mut self, bar: &Bar, index_open: f64, index_last: f64) -> Vec<Action> {
@@ -162,13 +171,14 @@ impl DaySession {
         }
 
         // OpenEntry는 Enter를 내는 순간 소진되므로 실제로 진입할 수 있을 때만 전략을 부른다.
-        let qty = ((self.plan.budget_krw as f64 + self.realized.min(0.0)) / bar.close).floor();
+        let budget = self.plan.budget_krw as f64 + self.realized.min(0.0);
+        let qty = (budget / bar.close).floor();
         if self.ended.is_some()
             || self.exit_only
             || self.entries_blocked
             || self.buy_retry_at.is_some_and(|at| bar.time < at)
             || self.entries >= self.risk.max_entries_per_day
-            || qty < 1.0
+            || budget <= 0.0 || (!self.fractional && qty < 1.0)
         {
             return vec![];
         }
@@ -183,12 +193,15 @@ impl DaySession {
         }
         self.entries += 1;
         self.last_buy_at = Some(bar.time);
-        self.issue(Action::Buy { code: i.code.clone(), qty: qty as u64 })
+        let code = i.code.clone();
+        self.issue(if self.fractional { Action::BuyAmount { code, budget } } else { Action::Buy { code, qty: qty as u64 } })
     }
 
     fn issue(&mut self, a: Action) -> Vec<Action> {
         let qty = match &a {
-            Action::Buy { qty, .. } | Action::Sell { qty, .. } => *qty,
+            Action::BuyAmount { .. } => Quantity::default(),
+            Action::Buy { qty, .. } => (*qty).into(),
+            Action::Sell { qty, .. } => *qty,
         };
         self.pending = Some((a.clone(), qty));
         vec![a]
@@ -210,13 +223,13 @@ impl DaySession {
     /// 대기 주문·보유 어디에도 맞지 않아 무시한 체결이면 false
     pub fn on_fill(&mut self, fill: &Fill) -> bool {
         let code = fill.code.as_str();
-        let pending_match = matches!(&self.pending, Some((Action::Buy { code: c, .. }, _)) if fill.side == Side::Buy && c == code)
+        let pending_match = matches!(&self.pending, Some((Action::Buy { code: c, .. } | Action::BuyAmount { code: c, .. }, _)) if fill.side == Side::Buy && c == code)
             || matches!(&self.pending, Some((Action::Sell { code: c, .. }, _)) if fill.side == Side::Sell && c == code);
         let applied = match fill.side {
             Side::Sell => {
                 if let Some((_, h)) = self.carry.as_mut().filter(|(c, _)| c == code) {
                     let q = fill.qty.min(h.qty);
-                    self.carry_pnl += (fill.price - h.entry_price) * q as f64;
+                    self.carry_pnl += (fill.price - h.entry_price) * q.shares();
                     h.qty -= q;
                     if h.qty == 0 {
                         self.carry = None;
@@ -224,7 +237,7 @@ impl DaySession {
                     true
                 } else if let Some((_, h)) = self.holding.as_mut().filter(|(c, _)| c == code) {
                     let q = fill.qty.min(h.qty);
-                    self.realized += (fill.price - h.entry_price) * q as f64;
+                    self.realized += (fill.price - h.entry_price) * q.shares();
                     h.qty -= q;
                     if h.qty == 0 {
                         self.holding = None;
@@ -237,7 +250,7 @@ impl DaySession {
             }
             Side::Buy => match &mut self.holding {
                 Some((c, h)) if c == code => {
-                    h.entry_price = (h.entry_price * h.qty as f64 + fill.price * fill.qty as f64) / (h.qty + fill.qty) as f64;
+                    h.entry_price = (h.entry_price * h.qty.shares() + fill.price * fill.qty.shares()) / (h.qty + fill.qty).shares();
                     h.qty += fill.qty;
                     true
                 }
@@ -258,7 +271,9 @@ impl DaySession {
         }
         self.fills.push(fill.clone());
         if pending_match {
-            if let Some((_, left)) = &mut self.pending {
+            if let Some((Action::BuyAmount { .. }, filled)) = &mut self.pending {
+                *filled += fill.qty;
+            } else if let Some((_, left)) = &mut self.pending {
                 *left = left.saturating_sub(fill.qty);
                 if *left == 0 {
                     self.pending = None;
@@ -275,23 +290,32 @@ impl DaySession {
     }
 
     pub fn on_order_failed(&mut self, action: &Action) {
+        self.finish_pending(action);
+    }
+
+    pub(crate) fn finish_pending(&mut self, action: &Action) {
         // 일부라도 체결된 매수는 진입으로 센다.
-        let untouched = matches!(&self.pending, Some((Action::Buy { qty, .. }, left)) if left == qty);
+        let untouched = matches!(&self.pending, Some((Action::Buy { qty, .. }, left)) if *left == *qty)
+            || matches!(&self.pending, Some((Action::BuyAmount { .. }, filled)) if *filled == 0);
         self.pending = None;
-        if matches!(action, Action::Buy { .. }) && untouched {
+        if matches!(action, Action::Buy { .. } | Action::BuyAmount { .. }) && untouched {
             self.entries = self.entries.saturating_sub(1);
         }
     }
 
     pub fn user_stop(&mut self) -> Vec<Action> {
-        self.ended.get_or_insert(ExitReason::UserStop);
+        self.end_day(ExitReason::UserStop)
+    }
+
+    pub fn end_day(&mut self, reason: ExitReason) -> Vec<Action> {
+        self.ended.get_or_insert(reason);
         if self.pending.is_some() {
             return vec![];
         }
         if self.carry.is_some() {
             return self.sell_carry();
         }
-        self.sell(Some(ExitReason::UserStop))
+        self.sell(Some(reason))
     }
 
     /// 장중 재계획. 실현 손익·진입 횟수·체결·이월·진입 차단은 유지한다.
@@ -418,11 +442,11 @@ mod tests {
     }
 
     fn fill(side: Side, qty: u64, price: f64, time: NaiveTime) -> Fill {
-        Fill { side, code: CODE.into(), qty, price, time }
+        Fill { side, code: CODE.into(), qty: qty.into(), price, time }
     }
 
     fn sell(qty: u64, reason: Option<ExitReason>) -> Action {
-        Action::Sell { code: CODE.into(), qty, reason }
+        Action::Sell { code: CODE.into(), qty: qty.into(), reason }
     }
 
     fn entered(strategy: StrategyKind) -> DaySession {
@@ -466,7 +490,7 @@ mod tests {
         s.on_fill(&fill(Side::Buy, 100, 10_000.0, t(9, 5)));
 
         let a = step(&mut s, t(9, 6), 9_700.0);
-        assert!(matches!(a.as_slice(), [Action::Sell { qty: 100, .. }]), "{a:?}");
+        assert!(matches!(a.as_slice(), [Action::Sell { qty, .. }] if *qty == 100), "{a:?}");
         s.on_fill(&fill(Side::Sell, 100, 9_700.0, t(9, 6)));
         assert_eq!(s.realized_pnl(), -30_000.0);
 
@@ -537,7 +561,7 @@ mod tests {
     fn exit_only_never_buys() {
         let mut s = session(StrategyKind::OpenEntry, true);
         assert_eq!(step(&mut s, t(9, 5), 10_000.0), vec![]);
-        s.adopt_holding(CODE, Holding { entry_price: 10_000.0, qty: 50 });
+        s.adopt_holding(CODE, Holding { entry_price: 10_000.0, qty: 50.into() });
         assert_eq!(step(&mut s, t(9, 6), 10_000.0), vec![sell(50, Some(ExitReason::Carryover))]);
     }
 
@@ -551,7 +575,7 @@ mod tests {
             budget_krw: 1_000_000,
         };
         let mut s = DaySession::new(plan, s0.risk, DayTimes::from(&s0.times).unwrap(), false);
-        s.adopt_holding(CODE, Holding { entry_price: 10_000.0, qty: 50 });
+        s.adopt_holding(CODE, Holding { entry_price: 10_000.0, qty: 50.into() });
 
         // 분봉은 계획 종목(252670)의 것이다. 이월분 평가에 쓰면 가짜 손익이 난다.
         assert_eq!(step(&mut s, t(9, 1), 20_000.0), vec![sell(50, Some(ExitReason::Carryover))]);
@@ -636,7 +660,7 @@ mod tests {
         s.on_fill(&Fill { code: "069500".into(), ..fill(Side::Buy, 100, 10_000.0, t(9, 5)) });
 
         let a = s.replan(plan(Regime::Down, "252670", StrategyKind::OpenEntry), t(13, 0));
-        assert_eq!(a, Ok(vec![Action::Sell { code: "069500".into(), qty: 100, reason: Some(ExitReason::Replan) }]));
+        assert_eq!(a, Ok(vec![Action::Sell { code: "069500".into(), qty: 100.into(), reason: Some(ExitReason::Replan) }]));
         // 분봉은 새 종목(252670)의 것이라 옛 보유분 손절·손익 판정에 쓰면 안 된다.
         assert_eq!(step(&mut s, t(13, 0), 5_000.0), vec![], "매도 체결 전에는 진입하지 않는다");
         s.on_fill(&Fill { code: "069500".into(), ..fill(Side::Sell, 100, 10_000.0, t(13, 0)) });
@@ -660,7 +684,7 @@ mod tests {
         let mut s = session(StrategyKind::OpenEntry, false);
         step(&mut s, t(9, 5), 10_000.0);
         s.on_fill(&fill(Side::Buy, 100, 10_000.0, t(9, 5)));
-        assert!(matches!(step(&mut s, t(9, 6), 9_700.0).as_slice(), [Action::Sell { qty: 100, .. }]));
+        assert!(matches!(step(&mut s, t(9, 6), 9_700.0).as_slice(), [Action::Sell { qty, .. }] if *qty == 100));
         s.on_fill(&fill(Side::Sell, 100, 9_700.0, t(9, 6)));
         step(&mut s, t(9, 7), 9_700.0);
         assert_eq!(s.ended(), Some(ExitReason::DailyLossLimit));

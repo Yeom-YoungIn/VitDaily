@@ -42,6 +42,7 @@ export function useScreenData<T>(key: string, load: () => Promise<T>, interval?:
   return state.key === key ? state : { key };
 }
 
+export const shares = (value: number | string) => typeof value === "string" ? value : number(value);
 export const number = (value: number) => value.toLocaleString("ko-KR", { maximumFractionDigits: 0 });
 export const won = (value: number) => `${number(value)}원`;
 export const signedWon = (value: number) => `${Math.round(value) > 0 ? "+" : ""}${won(value)}`;

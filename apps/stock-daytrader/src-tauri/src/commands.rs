@@ -525,6 +525,10 @@ fn save_settings_at(dir: &Path, mut settings: Settings, kr_live_running: bool) -
     }
     validate_times(&settings.times)?;
     validate_times(&settings.us.times).map_err(|e| format!("미장 {e}"))?;
+    settings.us.fractional_close().map_err(|e| e.to_string())?;
+    if !(0.0..100.0).contains(&settings.us.fractional_buffer_pct) || !settings.us.fractional_min_usd.is_finite() || settings.us.fractional_min_usd <= 0.0 {
+        return Err("소수점 여유율은 0 이상 100 미만, 최소 금액은 양수여야 합니다".into());
+    }
     if !(settings.us.limit_offset_pct > 0.0 && settings.us.limit_offset_pct < 100.0) {
         return Err("미장 지정가 여유는 0 초과 100 미만이어야 합니다".into());
     }
@@ -726,7 +730,7 @@ mod tests {
 
     #[test]
     fn held_keeps_only_positions_with_qty() {
-        let position = |code: &str, qty| Position { code: code.into(), name: String::new(), qty, avg_price: 100.0, current_price: 110.0, eval_krw: 110.0 * qty as f64 };
+        let position = |code: &str, qty: u64| Position { code: code.into(), name: String::new(), qty: qty.into(), avg_price: 100.0, current_price: 110.0, eval_krw: 110.0 * qty as f64 };
         let balance = Balance { positions: vec![position("A", 3), position("B", 0)], cash_krw: 0.0, total_eval_krw: 0.0, fx_krw: None, engine_only: false };
         assert_eq!(held(Some(&balance)).unwrap().iter().map(|p| p.code.as_str()).collect::<Vec<_>>(), ["A"]);
         assert!(held(None).is_none(), "잔고를 모르면 빈 목록과 구분한다");

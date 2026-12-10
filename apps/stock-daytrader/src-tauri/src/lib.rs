@@ -1,6 +1,7 @@
 pub mod accuracy;
 pub mod backtest;
 pub mod broker;
+pub mod quantity;
 pub mod clock;
 pub mod commands;
 pub mod config;

@@ -74,7 +74,7 @@ pub fn label(name: &str, code: &str) -> String {
     if name.is_empty() { code.into() } else { format!("{name}({code})") }
 }
 
-pub fn fill_text(market: Market, side: Side, label: &str, qty: u64, price: f64) -> String {
+pub fn fill_text(market: Market, side: Side, label: &str, qty: impl std::fmt::Display, price: f64) -> String {
     let side = match side {
         Side::Buy => "매수",
         Side::Sell => "매도",

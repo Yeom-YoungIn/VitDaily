@@ -6,7 +6,7 @@ import {
 } from "lightweight-charts";
 import { shiftHm } from "../../clock";
 import type { ChartView, Market } from "../../types";
-import { number, signedPct, tone, won } from "../../pages/screenControls";
+import { number, shares, signedPct, tone, won } from "../../pages/screenControls";
 import { Card } from "../common/Card";
 import { useThemeVersion } from "../../theme";
 
@@ -182,8 +182,8 @@ function TradingChart({ chart, kind, axis, label }: { chart: ChartView; kind: Ki
       color: l.label === "매수 기준" ? gain : l.label === "매도 기준" ? loss : muted,
     }));
     p.markers.setMarkers(chart.fills.map((f) => f.side === "Buy"
-      ? { time: minuteOf(f.time), position: "belowBar", shape: "arrowUp", color: gain, text: `매수 ${number(f.qty)}` }
-      : { time: minuteOf(f.time), position: "aboveBar", shape: "arrowDown", color: loss, text: `매도 ${number(f.qty)}` }));
+      ? { time: minuteOf(f.time), position: "belowBar", shape: "arrowUp", color: gain, text: `매수 ${shares(f.qty)}` }
+      : { time: minuteOf(f.time), position: "aboveBar", shape: "arrowDown", color: loss, text: `매도 ${shares(f.qty)}` }));
   }, [chart, kind, session, theme]);
 
   return <div ref={box} className="minute-canvas" role="img" aria-label={label} />;

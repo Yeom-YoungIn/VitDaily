@@ -66,7 +66,8 @@ fn replay(
         let mut waiting = vec![];
         for action in pending.drain(..) {
             let (code, qty, side) = match &action {
-                Action::Buy { code, qty } => (code, *qty, Side::Buy),
+                Action::BuyAmount { .. } => anyhow::bail!("정수 주문 백테스트에서 금액 주문 발생"),
+                Action::Buy { code, qty } => (code, (*qty).into(), Side::Buy),
                 Action::Sell { code, qty, .. } => (code, *qty, Side::Sell),
             };
             let Some(bar) = bars[code].get(&t) else {
@@ -80,7 +81,7 @@ fn replay(
                 } else {
                     1. - slip
                 };
-            fees += s.fee_rate * qty as f64 * price;
+            fees += s.fee_rate * qty.shares() * price;
             ensure!(session.on_fill(&Fill {
                 code: code.clone(),
                 qty,
@@ -103,7 +104,7 @@ fn replay(
             held = session.holding().is_some();
             baseline = session.realized_pnl() - fees
                 + session.holding().map_or(0., |(c, h)| {
-                    (bars[c][&t].close - h.entry_price) * h.qty as f64
+                    (bars[c][&t].close - h.entry_price) * h.qty.shares()
                 });
             if let Some(next) = &replacement {
                 if midday_eligible(

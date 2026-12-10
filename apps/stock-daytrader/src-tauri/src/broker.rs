@@ -1,3 +1,4 @@
+use crate::quantity::Quantity;
 use std::future::Future;
 
 use chrono::{NaiveDate, NaiveTime};
@@ -15,7 +16,7 @@ pub enum Side {
 pub struct Fill {
     pub side: Side,
     pub code: String,
-    pub qty: u64,
+    pub qty: Quantity,
     pub price: f64,
     pub time: NaiveTime,
 }
@@ -24,7 +25,7 @@ pub struct Fill {
 pub struct Position {
     pub code: String,
     pub name: String,
-    pub qty: u64,
+    pub qty: Quantity,
     pub avg_price: f64,
     pub current_price: f64,
     pub eval_krw: f64,
@@ -81,6 +82,18 @@ pub trait Broker: Send + Sync {
     /// 즉시 체결을 노리는 주문(국장 시장가, 미장은 시장가가 없어 현재가에 여유를 둔 지정가). 주문번호를 돌려준다
     fn market_buy(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
     fn market_sell(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
+    fn usd_buying_power(&self) -> impl Future<Output = anyhow::Result<f64>> + Send {
+        async { anyhow::bail!("달러 매수가능금액 조회 미지원") }
+    }
+    fn amount_buy(&self, _code: &str, _cents: u64, _close: NaiveTime) -> impl Future<Output = anyhow::Result<String>> + Send {
+        async { Err(Rejected("금액 주문 미지원".into()).into()) }
+    }
+    fn fractional_sell(&self, _code: &str, _qty: Quantity) -> impl Future<Output = anyhow::Result<String>> + Send {
+        async { Err(Rejected("소수점 매도 미지원".into()).into()) }
+    }
+    fn terminal_fill(&self, _id: &str) -> impl Future<Output = Option<Quantity>> + Send {
+        async { None }
+    }
     /// 국장 지정가 매수(원). 주문번호를 돌려준다
     fn limit_buy(&self, _code: &str, _qty: u64, _price: u64) -> impl Future<Output = anyhow::Result<String>> + Send {
         async { anyhow::bail!("이 증권사는 지정가 매수를 지원하지 않습니다") }
@@ -131,6 +144,18 @@ impl<B: Broker> Broker for std::sync::Arc<B> {
     }
     fn market_sell(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send {
         (**self).market_sell(code, qty)
+    }
+    fn usd_buying_power(&self) -> impl Future<Output = anyhow::Result<f64>> + Send {
+        (**self).usd_buying_power()
+    }
+    fn amount_buy(&self, code: &str, cents: u64, close: NaiveTime) -> impl Future<Output = anyhow::Result<String>> + Send {
+        (**self).amount_buy(code, cents, close)
+    }
+    fn fractional_sell(&self, code: &str, qty: Quantity) -> impl Future<Output = anyhow::Result<String>> + Send {
+        (**self).fractional_sell(code, qty)
+    }
+    fn terminal_fill(&self, id: &str) -> impl Future<Output = Option<Quantity>> + Send {
+        (**self).terminal_fill(id)
     }
     fn limit_buy(&self, code: &str, qty: u64, price: u64) -> impl Future<Output = anyhow::Result<String>> + Send {
         (**self).limit_buy(code, qty, price)
@@ -238,18 +263,18 @@ pub(crate) mod fake {
             Ok((b.close, b.time))
         }
 
-        fn fill(&self, side: Side, code: &str, qty: u64) -> anyhow::Result<String> {
+        fn fill(&self, side: Side, code: &str, qty: Quantity) -> anyhow::Result<String> {
             let (price, time) = self.last()?;
             let mut positions = self.positions.lock().unwrap();
             let idx = positions.iter().position(|p| p.code == code);
             match (side, idx) {
                 (Side::Buy, Some(i)) => {
                     let p = &mut positions[i];
-                    p.avg_price = (p.avg_price * p.qty as f64 + price * qty as f64) / (p.qty + qty) as f64;
+                    p.avg_price = (p.avg_price * p.qty.shares() + price * qty.shares()) / (p.qty + qty).shares();
                     p.qty += qty;
                 }
                 (Side::Buy, None) => positions.push(Position {
-                    code: code.into(), name: code.into(), qty, avg_price: price, current_price: price, eval_krw: price * qty as f64,
+                    code: code.into(), name: code.into(), qty, avg_price: price, current_price: price, eval_krw: price * qty.shares(),
                 }),
                 (Side::Sell, Some(i)) if positions[i].qty >= qty => {
                     positions[i].qty -= qty;
@@ -260,7 +285,7 @@ pub(crate) mod fake {
                 (Side::Sell, _) => return Err(Rejected(format!("sell {qty} exceeds holding of {code}")).into()),
             }
             let signed = if side == Side::Buy { -1.0 } else { 1.0 };
-            *self.cash.lock().unwrap() += signed * price * qty as f64;
+            *self.cash.lock().unwrap() += signed * price * qty.shares();
             let mut fills = self.fills.lock().unwrap();
             fills.push(Fill { side, code: code.into(), qty, price, time });
             Ok(fills.len().to_string())
@@ -294,21 +319,40 @@ pub(crate) mod fake {
             if let Some(msg) = self.reject_buys_with.lock().unwrap().clone() {
                 return Err(Rejected(msg).into());
             }
-            self.fill(Side::Buy, code, qty)
+            self.fill(Side::Buy, code, qty.into())
+        }
+        async fn usd_buying_power(&self) -> anyhow::Result<f64> {
+            Ok(*self.cash.lock().unwrap())
+        }
+        async fn amount_buy(&self, code: &str, cents: u64, _close: NaiveTime) -> anyhow::Result<String> {
+            let (price, _) = self.last()?;
+            let shares = cents as f64 / 100.0 / price;
+            self.fill(Side::Buy, code, format!("{shares:.6}").parse().map_err(anyhow::Error::msg)?)
+        }
+        async fn fractional_sell(&self, code: &str, qty: Quantity) -> anyhow::Result<String> {
+            self.calls.lock().unwrap().push(format!("fractional_sell:{code}"));
+            if self.fail_next_sells.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(Rejected("injected sell failure".into()).into());
+            }
+            self.fill(Side::Sell, code, qty)
+        }
+        async fn terminal_fill(&self, id: &str) -> Option<Quantity> {
+            let index = id.parse::<usize>().ok()?.checked_sub(1)?;
+            self.fills.lock().unwrap().get(index).map(|f| f.qty)
         }
         async fn limit_buy(&self, code: &str, qty: u64, price: u64) -> anyhow::Result<String> {
             self.calls.lock().unwrap().push(format!("limit:{code}@{price}"));
             if let Some(msg) = self.reject_buys_with.lock().unwrap().clone() {
                 return Err(Rejected(msg).into());
             }
-            self.fill(Side::Buy, code, qty)
+            self.fill(Side::Buy, code, qty.into())
         }
         async fn market_sell(&self, code: &str, qty: u64) -> anyhow::Result<String> {
             self.calls.lock().unwrap().push(format!("sell:{code}"));
             if self.fail_next_sells.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
                 return Err(Rejected("injected sell failure".into()).into());
             }
-            self.fill(Side::Sell, code, qty)
+            self.fill(Side::Sell, code, qty.into())
         }
         async fn cancel_order(&self, _order_id: &str) -> anyhow::Result<()> {
             Ok(())
@@ -324,7 +368,7 @@ pub(crate) mod fake {
                 let (close, _) = self.last()?;
                 for position in &mut positions {
                     position.current_price = close;
-                    position.eval_krw = position.qty as f64 * close;
+                    position.eval_krw = position.qty.shares() * close;
                 }
             }
             let total_eval_krw = cash_krw + positions.iter().map(|p| p.eval_krw).sum::<f64>();
@@ -369,9 +413,21 @@ pub(crate) mod fake {
 
             let fills = ready(b.today_fills()).unwrap();
             assert_eq!(fills.len(), 2);
-            assert_eq!(fills[1], Fill { side: Side::Sell, code: "122630".into(), qty: 10, price: 10_100.0, time: bar(9, 6, 0.0).time });
+            assert_eq!(fills[1], Fill { side: Side::Sell, code: "122630".into(), qty: 10.into(), price: 10_100.0, time: bar(9, 6, 0.0).time });
             assert!(ready(b.positions()).unwrap().is_empty());
             assert!(ready(b.market_sell("122630", 1)).is_err(), "보유보다 많이 팔 수 없다");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fractional_position_quantity_round_trips_exactly() {
+    let mut row = serde_json::to_value(Position::default()).unwrap();
+    row["qty"] = serde_json::json!("0.000001000");
+    let position = serde_json::from_value::<Position>(row.clone()).expect("one microshare");
+    assert_eq!(position.qty.to_string(), "0.000001");
+    assert_eq!(serde_json::to_value(position).unwrap()["qty"], "0.000001");
+    row["qty"] = serde_json::json!("0.0000001");
+    assert!(serde_json::from_value::<Position>(row).is_err());
 }

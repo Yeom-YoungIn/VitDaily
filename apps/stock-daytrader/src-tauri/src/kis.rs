@@ -605,15 +605,15 @@ fn parse_balance(pages: &[Value]) -> anyhow::Result<Balance> {
             let avg_price = num(row, "pchs_avg_pric")?;
             let eval_krw = num(row, "evlu_amt")?;
             if let Some(position) = positions.iter_mut().find(|p| p.code == code) {
-                let cost = position.avg_price * position.qty as f64 + avg_price * qty as f64;
-                position.qty += qty;
-                position.avg_price = cost / position.qty as f64;
+                let cost = position.avg_price * position.qty.shares() + avg_price * qty as f64;
+                position.qty += qty.into();
+                position.avg_price = cost / position.qty.shares();
                 position.eval_krw += eval_krw;
             } else {
                 positions.push(Position {
                     code: code.to_string(),
                     name: str_field(row, "prdt_name")?.to_string(),
-                    qty,
+                    qty: qty.into(),
                     avg_price,
                     current_price: num(row, "prpr")?,
                     eval_krw,
@@ -704,7 +704,7 @@ pub(crate) fn parse_fills(v: &Value) -> anyhow::Result<Vec<Fill>> {
         out.push(Fill {
             side,
             code: str_field(r, "pdno")?.to_string(),
-            qty: q,
+            qty: q.into(),
             price: num(r, "tot_ccld_amt")? / q as f64,
             time: hms(r, "ord_tmd")?,
         });
@@ -726,7 +726,7 @@ mod tests {
         let balance = parse_balance(&[fixture("balance.json")]).unwrap();
         assert_eq!(balance.positions.len(), 1);
         let position = &balance.positions[0];
-        assert_eq!((position.code.as_str(), position.qty, position.avg_price), ("122630", 100, 10_050.0));
+        assert_eq!((position.code.as_str(), position.qty, position.avg_price), ("122630", 100.into(), 10_050.0));
         assert_eq!(balance.total_eval_krw, 1_356_455.0);
 
         let err = parse_balance(&[fixture("error.json")]).unwrap_err();
@@ -765,7 +765,7 @@ mod tests {
 
         assert_eq!(parse_order(&fixture("order.json")).unwrap(), "06010:0001569157");
         let fills = parse_fills(&fixture("daily_ccld.json")).unwrap();
-        assert_eq!(fills[0], Fill { side: Side::Sell, code: "122630".into(), qty: 60, price: 10_100.0, time: t("151500") });
+        assert_eq!(fills[0], Fill { side: Side::Sell, code: "122630".into(), qty: 60.into(), price: 10_100.0, time: t("151500") });
         assert_eq!(fills[1].side, Side::Buy);
 
         let tok = parse_token(&fixture("token.json"), TradingMode::Paper).unwrap();
