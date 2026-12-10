@@ -117,7 +117,10 @@ cd src-tauri && cargo test
 
 ## 미장 Orca 자동화 등록
 
-국장 자동화와 별도로 모델마다 두 개(오전·정오)를 더 만든다. 워크스페이스는 새로운 실행, 세션은 새로 시작, 웹 검색 권한이 필요하다.
+오전·정오·회고(16:30 ET)에 자동화를 하나씩만 둔다. 각 자동화는 `docs/prompts/run-us-analysts.sh morning|midday|retro`를 실행해 모델별 애널리스트 에이전트를 `orca agent launch`로 띄운다. 모델 목록은 스크립트 안, 프롬프트는 `docs/prompts/us-morning-analyst.md`·`us-midday-analyst.md`·`docs/stock-daytrader/retro-agent-prompt.md` 한 곳에서 고친다. 띄운 에이전트는 웹 검색 권한이 필요하다.
+
+- 스크립트는 띄운 뒤 뒤에서 감시한다: Codex 훅 확인 화면은 "신뢰하지 않고 계속"으로 넘기고, 끝난 에이전트 탭과 오케스트레이터 탭을 닫는다. `US_ANALYST_TIMEOUT_MIN`(기본 30분)이 지나면 남은 탭도 닫는다. 로그는 `$TMPDIR/run-us-analysts-<시간대>.log`.
+- 자동화 프롬프트 예: "`<저장소>/docs/prompts/run-us-analysts.sh morning`을 실행하고, 출력의 실행·실패 모델 목록만 한 줄로 보고한다."
 
 Orca 일정은 한국 시간으로 넣는다. **미국 서머타임이 바뀌는 날(3월 둘째 일요일, 11월 첫째 일요일)마다 등록 시각을 바꿔야 한다.** 앱은 미국 동부 시각으로 동작하므로 앱 설정은 바꿀 필요 없다.
 
@@ -125,8 +128,8 @@ Orca 일정은 한국 시간으로 넣는다. **미국 서머타임이 바뀌는
 
 | 자동화 | 프롬프트 | 미국 동부 | 한국 시간(겨울) | 한국 시간(서머타임) | 출력 |
 | --- | --- | --- | --- | --- | --- |
-| 오전 판단 | `orca/us-judgment-prompt.md` | 08:50 (월–금) | 22:50 월–금 | 21:50 월–금 | `us/judgments/<미국 날짜>/<MODEL_ID>.json` |
-| 정오 재판단 | `orca/us-midday-prompt.md` | 11:00 (월–금) | 01:00 화–토 | 00:00 화–토 | `us/judgments/<미국 날짜>/midday/<MODEL_ID>.json` |
+| 오전 판단 | `docs/prompts/us-morning-analyst.md` | 08:50 (월–금) | 22:50 월–금 | 21:50 월–금 | `us/judgments/<미국 날짜>/<MODEL_ID>.json` |
+| 정오 재판단 | `docs/prompts/us-midday-analyst.md` | 11:00 (월–금) | 01:00 화–토 | 00:00 화–토 | `us/judgments/<미국 날짜>/midday/<MODEL_ID>.json` |
 
 앱 시각(미국 동부): 판단 마감 09:05, 계획 09:10, 개장 09:30, 진입 시작 09:35, 무효화 종료 10:30, 정오 상황 파일(`us/context/midday.json`) 10:40, 재판단 마감 11:25, 오후 계획 11:30, 전량 정리 15:45, 일 마감(일지·채점·`us/context/latest.json`) 16:00. 겨울에는 한국 22:50/23:10/01:00, 서머타임에는 한 시간씩 이르다.
 

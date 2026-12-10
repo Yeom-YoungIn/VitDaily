@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# 미장 애널리스트를 모델별 Orca 에이전트로 띄우고, 뒤에서 감시하다 끝나면 탭을 닫는다.
+# 사용: run-us-analysts.sh morning|midday|retro  (DRY_RUN=1 이면 명령만 출력, 감시는 하지 않음)
+set -euo pipefail
+
+dir=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$dir/../.." && pwd)
+
+close_tab() { orca terminal close --terminal "$1" --tab >/dev/null 2>&1 || true; }
+
+# 띄운 터미널을 돌며 Codex 훅 확인 화면은 "신뢰하지 않고 계속"으로 넘기고, 끝난 에이전트 탭은 닫는다.
+# 마지막에 오케스트레이터 자신의 탭(첫 인자)도 닫는다.
+supervise() {
+  local own=$1; shift
+  local pending=("$@") next terms agents pane state h
+  local deadline=$(( $(date +%s) + ${US_ANALYST_TIMEOUT_MIN:-30} * 60 ))
+  while [ ${#pending[@]} -gt 0 ] && [ "$(date +%s)" -lt "$deadline" ]; do
+    sleep 15
+    terms=$(orca terminal list --json 2>/dev/null) || continue
+    agents=$(orca agent list --json 2>/dev/null) || continue
+    next=()
+    for h in "${pending[@]}"; do
+      pane=$(jq -r --arg h "$h" '.result.terminals[] | select(.handle == $h) | "\(.tabId):\(.leafId)"' <<<"$terms")
+      [ -n "$pane" ] || { echo "$(date +%T) 이미 닫힘: $h"; continue; }
+      state=$(jq -r --arg p "$pane" '[.result.agents[] | select(.paneKey == $p) | .state][0] // ""' <<<"$agents")
+      if [ "$state" = done ]; then
+        close_tab "$h"; echo "$(date +%T) 완료·닫음: $h"; continue
+      fi
+      if orca terminal read --terminal "$h" --screen 2>/dev/null | grep -q 'Continue without trusting'; then
+        orca terminal send --terminal "$h" --text 3 >/dev/null 2>&1 || true
+        echo "$(date +%T) 훅 확인 화면 넘김: $h"
+      fi
+      next+=("$h")
+    done
+    pending=(${next[@]+"${next[@]}"})
+  done
+  for h in ${pending[@]+"${pending[@]}"}; do close_tab "$h"; echo "$(date +%T) 시간 초과·닫음: $h"; done
+  [ -z "$own" ] || close_tab "$own"
+}
+
+if [ "${1:-}" = supervise ]; then shift; supervise "$@"; exit 0; fi
+
+slot=${1:?사용: run-us-analysts.sh morning|midday|retro}
+
+# MODEL_ID  에이전트  모델  추론강도 — 모델 추가·제거는 여기서만 한다
+case $slot in
+  morning|midday)
+    prompt_file="$dir/us-$slot-analyst.md"
+    extra=""
+    models='
+claude-opus-5-5-high    claude  claude-opus-5-5    high
+claude-sonnet-5-5-high  claude  claude-sonnet-5-5  high
+codex-astra-6.2-high    codex   gpt-6.2-astra      high
+codex-sol-6.2-high      codex   gpt-6.2-sol        high
+codex-sol-6.2-max       codex   gpt-6.2-sol        max
+' ;;
+  retro)
+    prompt_file="$repo/docs/stock-daytrader/retro-agent-prompt.md"
+    extra=" 문서의 MODEL_ID와 MARKET은 위 값으로 바꿔 쓴다."
+    models='
+claude-opus-5-5-medium  claude  claude-opus-5-5    medium
+codex-sol-6.2-high      codex   gpt-6.2-sol        high
+' ;;
+  *) echo "알 수 없는 시간대: $slot" >&2; exit 1 ;;
+esac
+[ -f "$prompt_file" ] || { echo "프롬프트 없음: $prompt_file" >&2; exit 1; }
+
+failed=() handles=()
+while read -r id agent model effort; do
+  [ -n "$id" ] || continue
+  prompt="MODEL_ID: $id${extra:+
+MARKET: us}
+
+$prompt_file 를 처음부터 끝까지 읽고 그 지시를 그대로 따른다.$extra"
+  cmd=(orca agent launch --agent "$agent" --model "$model" --effort "$effort"
+       --surface terminal --worktree "path:$repo" --prompt "$prompt" --json)
+  if [ -n "${DRY_RUN:-}" ]; then echo "${cmd[*]}"; echo "실행: $id"; continue; fi
+  if out=$("${cmd[@]}"); then
+    echo "실행: $id"
+    h=$(jq -r '.result.outcome.handle // empty' <<<"$out")
+    [ -z "$h" ] || handles+=("$h")
+  else
+    echo "실패: $id" >&2
+    failed+=("$id")
+  fi
+done <<<"$models"
+
+if [ -z "${DRY_RUN:-}" ]; then
+  log="${TMPDIR:-/tmp}/run-us-analysts-$slot.log"
+  # 오케스트레이터 턴이 끝난 뒤에도 돌도록 분리해서 띄운다
+  nohup "$0" supervise "${ORCA_TERMINAL_HANDLE:-}" ${handles[@]+"${handles[@]}"} >"$log" 2>&1 </dev/null &
+  echo "감시 시작: 에이전트 ${#handles[@]}개, 로그 $log"
+fi
+
+[ ${#failed[@]} -eq 0 ] || { echo "실행 실패 모델: ${failed[*]}" >&2; exit 1; }
