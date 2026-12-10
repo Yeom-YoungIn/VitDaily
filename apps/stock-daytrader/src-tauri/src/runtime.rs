@@ -1099,7 +1099,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     }
 
     /// 취소하지 못한 매수는 늦게 체결될 수 있으므로 그날 신규 진입을 끊는다.
-    /// 매도는 다시 내도 이전 주문이 살아 있으면 매도가능수량 초과로 거부된다.
+    /// 토스는 미종결 매도의 잔량을 장부에 예약해 재시도 시 봇의 매도 가능 수량을 초과하는 주문을 거부한다.
     async fn cancel_and_fail(&mut self, p: Pending, why: &str) {
         let cancelled = match &p.order_id {
             Some(id) => self.broker.cancel_order(id).await.map_err(|e| log::warn!("cancel {id} failed: {e:#}")).is_ok(),
