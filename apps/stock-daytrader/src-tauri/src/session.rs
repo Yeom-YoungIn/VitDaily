@@ -172,9 +172,12 @@ impl DaySession {
         {
             return vec![];
         }
-        let (Some((_, s)), Some(i)) = (&mut self.strategy, &self.plan.instrument) else {
+        let (Some((regime, s)), Some(i)) = (&mut self.strategy, &self.plan.instrument) else {
             return vec![];
         };
+        if *regime == Regime::Sideways && self.times.sideways_entry_until.is_some_and(|until| bar.time >= until) {
+            return vec![];
+        }
         if s.on_bar(bar, &ctx(false)) != Signal::Enter {
             return vec![];
         }
@@ -612,6 +615,18 @@ mod tests {
     fn session_with(p: DayPlan) -> DaySession {
         let s = Settings::default();
         DaySession::new(p, s.risk, DayTimes::from(&s.times).unwrap(), false)
+    }
+
+    #[test]
+    fn sideways_does_not_buy_from_entry_cutoff() {
+        let mut s = session_with(plan(Regime::Sideways, "069500", StrategyKind::OpenEntry));
+        assert_eq!(step(&mut s, t(14, 0), 10_000.0), vec![]);
+    }
+
+    #[test]
+    fn up_still_buys_after_sideways_cutoff() {
+        let mut s = session_with(plan(Regime::Up, CODE, StrategyKind::OpenEntry));
+        assert_eq!(step(&mut s, t(14, 0), 10_000.0), vec![Action::Buy { code: CODE.into(), qty: 100 }]);
     }
 
     #[test]

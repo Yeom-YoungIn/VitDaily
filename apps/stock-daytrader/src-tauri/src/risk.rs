@@ -10,6 +10,7 @@ pub struct DayTimes {
     pub entry_start: NaiveTime,
     pub invalidation_until: NaiveTime,
     pub force_close: NaiveTime,
+    pub sideways_entry_until: Option<NaiveTime>,
 }
 
 impl DayTimes {
@@ -18,6 +19,7 @@ impl DayTimes {
             entry_start: parse_hm(&t.entry_start)?,
             invalidation_until: parse_hm(&t.invalidation_until)?,
             force_close: parse_hm(&t.force_close)?,
+            sideways_entry_until: t.sideways_entry_until.as_deref().map(parse_hm).transpose()?,
         })
     }
 }
