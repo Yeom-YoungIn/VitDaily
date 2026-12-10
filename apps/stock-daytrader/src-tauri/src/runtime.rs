@@ -1,3 +1,4 @@
+use crate::quantity::Quantity;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -436,7 +437,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
 ) -> anyhow::Result<bool> {
     let market = settings.market;
     let at = |date, t| market.at(date, t);
-    let times = DayTimes::from(&settings.times)?;
+    let mut times = DayTimes::from(&settings.times)?;
     let plan_time = parse_hm(&settings.times.plan)?;
     let day_close = parse_hm(&settings.times.day_close)?;
     let midday_context = parse_hm(&settings.times.midday_context)?;
@@ -508,7 +509,10 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         (v.afternoon, v.can_resume, v.resume_block, v.midday_eligible) = (None, false, None, false);
     }
 
+    let fractional = fractional_plan(settings, &plan);
+    if fractional { times.force_close = settings.us.fractional_close()?; }
     let mut session = DaySession::new(plan.clone(), settings.risk.clone(), times.clone(), mode == StartupMode::ExitOnly);
+    session.configure_orders(fractional, times.force_close);
     if let Some(p) = &carry {
         session.adopt_holding(&p.code, Holding { entry_price: p.avg_price, qty: p.qty });
     }
@@ -547,6 +551,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         applied: None,
         pending: None,
         sell_failures: 0,
+        fractional_carry_notified: false,
         buy_reject_alerted: Vec::new(),
         positions_unknown: !positions_ok,
         morning: plan,
@@ -752,7 +757,7 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     let scores = rolling_scores(&journal::to_scored(&history), s.vote.window_days);
     let decision = decide(judgments, &scores, &s.vote);
     // 미장만: 투입금으로 1주도 못 사는 날은 쉼이다(국장은 계획을 두고 진입만 하지 않는다). 현재가를 모르면 계획대로 둔다.
-    if s.market == Market::Us {
+    if s.market == Market::Us && !fractional_plan(s, &plan_for(s, date, decision.clone())) {
         if let Some(code) = plan_for(s, date, decision.clone()).instrument.map(|i| i.code) {
             match broker.last_price(&code).await {
                 Ok(price) if (s.daily_budget_krw as f64 / price).floor() < 1.0 => return checked(RestReason::BudgetBelowOneShare),
@@ -842,7 +847,7 @@ struct Pending {
     action: Action,
     /// 결과를 모르는 주문은 번호도 모른다.
     order_id: Option<String>,
-    filled: u64,
+    filled: Quantity,
     ticks: u32,
 }
 
@@ -884,9 +889,10 @@ struct DayRun<'a, B, N> {
     /// 재계획으로 분봉 종목을 바꾸기 전 마지막 종가. 새 종목 분봉이 끝내 안 와도 강제 정리 봉을 만든다.
     prev_close: Option<f64>,
     /// (방향, 종목) → 세션에 넣은 (누적 수량, 누적 금액). None이면 기준을 아직 못 잡았다.
-    applied: Option<BTreeMap<(Side, String), (u64, f64)>>,
+    applied: Option<BTreeMap<(Side, String), (Quantity, f64)>>,
     pending: Option<Pending>,
     sell_failures: u32,
+    fractional_carry_notified: bool,
     /// 외부 요인 매수 거절 알림(실전은 Slack 포함)을 보낸 사유. 사유별로 하루 한 번만 보낸다.
     buy_reject_alerted: Vec<&'static str>,
     /// 시작 때 잔고 조회가 실패했으면 성공할 때까지 틱마다 다시 읽는다.
@@ -971,12 +977,18 @@ fn missing_ranges(have: &BTreeSet<NaiveTime>, from: NaiveTime, to: NaiveTime) ->
     out
 }
 
-fn totals(fills: &[Fill]) -> BTreeMap<(Side, String), (u64, f64, NaiveTime)> {
-    let mut m: BTreeMap<(Side, String), (u64, f64, NaiveTime)> = BTreeMap::new();
+fn fractional_plan(s: &Settings, plan: &DayPlan) -> bool {
+    s.market == Market::Us && s.mode == TradingMode::Live
+        && matches!(plan.decision, Decision::Trade { regime: crate::judgment::Regime::Sideways, .. })
+        && plan.instrument.as_ref().is_some_and(|i| i.code == s.mapping.sideways.code)
+}
+
+fn totals(fills: &[Fill]) -> BTreeMap<(Side, String), (Quantity, f64, NaiveTime)> {
+    let mut m: BTreeMap<(Side, String), (Quantity, f64, NaiveTime)> = BTreeMap::new();
     for f in fills {
-        let e = m.entry((f.side, f.code.clone())).or_insert((0, 0.0, f.time));
+        let e = m.entry((f.side, f.code.clone())).or_insert((0.into(), 0.0, f.time));
         e.0 += f.qty;
-        e.1 += f.price * f.qty as f64;
+        e.1 += f.price * f.qty.shares();
         e.2 = e.2.max(f.time);
     }
     m
@@ -996,7 +1008,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     }
 
     /// 시작 전에 이미 있던 오늘 체결은 세션에 넣지 않는다(재시작 대비).
-    async fn fills_baseline(&mut self) -> Option<BTreeMap<(Side, String), (u64, f64)>> {
+    async fn fills_baseline(&mut self) -> Option<BTreeMap<(Side, String), (Quantity, f64)>> {
         match self.broker.today_fills().await {
             Ok(f) => Some(totals(&f).into_iter().map(|(k, (q, a, _))| (k, (q, a))).collect()),
             Err(e) => {
@@ -1015,16 +1027,16 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         let Some(applied) = self.applied.as_mut() else { return };
         let mut applied_any = false;
         for ((side, code), (q, amt, time)) in totals(&fills) {
-            let done = applied.entry((side, code.clone())).or_insert((0, 0.0));
+            let done = applied.entry((side, code.clone())).or_insert((0.into(), 0.0));
             if q <= done.0 {
                 continue;
             }
             let dq = q - done.0;
-            let fill = Fill { side, code, qty: dq, price: (amt - done.1) / dq as f64, time };
+            let fill = Fill { side, code, qty: dq, price: (amt - done.1) / dq.shares(), time };
             *done = (q, amt);
             if let Some(p) = self.pending.as_mut() {
                 let (s, c) = match &p.action {
-                    Action::Buy { code, .. } => (Side::Buy, code),
+                    Action::Buy { code, .. } | Action::BuyAmount { code, .. } => (Side::Buy, code),
                     Action::Sell { code, .. } => (Side::Sell, code),
                 };
                 if s == fill.side && *c == fill.code {
@@ -1056,7 +1068,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                 (self.slack)(&crate::slack::fill_text(market, fill.side, &label, fill.qty, fill.price));
                 if fill.side == Side::Sell {
                     if let Some(entry) = sold_entry {
-                        let (amount, cost) = (fill.qty as f64 * fill.price, fill.qty as f64 * entry);
+                        let (amount, cost) = (fill.qty.shares() * fill.price, fill.qty.shares() * entry);
                         *self.sell_pnl.entry(fill.code.clone()).or_default() += amount - cost - self.settings.fee_rate * (amount + cost);
                     }
                     let still_held = [self.session.holding(), self.session.carry()].into_iter().flatten().any(|(code, _)| code == fill.code);
@@ -1080,10 +1092,16 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     /// 전량 체결이면 풀고, pending_ticks 틱이 지나도 남으면 취소 후 실패 처리한다.
     async fn check_pending(&mut self) {
         let Some(p) = self.pending.as_mut() else { return };
-        let qty = match &p.action {
-            Action::Buy { qty, .. } | Action::Sell { qty, .. } => *qty,
+        let complete = match &p.action {
+            Action::Buy { qty, .. } => p.filled >= *qty,
+            Action::Sell { qty, .. } => p.filled >= *qty,
+            Action::BuyAmount { .. } => match &p.order_id {
+                Some(id) => self.broker.terminal_fill(id).await == Some(p.filled),
+                None => false,
+            },
         };
-        if p.filled >= qty {
+        if complete {
+            if matches!(p.action, Action::BuyAmount { .. }) { self.session.finish_pending(&p.action); }
             if matches!(p.action, Action::Sell { .. }) {
                 self.sell_failures = 0;
             }
@@ -1105,7 +1123,11 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             Some(id) => self.broker.cancel_order(id).await.map_err(|e| log::warn!("cancel {id} failed: {e:#}")).is_ok(),
             None => false,
         };
-        if !cancelled && matches!(p.action, Action::Buy { .. }) {
+        if cancelled && matches!(p.action, Action::BuyAmount { .. }) {
+            self.session.block_entries();
+            (self.notify)("금액 매수의 최종 체결을 확인하지 못해 오늘은 추가 진입을 중단합니다");
+        }
+        if !cancelled && matches!(p.action, Action::Buy { .. } | Action::BuyAmount { .. }) {
             self.session.block_entries();
             if p.order_id.is_some() {
                 (self.notify)("매수 주문 취소에 실패해 오늘은 더 진입하지 않습니다");
@@ -1117,17 +1139,18 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     /// 전송 오류·타임아웃 등으로 접수 여부를 모른다. 대기로 두고 체결 조회로 맞춘다.
     fn order_unknown(&mut self, a: Action, why: &str) {
         self.error("Order Worker", format!("주문 결과 불명 {a:?}: {why}"));
-        if matches!(a, Action::Buy { .. }) {
+        if matches!(a, Action::Buy { .. } | Action::BuyAmount { .. }) {
             self.session.block_entries();
             (self.notify)(&format!("매수 결과를 알 수 없어 오늘은 더 진입하지 않습니다: {why}"));
         }
-        self.pending = Some(Pending { action: a, order_id: None, filled: 0, ticks: 0 });
+        self.pending = Some(Pending { action: a, order_id: None, filled: 0.into(), ticks: 0 });
     }
 
     fn order_failed(&mut self, a: &Action, why: &str) {
         self.error("Order Worker", format!("주문 실패 {a:?}: {why}"));
         self.session.on_order_failed(a);
         match a {
+            Action::BuyAmount { code, .. } => { self.session.pause_buys(); (self.notify)(&format!("금액 매수 실패 {code}: {why}")); }
             Action::Buy { code, qty } => match external_reject(why) {
                 Some(cause) => {
                     self.session.pause_buys();
@@ -1154,9 +1177,25 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.bars.values().next_back().filter(|_| self.feed_code.as_deref() == Some(code)).map(|b| b.close)
     }
 
-    async fn execute(&mut self, actions: Vec<Action>) {
+    async fn execute(&mut self, actions: Vec<Action>, now: NaiveTime) {
         for a in actions {
             let res = match &a {
+                Action::BuyAmount { .. } if now < Market::Us.open() || now >= self.times.force_close => Err(Rejected("소수점 진입 시간 종료".into()).into()),
+                Action::BuyAmount { code, budget } => match self.broker.usd_buying_power().await {
+                    Ok(cash) => match self.settings.us.fractional_cents(*budget, cash) {
+                        Some(cents) => self.broker.amount_buy(code, cents, self.times.force_close).await,
+                        None => Err(Rejected("소수점 매수 가능 금액이 최소 금액 미만이거나 설정이 잘못되었습니다".into()).into()),
+                    },
+                    Err(e) => Err(Rejected(format!("매수가능금액 조회 실패: {e:#}")).into()),
+                },
+                Action::Sell { code, qty, .. } if self.settings.market == Market::Us
+                    && (qty.is_fractional() || code == &self.settings.mapping.sideways.code && fractional_plan(self.settings, self.session.plan())) => {
+                    if now >= config::fractional_deadline() || now < Market::Us.open() {
+                        self.session.finish_pending(&a);
+                        continue;
+                    }
+                    self.broker.fractional_sell(code, *qty).await
+                }
                 Action::Buy { code, qty } => match self.settings.buy_limit_offset(code) {
                     Some(offset) => {
                         let last = match self.cached_close(code) {
@@ -1170,12 +1209,12 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                     }
                     None => self.broker.market_buy(code, *qty).await,
                 },
-                Action::Sell { code, qty, .. } => self.broker.market_sell(code, *qty).await,
+                Action::Sell { code, qty, .. } => match qty.whole() { Some(q) => self.broker.market_sell(code, q).await, None => Err(Rejected("소수점 매도 미지원".into()).into()) },
             };
             match res {
                 Ok(order_id) => {
                     record_event(self.dir, Level::Info, "Order Worker", "주문 접수", Some(format!("{a:?}, 주문번호 {order_id}")));
-                    self.pending = Some(Pending { action: a, order_id: Some(order_id), filled: 0, ticks: 0 });
+                    self.pending = Some(Pending { action: a, order_id: Some(order_id), filled: 0.into(), ticks: 0 });
                 }
                 Err(e) if e.downcast_ref::<Rejected>().is_some() => self.order_failed(&a, &format!("{e:#}")),
                 Err(e) => self.order_unknown(a, &format!("{e:#}")),
@@ -1223,6 +1262,19 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.reconcile().await;
         self.check_pending().await;
 
+        let fractional = fractional_plan(self.settings, self.session.plan());
+        if self.settings.market == Market::Us && now >= config::fractional_deadline() && !self.fractional_carry_notified {
+            if let Some((code, h)) = [self.session.holding(), self.session.carry()].into_iter().flatten()
+                .find(|(code, h)| h.qty.is_fractional() || (fractional && *code == self.settings.mapping.sideways.code)) {
+                (self.notify)(&format!("소수점 주문 접수 종료. {code} {}주는 이월하며 다음 거래일 개장 후 정리합니다", h.qty));
+                self.fractional_carry_notified = true;
+            }
+        }
+        if fractional && now >= self.times.force_close {
+            let actions = self.session.end_day(ExitReason::ForceClose);
+            self.execute(actions, now).await;
+        }
+
         let mut market_data_ok = match self.broker.index_minute_bars().await {
             Ok(bars) => {
                 self.index.extend(bars.into_iter().map(|b| (b.time, b)));
@@ -1265,6 +1317,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         for bar in new {
             self.fed_until = Some(bar.time);
             let (ended, base) = (self.session.ended(), self.session.day_open());
+            if fractional && now >= self.times.force_close { continue; }
             let actions = self.session.on_bar(&bar, index_open, index_last);
             if ended.is_none() && self.session.ended() == Some(ExitReason::Invalidated) {
                 let mut msg = format!("판단 틀림으로 오늘 거래 종료: 지수 시가 {index_open:.2} → 현재 {index_last:.2} ({:+.2}%)", (index_last / index_open - 1.0) * 100.0);
@@ -1277,7 +1330,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             if base.is_none() {
                 self.log_base();
             }
-            self.execute(actions).await;
+            self.execute(actions, now).await;
         }
         if !self.midday_context_done && now >= self.midday_context {
             self.midday_context_done = true;
@@ -1521,7 +1574,11 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
 
     /// 세션을 새 계획으로 바꾸고 나온 매도를 낸다. 이후 새 종목 분봉을 받는다(옛 보유분 매도 재시도도 이 분봉으로 돈다).
     async fn apply_replan(&mut self, plan: DayPlan, now: NaiveTime) -> Result<(), ReplanRefusal> {
+        let fractional = fractional_plan(self.settings, &plan);
+        let close = if fractional { self.settings.us.fractional_close() } else { parse_hm(&self.settings.times.force_close) }.unwrap_or(NaiveTime::MIN);
         let actions = self.session.replan(plan, now)?;
+        self.times.force_close = close;
+        self.session.configure_orders(fractional, close);
         // 새 전략의 기준가는 replan 뒤 첫 분봉이다. 그 전 분봉(오전 쉼이라 안 넣었거나 조회 실패로 밀린 것)은 넣지 않는다.
         self.fed_until = Some(self.fed_until.map_or(now, |f| f.max(now)));
         let code = self.session.plan().instrument.as_ref().map(|i| i.code.clone());
@@ -1535,7 +1592,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             self.feed_code = code;
             self.feed_name.clear();
         }
-        self.execute(actions).await;
+        self.execute(actions, now).await;
         Ok(())
     }
 
@@ -1546,7 +1603,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             self.cancel_and_fail(p, "오늘 중지로 취소").await;
         }
         let actions = self.session.user_stop();
-        self.execute(actions).await;
+        self.execute(actions, now).await;
         self.update_view(now);
     }
 
@@ -1856,15 +1913,27 @@ mod tests {
     }
 
     /// 미장 하루(09:10 계획 + 09:30~16:00 매분)를 가짜 브로커로 돌린다. 종목 분봉은 09:00부터 80달러.
-    fn run_us_day(budget_usd: u64) -> (tempfile::TempDir, FakeBroker) {
+    fn run_us_day(budget_usd: u64, regime: Regime, midday: Option<Regime>, sell_failures: u32) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
         let dir = tempfile::tempdir().unwrap();
         for m in ["a", "b"] {
-            write_json_atomic(&dir.path().join(format!("judgments/{}/{m}.json", date())), &judgment(date(), m, Regime::Up)).unwrap();
+            write_json_atomic(&dir.path().join(format!("judgments/{}/{m}.json", date())), &judgment(date(), m, regime)).unwrap();
+            if let Some(vote) = midday {
+                write_json_atomic(&dir.path().join(format!("judgments/{}/midday/{m}.json", date())), &judgment(date(), m, vote)).unwrap();
+            }
         }
         let bars = |close: f64| (9 * 60..=16 * 60).map(|m| Bar { time: t(m / 60, m % 60), open: close, high: close, low: close, close, volume: 1 }).collect::<Vec<_>>();
-        let broker = FakeBroker::new(bars(80.0), bars(500.0), 100_000.0);
+        let mut instrument_bars = bars(80.0);
+        if regime == Regime::Sideways {
+            instrument_bars[0].open = 81.0;
+        }
+        if midday == Some(Regime::Sideways) {
+            for bar in instrument_bars.iter_mut().filter(|b| b.time > t(11, 30)) { bar.open = 81.0; }
+        }
+        let broker = FakeBroker::new(instrument_bars, bars(500.0), 100_000.0);
+        broker.fail_next_sells.store(sell_failures, std::sync::atomic::Ordering::SeqCst);
         let mut settings = Settings::default();
         settings.us.engines.live.daily_budget_krw = budget_usd;
+        settings.mode = TradingMode::Live;
         settings.us.monthly_base_usd = 1_000.0;
         let settings = settings.for_engine(Market::Us, TradingMode::Live);
         let mut ticks = vec![t(9, 10)];
@@ -1873,24 +1942,56 @@ mod tests {
         let (_tx, mut rx) = mpsc::unbounded_channel();
         let view = Mutex::new(RuntimeView::default());
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &|_: &str| {}, &|_: &str| {}, &|_| true)).unwrap();
-        (dir, broker)
+        let messages = Mutex::new(vec![]);
+        let notify = |msg: &str| messages.lock().unwrap().push((*broker.now.lock().unwrap(), msg.to_owned()));
+        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &notify, &|_: &str| {}, &|_| true)).unwrap();
+        (dir, broker, messages.into_inner().unwrap())
     }
 
     #[test]
     fn us_day_trades_on_new_york_times() {
-        let (dir, broker) = run_us_day(1_000);
+        let (dir, broker, _) = run_us_day(1_000, Regime::Up, None, 0);
         let fills: Vec<_> = broker.fills.lock().unwrap().iter().map(|f| (f.side, f.code.clone(), f.qty, f.time)).collect();
-        assert_eq!(fills, [(Side::Buy, "TQQQ".to_string(), 12, t(9, 36)), (Side::Sell, "TQQQ".to_string(), 12, t(15, 45))], "진입 09:36(09:35 봉 완성 후), 전량 정리 15:45");
+        assert_eq!(fills, [(Side::Buy, "TQQQ".to_string(), 12.into(), t(9, 36)), (Side::Sell, "TQQQ".to_string(), 12.into(), t(15, 45))], "진입 09:36(09:35 봉 완성 후), 전량 정리 15:45");
         assert!(dir.path().join(format!("bars/{}/index.json", date())).exists());
     }
 
     #[test]
     fn us_day_rests_when_budget_buys_no_share() {
-        let (dir, broker) = run_us_day(50);
+        let (dir, broker, _) = run_us_day(50, Regime::Up, None, 0);
         assert!(broker.fills.lock().unwrap().is_empty());
         let r: DayRecord = read_json(&dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap();
         assert_eq!(r.plan.decision, Decision::Rest { reason: RestReason::BudgetBelowOneShare });
+    }
+
+    #[test]
+    fn fractional_sideways_day_buys_below_one_share_and_closes_early() {
+        let (dir, broker, _) = run_us_day(50, Regime::Sideways, None, 0);
+        let r: DayRecord = read_json(&dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap();
+        assert!(matches!(r.plan.decision, Decision::Trade { regime: Regime::Sideways, .. }), "{:?}", r.plan.decision);
+        let fills = broker.fills.lock().unwrap();
+        assert_eq!(fills.len(), 2);
+        assert_eq!(fills[0].qty.to_string(), "0.621875");
+        assert_eq!((fills[1].qty, fills[1].time), (fills[0].qty, t(14, 50)));
+    }
+
+    #[test]
+    fn fractional_cutoff_notifies_and_ends_sell_retries() {
+        let (_, broker, messages) = run_us_day(50, Regime::Sideways, None, 100);
+        assert_eq!(broker.fills.lock().unwrap().len(), 1);
+        assert_eq!(broker.calls.lock().unwrap().iter().filter(|c| c.starts_with("fractional_sell:")).count(), 10);
+        assert!(messages.iter().any(|(at, msg)| *at == Some(t(15, 0)) && msg.contains("이월")));
+    }
+
+    #[test]
+    fn midday_fractional_mode_follows_new_plan() {
+        for (morning, afternoon, close) in [(Regime::Up, Regime::Sideways, t(14, 50)), (Regime::Sideways, Regime::Down, t(15, 45))] {
+            let (_, broker, _) = run_us_day(1000, morning, Some(afternoon), 0);
+            let fills = broker.fills.lock().unwrap();
+            assert_eq!(fills.len(), 4, "{morning:?} -> {afternoon:?}: {fills:?}");
+            assert_eq!(fills[2].qty.is_fractional(), afternoon == Regime::Sideways);
+            assert_eq!((fills[3].side, fills[3].time, fills[3].qty), (Side::Sell, close, fills[2].qty));
+        }
     }
 
     #[test]
@@ -2015,7 +2116,7 @@ mod tests {
     fn backfill_runs_after_orders_in_the_same_tick() {
         let mut day = Day::new();
         day.broker.window = Some(30);
-        day.broker.positions.lock().unwrap().push(Position { code: "122630".into(), name: String::new(), qty: 10, avg_price: 10_000.0, current_price: 10_000.0, eval_krw: 100_000.0 });
+        day.broker.positions.lock().unwrap().push(Position { code: "122630".into(), name: String::new(), qty: 10.into(), avg_price: 10_000.0, current_price: 10_000.0, eval_krw: 100_000.0 });
         day.saved_until_1030();
         day.run_from(t(12, 0));
         let calls = day.calls();
@@ -2265,7 +2366,7 @@ mod tests {
         let rr = StrategyKind::RangeRevert { band_pct: 0.3 };
         let line = |l: &str, p: f64| ChartLine { label: l.into(), price: p };
         assert_eq!(chart_lines(Some(&rr), Some(10_000.0), None, 1.5), vec![line("매수 기준", 9_970.0), line("매도 기준", 10_000.0)]);
-        let h = Holding { entry_price: 10_000.0, qty: 1 };
+        let h = Holding { entry_price: 10_000.0, qty: 1.into() };
         assert_eq!(chart_lines(Some(&StrategyKind::OpenEntry), None, Some(&h), 1.5), vec![line("손절선", 9_850.0)]);
         let risk = Settings::default().risk;
         assert_eq!(trailing_line(Some(10_150.0), &h, &risk), None, "시작 전에는 그리지 않는다");
@@ -2784,7 +2885,7 @@ mod tests {
         let day = Day::new();
         day.run();
         let fills = day.broker.fills.lock().unwrap().clone();
-        assert_eq!(fills.iter().map(|f| (f.side, f.qty, f.time)).collect::<Vec<_>>(), [(Side::Buy, 100, t(9, 6)), (Side::Sell, 100, t(15, 15))]);
+        assert_eq!(fills.iter().map(|f| (f.side, f.qty, f.time)).collect::<Vec<_>>(), [(Side::Buy, 100.into(), t(9, 6)), (Side::Sell, 100.into(), t(15, 15))]);
         let r = day.record();
         assert!(matches!(r.plan.decision, Decision::Trade { regime: Regime::Up, .. }));
         assert_eq!(r.judgments.len(), 2);
@@ -2848,7 +2949,7 @@ mod tests {
 
     fn carry_broker() -> FakeBroker {
         let b = FakeBroker::new(flat(10_000.0), flat(1000.0), 10_000_000.0);
-        b.positions.lock().unwrap().push(crate::broker::Position { code: "122630".into(), qty: 10, avg_price: 9_000.0, ..Default::default() });
+        b.positions.lock().unwrap().push(crate::broker::Position { code: "122630".into(), qty: 10.into(), avg_price: 9_000.0, ..Default::default() });
         b
     }
 
@@ -2858,7 +2959,7 @@ mod tests {
         day.broker = carry_broker();
         day.broker.fail_next_positions.store(2, std::sync::atomic::Ordering::SeqCst); // 시작 + 첫 틱
         day.run();
-        let fills: Vec<(Side, u64)> = day.broker.fills.lock().unwrap().iter().map(|f| (f.side, f.qty)).collect();
+        let fills: Vec<(Side, u64)> = day.broker.fills.lock().unwrap().iter().map(|f| (f.side, f.qty.whole().unwrap())).collect();
         assert_eq!(fills, [(Side::Sell, 10)], "잔고를 다시 읽으면 이월분만 팔고 새로 사지 않는다");
         let r = day.record();
         assert!(r.carryover);

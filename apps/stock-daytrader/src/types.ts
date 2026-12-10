@@ -32,7 +32,7 @@ export interface ChartView {
   updated_at: string;
   bars: { time: string; open: number; high: number; low: number; close: number; volume: number }[];
   lines: { label: string; price: number }[];
-  fills: { side: "Buy" | "Sell"; code: string; qty: number; price: number; time: string }[];
+  fills: { side: "Buy" | "Sell"; code: string; qty: number | string; price: number; time: string }[];
 }
 
 export interface DashboardView {
@@ -95,7 +95,7 @@ export interface TradeRow {
   code: string;
   name: string;
   side: "Buy" | "Sell";
-  qty: number;
+  qty: number | string;
   price: number;
   amount: number;
   realized_pnl: number | null;
@@ -105,7 +105,7 @@ export interface TradeRow {
 export interface Position {
   code: string;
   name: string;
-  qty: number;
+  qty: number | string;
   avg_price: number;
   current_price: number;
   eval_krw: number;
@@ -159,7 +159,7 @@ export interface EngineSettings { enabled: boolean; rest_on_sideways?: boolean; 
 export interface Settings {
   engines: { paper: EngineSettings; live: EngineSettings };
   /** 미장 설정. 시각은 미국 동부, 투입금은 달러 */
-  us: { engines: { paper: EngineSettings; live: EngineSettings }; times: Record<string, string>; monthly_base_usd: number; [key: string]: unknown };
+  us: { engines: { paper: EngineSettings; live: EngineSettings }; times: Record<string, string>; monthly_base_usd: number; fractional_buffer_pct: number; fractional_min_usd: number; [key: string]: unknown };
   times: { day_close: string; [key: string]: string };
   /** 국장 실전 증권사. 엔진이 꺼져 있을 때만 바꿀 수 있다 */
   kr_live_broker: "Kis" | "Toss";

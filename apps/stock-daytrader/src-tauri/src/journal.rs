@@ -1,3 +1,4 @@
+use crate::quantity::Quantity;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -71,7 +72,7 @@ pub struct TradeRow {
     pub code: String,
     pub name: String,
     pub side: Side,
-    pub qty: u64,
+    pub qty: Quantity,
     pub price: f64,
     pub amount: f64,
     pub realized_pnl: Option<f64>,
@@ -105,7 +106,7 @@ pub fn trades(dir: &Path, from: NaiveDate, to: NaiveDate, fee_rate: f64, live: O
 }
 
 pub fn trades_for_day(day: &DayRecord, fee_rate: f64) -> Vec<TradeRow> {
-    let mut holdings = BTreeMap::<&str, (u64, f64)>::new();
+    let mut holdings = BTreeMap::<&str, (Quantity, f64)>::new();
     let afternoon = match &day.midday_outcome {
         Some(MiddayOutcome::Applied { instrument, .. }) => instrument.as_ref(),
         _ => None,
@@ -114,14 +115,14 @@ pub fn trades_for_day(day: &DayRecord, fee_rate: f64) -> Vec<TradeRow> {
         .iter()
         .enumerate()
         .map(|(index, fill)| {
-            let amount = fill.qty as f64 * fill.price;
+            let amount = fill.qty.shares() * fill.price;
             let entry_price = match fill.side {
                 Side::Buy => {
                     let (qty, avg) = holdings.entry(&fill.code).or_default();
-                    let cost = *qty as f64 * *avg + amount;
+                    let cost = qty.shares() * *avg + amount;
                     *qty += fill.qty;
                     if *qty > 0 {
-                        *avg = cost / *qty as f64;
+                        *avg = cost / qty.shares();
                     }
                     None
                 }
@@ -144,7 +145,7 @@ pub fn trades_for_day(day: &DayRecord, fee_rate: f64) -> Vec<TradeRow> {
                 price: fill.price,
                 amount,
                 realized_pnl: entry_price.map(|entry| {
-                    let cost = fill.qty as f64 * entry;
+                    let cost = fill.qty.shares() * entry;
                     // 실현 손익 = 매도액 - 매입원가 - (매도액 + 매입원가) × 추정 수수료율.
                     amount - cost - fee_rate * (amount + cost)
                 }),
@@ -381,7 +382,7 @@ pub(crate) mod tests {
         Fill {
             side,
             code: "069500".into(),
-            qty,
+            qty: qty.into(),
             price,
             time: NaiveTime::from_hms_opt(10, minute, 0).unwrap(),
         }

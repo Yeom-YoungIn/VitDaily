@@ -139,7 +139,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
       setError(null);
       try {
         const balance = await api.getHoldings(engine.market, engine.mode);
-        const held = balance.positions.filter(({ qty }) => qty > 0);
+        const held = balance.positions.filter(({ qty }) => Number(qty) > 0);
         if (held.length > 0) {
           warning = `보유분이 남아 있습니다. ${held.map(({ name, code, qty }) => `${name || code} ${qty}주`).join(", ")}.`;
         }
@@ -374,6 +374,20 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                       onChange={(event) => update(Number(event.target.value))} />
                   </label>;
                 })}
+                {market === "Us" && <>
+                  <label>횡보 소수점 정리 시각 (미국 동부)
+                    <input className="field" type="time" min="09:31" max="14:59" required value={settings.us.times.fractional_close}
+                      onChange={(event) => setSettings({ ...settings, us: { ...settings.us, times: { ...settings.us.times, fractional_close: event.target.value } } })} />
+                  </label>
+                  <label>소수점 매수 여유율 (%)
+                    <input className="field" type="number" min="0" step="any" required value={settings.us.fractional_buffer_pct}
+                      onChange={(event) => setSettings({ ...settings, us: { ...settings.us, fractional_buffer_pct: Number(event.target.value) } })} />
+                  </label>
+                  <label>소수점 최소 매수 금액 (달러)
+                    <input className="field" type="number" min="0.01" step="0.01" required value={settings.us.fractional_min_usd}
+                      onChange={(event) => setSettings({ ...settings, us: { ...settings.us, fractional_min_usd: Number(event.target.value) } })} />
+                  </label>
+                </>}
                 {market === "Us" && <label>미장 월 손실 기준 금액 (달러)
                   <input className="field" type="number" min="0" step="any" required value={settings.us.monthly_base_usd}
                     onChange={(event) => setSettings({ ...settings, us: { ...settings.us, monthly_base_usd: Number(event.target.value) } })} />

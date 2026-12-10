@@ -1,5 +1,6 @@
 //! 토스증권 Open API 미장 브로커. 엔드포인트·필드는 https://openapi.tossinvest.com/openapi-docs/latest/openapi.json 기준이다.
 //! 계좌에는 자동매매와 무관한 보유분이 함께 있으므로, 엔진은 자기가 낸 주문의 체결 장부(`toss_ledger.json`)만 자기 보유로 본다.
+use crate::quantity::Quantity;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,13 +57,13 @@ fn dec(v: &Value, k: &str) -> anyhow::Result<f64> {
     }
 }
 
-/// 1주 단위 수량. 엔진 주문은 정수 주만 낸다.
-fn whole(v: &Value, k: &str) -> anyhow::Result<u64> {
-    let q = dec(v, k)?;
-    if q < 0.0 || q.fract() != 0.0 {
-        bail!("{k}={q}: 1주 단위가 아닌 수량");
-    }
-    Ok(q as u64)
+fn usd_buying_power(v: &Value) -> anyhow::Result<f64> {
+    anyhow::ensure!(v["result"]["currency"] == "USD", "USD 매수가능금액 응답 통화 오류");
+    dec(&v["result"], "cashBuyingPower")
+}
+
+fn quantity(v: &Value, key: &str) -> anyhow::Result<Quantity> {
+    serde_json::from_value(v[key].clone()).with_context(|| format!("수량 필드 {key}"))
 }
 
 fn time_field(v: &Value, k: &str) -> anyhow::Result<DateTime<FixedOffset>> {
@@ -128,7 +129,7 @@ pub(crate) fn parse_trading_day(v: &Value, date: NaiveDate, market: Market) -> a
 /// 주문 상세의 누적 체결 상태
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OrderSnapshot {
-    pub filled: u64,
+    pub filled: Quantity,
     pub amount: f64,
     pub filled_at: Option<DateTime<FixedOffset>>,
     pub done: bool,
@@ -138,10 +139,10 @@ pub(crate) fn parse_order_detail(v: &Value) -> anyhow::Result<OrderSnapshot> {
     let r = &v["result"];
     let status = r["status"].as_str().ok_or_else(|| anyhow!("status 없음"))?;
     let e = &r["execution"];
-    let filled = whole(e, "filledQuantity")?;
+    let filled = quantity(e, "filledQuantity")?;
     let amount = match filled {
-        0 => 0.0,
-        _ => dec(e, "filledAmount").or_else(|_| Ok::<_, anyhow::Error>(dec(e, "averageFilledPrice")? * filled as f64))?,
+        q if q == 0 => 0.0,
+        _ => dec(e, "filledAmount").or_else(|_| Ok::<_, anyhow::Error>(dec(e, "averageFilledPrice")? * filled.shares()))?,
     };
     let filled_at = (filled > 0).then(|| time_field(e, "filledAt")).transpose()?;
     // 정정·취소 거부(CANCEL_REJECTED 등)는 원주문이 살아 있을 수 있어 종결로 보지 않는다.
@@ -162,7 +163,7 @@ pub(crate) fn parse_holdings(v: &Value, market: Market) -> anyhow::Result<(Vec<H
         held.push(Held {
             code: i["symbol"].as_str().ok_or_else(|| anyhow!("symbol 없음"))?.to_string(),
             name: i["name"].as_str().unwrap_or_default().to_string(),
-            qty: dec(i, "quantity")?,
+            qty: quantity(i, "quantity")?,
             last: dec(i, "lastPrice")?,
         });
     }
@@ -179,7 +180,11 @@ pub(crate) struct OwnedOrder {
     /// 토스 주문번호. 빈 값이면 아직 주문 목록에서 찾지 못한 결과 불명 주문이다.
     pub id: String,
     #[serde(default)]
-    pub qty: u64,
+    pub qty: Quantity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_amount_cents: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fractional: bool,
     /// 보낸 지정가("80.25")
     #[serde(default)]
     pub price: String,
@@ -189,7 +194,7 @@ pub(crate) struct OwnedOrder {
     pub side: Side,
     /// 주문한 미국 동부 날짜
     pub date: NaiveDate,
-    pub filled: u64,
+    pub filled: Quantity,
     pub amount: f64,
     pub filled_at: Option<NaiveTime>,
     pub done: bool,
@@ -197,7 +202,9 @@ pub(crate) struct OwnedOrder {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Lot {
-    pub qty: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fractional: bool,
+    pub qty: Quantity,
     pub avg_price: f64,
 }
 
@@ -213,12 +220,14 @@ pub(crate) struct Ledger {
 pub(crate) struct Held {
     pub code: String,
     pub name: String,
-    pub qty: f64,
+    pub qty: Quantity,
     pub last: f64,
 }
 
 /// 결과 불명 주문 `u`와 종목·방향·수량·지정가가 같고 보낸 앞뒤(1분 전~5분 뒤)에 접수된 주문 중 장부에 없는 가장 이른 주문번호
 pub(crate) fn match_unresolved(list: &Value, u: &OwnedOrder, known: &[String]) -> Option<String> {
+    // 소수점 주문 목록에는 멱등키가 없어 직접 주문과 구분할 수 없다.
+    if u.fractional || u.order_amount_cents.is_some() || u.qty.is_fractional() { return None; }
     // 5분: 재전송·429 대기를 다 거쳐도 그 안에 접수된다. 그 뒤 같은 조건 주문은 직접 주문으로 본다.
     let (earliest, latest) = (u.placed_at? - chrono::Duration::minutes(1), u.placed_at? + chrono::Duration::minutes(5));
     // 시장가 주문은 보낸 가격이 없고 목록에서도 price 가 null 이다.
@@ -231,7 +240,7 @@ pub(crate) fn match_unresolved(list: &Value, u: &OwnedOrder, known: &[String]) -
         .as_array()?
         .iter()
         .filter(|o| o["symbol"].as_str() == Some(u.code.as_str()) && o["side"].as_str() == Some(side))
-        .filter(|o| dec(o, "quantity").ok() == Some(u.qty as f64))
+        .filter(|o| quantity(o, "quantity").ok() == Some(u.qty))
         .filter(|o| match price {
             Some(want) => dec(o, "price").is_ok_and(|p| (p - want).abs() < 0.0005),
             None => o["price"].is_null(),
@@ -242,22 +251,38 @@ pub(crate) fn match_unresolved(list: &Value, u: &OwnedOrder, known: &[String]) -
         .map(|(_, id)| id.to_string())
 }
 
+fn order_body(client_order_id: &str, side: Side, code: &str, qty: Quantity, price: &str, amount_cents: Option<u64>) -> Value {
+    let mut body = json!({
+        "clientOrderId": client_order_id, "symbol": code, "side": match side { Side::Buy => "BUY", Side::Sell => "SELL" },
+        "orderType": "MARKET",
+    });
+    if let Some(cents) = amount_cents {
+        body["orderAmount"] = json!(format!("{}.{:02}", cents / 100, cents % 100));
+    } else {
+        body["quantity"] = json!(qty.to_string());
+    }
+    if !price.is_empty() {
+        (body["orderType"], body["price"]) = (json!("LIMIT"), json!(price));
+    }
+    body
+}
+
 fn retry_result(result: anyhow::Result<Value>) -> anyhow::Result<Value> {
     result.map_err(|e| anyhow!("재전송 후에도 원주문 결과를 알 수 없음: {e:#}"))
 }
 
 impl Ledger {
     /// 종목의 장부 수량, 미종결 매도 예약 수량, 추가 매도 가능 수량을 돌려준다.
-    fn sellable(&self, code: &str) -> (u64, u64, u64) {
-        let held = self.lots.get(code).map_or(0, |lot| lot.qty);
+    fn sellable(&self, code: &str) -> (Quantity, Quantity, Quantity) {
+        let held = self.lots.get(code).map_or(Quantity::default(), |lot| lot.qty);
         let reserved = self.orders.iter()
             .filter(|o| o.code == code && o.side == Side::Sell && !o.done)
             .map(|o| o.qty.saturating_sub(o.filled))
-            .fold(0, u64::saturating_add);
+            .fold(Quantity::default(), std::ops::Add::add);
         (held, reserved, held.saturating_sub(reserved))
     }
 
-    /// 상세를 확인한 지난 주문은 장 마감 뒤 자동 취소되므로 종결로 본다. 끝내 찾지 못한 결과 불명 주문은 지우고 알릴 문구를 돌려준다.
+    /// 소수점 매도 예약은 날짜가 바뀌어도 최종 체결 확인 전까지 유지한다.
     pub fn close_past(&mut self, today: NaiveDate, unchecked: &[String]) -> Vec<String> {
         let mut notes = Vec::new();
         self.orders.retain_mut(|o| {
@@ -265,10 +290,17 @@ impl Ledger {
                 return true;
             }
             if o.id.is_empty() {
+                if o.side == Side::Sell && (o.fractional || o.qty.is_fractional()) {
+                    return true;
+                }
+                if let Some(cents) = o.order_amount_cents {
+                    notes.push(format!("{} 금액 매수(${}.{:02})의 주문번호를 확인하지 못했습니다. 토스 앱에서 체결을 확인하세요", o.code, cents / 100, cents % 100));
+                    return false;
+                }
                 notes.push(format!("{} 결과 불명 {:?} 주문({}주 @{})을 주문 목록에서 찾지 못해 장부에서 뺍니다. 토스 앱에서 확인하세요", o.code, o.side, o.qty, o.price));
                 return false;
             }
-            if !unchecked.contains(&o.id) {
+            if !o.fractional && !o.qty.is_fractional() && !unchecked.contains(&o.id) {
                 o.done = true;
             }
             true
@@ -284,7 +316,8 @@ impl Ledger {
             let lot = self.lots.entry(o.code.clone()).or_default();
             match o.side {
                 Side::Buy => {
-                    lot.avg_price = (lot.avg_price * lot.qty as f64 + damt) / (lot.qty + dq) as f64;
+                    lot.fractional |= o.fractional;
+                    lot.avg_price = (lot.avg_price * lot.qty.shares() + damt) / (lot.qty + dq).shares();
                     lot.qty += dq;
                 }
                 Side::Sell => lot.qty = lot.qty.saturating_sub(dq),
@@ -303,7 +336,7 @@ impl Ledger {
         self.orders
             .iter()
             .filter(|o| o.date == date && o.filled > 0)
-            .map(|o| Fill { side: o.side, code: o.code.clone(), qty: o.filled, price: o.amount / o.filled as f64, time: o.filled_at.unwrap_or(NaiveTime::MIN) })
+            .map(|o| Fill { side: o.side, code: o.code.clone(), qty: o.filled, price: o.amount / o.filled.shares(), time: o.filled_at.unwrap_or(NaiveTime::MIN) })
             .collect()
     }
 
@@ -313,7 +346,7 @@ impl Ledger {
         let (mut positions, mut notes) = (Vec::new(), Vec::new());
         for (code, lot) in self.lots.iter_mut() {
             let h = held.iter().find(|h| &h.code == code);
-            let actual = h.map_or(0, |h| h.qty.max(0.0).floor() as u64);
+            let actual = h.map_or(Quantity::default(), |h| h.qty);
             let recent = self.orders.iter().any(|o| &o.code == code && (!o.done || o.date == today));
             if actual < lot.qty && !recent {
                 notes.push(format!("{code} 계좌 보유({actual}주)가 자동매매 장부({}주)보다 적어 {actual}주만 자동매매 보유로 봅니다", lot.qty));
@@ -321,7 +354,7 @@ impl Ledger {
             }
             let qty = lot.qty.min(actual);
             if let (Some(h), true) = (h, qty > 0) {
-                positions.push(Position { code: code.clone(), name: h.name.clone(), qty, avg_price: lot.avg_price, current_price: h.last, eval_krw: qty as f64 * h.last });
+                positions.push(Position { code: code.clone(), name: h.name.clone(), qty, avg_price: lot.avg_price, current_price: h.last, eval_krw: qty.shares() * h.last });
             }
         }
         self.lots.retain(|_, l| l.qty > 0);
@@ -463,6 +496,10 @@ impl TossClient {
 
     /// 한도 초과(429)는 Retry-After 만큼 기다려 다시 보내고, 토큰 만료·무효(401)는 한 번 재발급해 다시 보낸다.
     async fn call(&self, method: Method, path: &str, query: &[(&str, String)], body: Option<&Value>, account: bool) -> anyhow::Result<Value> {
+        self.call_until(method, path, query, body, account, None).await
+    }
+
+    async fn call_until(&self, method: Method, path: &str, query: &[(&str, String)], body: Option<&Value>, account: bool, deadline: Option<DateTime<FixedOffset>>) -> anyhow::Result<Value> {
         let (mut reissued, mut attempt) = (false, 0);
         loop {
             let token = self.auth.token().await?;
@@ -473,6 +510,10 @@ impl TossClient {
             if let Some(b) = body {
                 req = req.json(b);
             }
+            if deadline.is_some_and(|until| {
+                let now = self.market.now();
+                now >= until || now.date_naive() != until.date_naive() || now.time() < self.market.open()
+            }) { return Err(Rejected("소수점 주문 시간 종료".into()).into()); }
             let start = Instant::now();
             let res = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("토스 {path}"))?;
             let status = res.status().as_u16();
@@ -520,17 +561,22 @@ impl TossClient {
     /// 보내기 전에 장부에 적어 두고, 결과를 모르면 같은 멱등키로 한 번 다시 보내 앞 주문의 번호를 받는다.
     /// 그래도 모르면 번호 없이 장부에 남겨 다음 동기화 때 주문 목록에서 찾는다.
     /// `limit`이 있으면 그 가격의 지정가, 없으면 `style`대로 낸다.
-    async fn order(&self, side: Side, code: &str, qty: u64, limit: Option<String>) -> anyhow::Result<String> {
+    async fn order(&self, side: Side, code: &str, qty: Quantity, limit: Option<String>, amount_cents: Option<u64>, cutoff: Option<NaiveTime>) -> anyhow::Result<String> {
+        if cutoff.is_some() && self.market != Market::Us {
+            return Err(Rejected("미장 전용 주문".into()).into());
+        }
         let price = match (limit, self.style) {
+            _ if cutoff.is_some() => String::new(),
             (Some(p), _) => p,
             (None, OrderStyle::Limit(offset)) => limit_price(side, self.price(code).await?, offset)?,
             (None, OrderStyle::Market) => String::new(),
         };
         let now = self.market.now();
+        let deadline = cutoff.map(|time| self.market.at(now.date_naive(), time).min(now + chrono::Duration::minutes(10)));
         let client_order_id = format!("sd-{}", chrono::Utc::now().timestamp_micros());
         let intent = OwnedOrder {
-            id: String::new(), qty, price: price.clone(), placed_at: Some(now), code: code.to_string(), side,
-            date: now.date_naive(), filled: 0, amount: 0.0, filled_at: None, done: false,
+            id: String::new(), qty, order_amount_cents: amount_cents, fractional: cutoff.is_some(), price: price.clone(), placed_at: Some(now), code: code.to_string(), side,
+            date: now.date_naive(), filled: 0.into(), amount: 0.0, filled_at: None, done: false,
         };
         {
             let mut ledger = self.ledger.lock().await;
@@ -547,18 +593,12 @@ impl TossClient {
                 return Err(Rejected(format!("장부 저장 실패로 주문하지 않음: {e:#}")).into());
             }
         }
-        let mut body = json!({
-            "clientOrderId": client_order_id, "symbol": code, "side": match side { Side::Buy => "BUY", Side::Sell => "SELL" },
-            "orderType": "MARKET", "quantity": qty.to_string(),
-        });
-        if !price.is_empty() {
-            (body["orderType"], body["price"]) = (json!("LIMIT"), json!(price));
-        }
-        let sent = match self.call(Method::POST, "/api/v1/orders", &[], Some(&body), true).await {
+        let body = order_body(&client_order_id, side, code, qty, &price, amount_cents);
+        let sent = match self.call_until(Method::POST, "/api/v1/orders", &[], Some(&body), true, deadline).await {
             Err(e) if e.downcast_ref::<Rejected>().is_none() => {
                 let msg = format!("주문 결과를 몰라 같은 주문번호로 다시 확인합니다({side:?} {code} {qty}주)");
                 crate::runtime::record_event(&self.dir, Level::Warn, "Broker API", &msg, Some(format!("{e:#}")));
-                retry_result(self.call(Method::POST, "/api/v1/orders", &[], Some(&body), true).await)
+                retry_result(self.call_until(Method::POST, "/api/v1/orders", &[], Some(&body), true, deadline).await)
             }
             r => r,
         };
@@ -632,6 +672,7 @@ impl TossClient {
         let mut unchecked = Vec::new();
         for i in 0..ledger.orders.len() {
             if ledger.orders[i].id.is_empty() {
+                if ledger.orders[i].fractional { continue; }
                 let known: Vec<String> = ledger.orders.iter().map(|o| o.id.clone()).filter(|id| !id.is_empty()).collect();
                 match self.resolve(&ledger.orders[i], &known).await.context("결과 불명 주문 확인 실패")? {
                     Some(id) => ledger.orders[i].id = id,
@@ -710,15 +751,34 @@ impl Broker for TossClient {
     }
 
     async fn market_buy(&self, code: &str, qty: u64) -> anyhow::Result<String> {
-        self.order(Side::Buy, code, qty, None).await
+        self.order(Side::Buy, code, qty.into(), None, None, None).await
     }
 
     async fn limit_buy(&self, code: &str, qty: u64, price: u64) -> anyhow::Result<String> {
-        self.order(Side::Buy, code, qty, Some(price.to_string())).await
+        self.order(Side::Buy, code, qty.into(), Some(price.to_string()), None, None).await
+    }
+
+    async fn usd_buying_power(&self) -> anyhow::Result<f64> {
+        let response = self.call(Method::GET, "/api/v1/buying-power", &[("currency", "USD".into())], None, true).await?;
+        usd_buying_power(&response)
+    }
+
+    async fn amount_buy(&self, code: &str, cents: u64, close: NaiveTime) -> anyhow::Result<String> {
+        self.order(Side::Buy, code, 0.into(), None, Some(cents), Some(close.min(crate::config::fractional_deadline()))).await
+    }
+
+    async fn fractional_sell(&self, code: &str, qty: Quantity) -> anyhow::Result<String> {
+        self.order(Side::Sell, code, qty, None, None, Some(crate::config::fractional_deadline())).await
+    }
+
+    async fn terminal_fill(&self, id: &str) -> Option<Quantity> {
+        self.ledger.lock().await.orders.iter().find(|o| o.id == id && o.done).map(|o| o.filled)
     }
 
     async fn market_sell(&self, code: &str, qty: u64) -> anyhow::Result<String> {
-        self.order(Side::Sell, code, qty, None).await
+        let fractional = self.ledger.lock().await.lots.get(code).is_some_and(|l| l.fractional);
+        let cutoff = fractional.then(crate::config::fractional_deadline);
+        self.order(Side::Sell, code, qty.into(), None, None, cutoff).await
     }
 
     async fn cancel_order(&self, order_id: &str) -> anyhow::Result<()> {
@@ -828,25 +888,73 @@ mod tests {
 
     fn snap(filled: u64, amount: f64, done: bool) -> OrderSnapshot {
         let at = DateTime::parse_from_rfc3339("2026-12-07T23:36:05+09:00").unwrap();
-        OrderSnapshot { filled, amount, filled_at: (filled > 0).then_some(at), done }
+        OrderSnapshot { filled: filled.into(), amount, filled_at: (filled > 0).then_some(at), done }
     }
 
     fn order(id: &str, code: &str, side: Side) -> OwnedOrder {
-        OwnedOrder { id: id.into(), qty: 0, price: String::new(), placed_at: None, code: code.into(), side, date: d(2026, 12, 7), filled: 0, amount: 0.0, filled_at: None, done: false }
+        OwnedOrder { id: id.into(), fractional: false, order_amount_cents: None, qty: 0.into(), price: String::new(), placed_at: None, code: code.into(), side, date: d(2026, 12, 7), filled: 0.into(), amount: 0.0, filled_at: None, done: false }
+    }
+
+    #[test]
+    fn fractional_budget_only_uses_dollar_buying_power() {
+        let mut response = json!({"result":{"currency":"USD","cashBuyingPower":"30.27"}});
+        assert_eq!(usd_buying_power(&response).unwrap(), 30.27);
+        response["result"]["currency"] = json!("KRW");
+        assert!(usd_buying_power(&response).is_err());
+    }
+
+    #[test]
+    fn fractional_fills_and_account_holdings_limit_bot_sales() {
+        let mut ledger = Ledger::default();
+        ledger.orders.push(order("buy", "QQQ", Side::Buy));
+        let detail = json!({"result": {"status": "FILLED", "execution": {"filledQuantity":"0.002345", "filledAmount":"1.407", "filledAt":"2026-12-07T23:36:05+09:00"}}});
+        let fill = parse_order_detail(&detail).unwrap();
+        ledger.apply("buy", &fill, Market::Us);
+        ledger.apply("buy", &fill, Market::Us);
+        let mut holdings = json!({"result": {"items":[{"symbol":"QQQ","marketCountry":"US","quantity":"10.000006","lastPrice":"600"}]}});
+        let account = |v: &Value| parse_holdings(v, Market::Us).unwrap().0;
+        let (positions, _) = ledger.owned_on(&account(&holdings), d(2026, 12, 8));
+        assert_eq!(positions[0].qty.to_string(), "0.002345");
+        holdings["result"]["items"][0]["quantity"] = json!("0.000004");
+        ledger.owned_on(&account(&holdings), d(2026, 12, 8));
+        ledger.orders.push(OwnedOrder { qty:"0.000003".parse().unwrap(), filled:"0.000001".parse().unwrap(), ..order("sell", "QQQ", Side::Sell) });
+        assert_eq!(ledger.sellable("QQQ").2.to_string(), "0.000002");
+        ledger.close_past(d(2026, 12, 8), &[]);
+        assert_eq!(ledger.sellable("QQQ").2.to_string(), "0.000002", "종결이 확인돼야 부분 체결 예약을 푼다");
+    }
+
+    #[test]
+    fn fractional_requests_use_amount_or_quantity() {
+        let buy = order_body("test", Side::Buy, "QQQ", 0.into(), "", Some(4975));
+        assert_eq!(buy["orderAmount"], "49.75");
+        assert!(buy.get("quantity").is_none());
+        let sell = order_body("test", Side::Sell, "QQQ", "0.000001".parse().unwrap(), "", None);
+        assert_eq!((&sell["quantity"], &sell["orderType"]), (&json!("0.000001"), &json!("MARKET")));
+        assert!(sell.get("orderAmount").is_none());
+    }
+
+    #[test]
+    fn fractional_unknown_sell_stays_reserved_across_dates() {
+        let mut ledger = Ledger::default();
+        let qty = "0.000003".parse().unwrap();
+        ledger.lots.insert("QQQ".into(), Lot { qty, avg_price: 10.0, ..Default::default() });
+        ledger.orders.push(OwnedOrder { qty, ..order("", "QQQ", Side::Sell) });
+        ledger.close_past(d(2026, 12, 8), &[]);
+        assert_eq!(ledger.sellable("QQQ").2, 0);
     }
 
     #[test]
     fn sellable_without_open_sells() {
         let mut ledger = Ledger::default();
-        ledger.lots.insert("TQQQ".into(), Lot { qty: 5, ..Default::default() });
+        ledger.lots.insert("TQQQ".into(), Lot { qty: 5.into(), ..Default::default() });
         assert_eq!(ledger.sellable("TQQQ").2, 5);
     }
 
     #[test]
     fn sellable_after_partial_sell() {
         let mut ledger = Ledger::default();
-        ledger.lots.insert("TQQQ".into(), Lot { qty: 3, ..Default::default() });
-        ledger.orders.push(OwnedOrder { qty: 5, filled: 2, ..order("", "TQQQ", Side::Sell) });
+        ledger.lots.insert("TQQQ".into(), Lot { qty: 3.into(), ..Default::default() });
+        ledger.orders.push(OwnedOrder { qty: 5.into(), filled: 2.into(), ..order("", "TQQQ", Side::Sell) });
         assert_eq!(ledger.sellable("TQQQ").2, 0);
     }
 
@@ -858,7 +966,7 @@ mod tests {
     #[test]
     fn unresolved_order_matches_same_order_sent_after_it() {
         let placed = DateTime::parse_from_rfc3339("2026-12-07T23:35:00+09:00").unwrap();
-        let u = OwnedOrder { qty: 5, price: "80.25".into(), placed_at: Some(placed), ..order("", "TQQQ", Side::Buy) };
+        let u = OwnedOrder { qty: 5.into(), price: "80.25".into(), placed_at: Some(placed), ..order("", "TQQQ", Side::Buy) };
         let list = json!({"result": {"orders": [
             listed("manual", "BUY", "5", "80.30", "2026-12-07T23:35:01+09:00"),
             listed("before", "BUY", "5", "80.25", "2026-12-07T23:20:00+09:00"),
@@ -887,8 +995,8 @@ mod tests {
     #[test]
     fn unchecked_past_sell_remains_reserved() {
         let mut ledger = Ledger::default();
-        ledger.lots.insert("TQQQ".into(), Lot { qty: 5, ..Default::default() });
-        ledger.orders.push(OwnedOrder { qty: 5, ..order("s1", "TQQQ", Side::Sell) });
+        ledger.lots.insert("TQQQ".into(), Lot { qty: 5.into(), ..Default::default() });
+        ledger.orders.push(OwnedOrder { qty: 5.into(), ..order("s1", "TQQQ", Side::Sell) });
         ledger.close_past(d(2026, 12, 8), &["s1".into()]);
         assert!(!ledger.orders[0].done);
         assert_eq!(ledger.sellable("TQQQ").2, 0);
@@ -909,14 +1017,14 @@ mod tests {
         l.apply("b1", &snap(3, 300.0, false), Market::Us);
         l.apply("b1", &snap(3, 300.0, false), Market::Us);
         l.apply("b1", &snap(5, 510.0, true), Market::Us);
-        assert_eq!(l.lots["TQQQ"], Lot { qty: 5, avg_price: 102.0 }, "같은 누적은 다시 더하지 않는다");
+        assert_eq!(l.lots["TQQQ"], Lot { qty: 5.into(), avg_price: 102.0, ..Default::default() }, "같은 누적은 다시 더하지 않는다");
         assert!(l.orders[0].done);
         l.orders.push(order("s1", "TQQQ", Side::Sell));
         l.apply("s1", &snap(2, 210.0, true), Market::Us);
-        assert_eq!(l.lots["TQQQ"], Lot { qty: 3, avg_price: 102.0 });
+        assert_eq!(l.lots["TQQQ"], Lot { qty: 3.into(), avg_price: 102.0, ..Default::default() });
         assert_eq!(l.fills(d(2026, 12, 7)), [
-            Fill { side: Side::Buy, code: "TQQQ".into(), qty: 5, price: 102.0, time: NaiveTime::from_hms_opt(9, 36, 5).unwrap() },
-            Fill { side: Side::Sell, code: "TQQQ".into(), qty: 2, price: 105.0, time: NaiveTime::from_hms_opt(9, 36, 5).unwrap() },
+            Fill { side: Side::Buy, code: "TQQQ".into(), qty: 5.into(), price: 102.0, time: NaiveTime::from_hms_opt(9, 36, 5).unwrap() },
+            Fill { side: Side::Sell, code: "TQQQ".into(), qty: 2.into(), price: 105.0, time: NaiveTime::from_hms_opt(9, 36, 5).unwrap() },
         ]);
         assert!(l.fills(d(2026, 12, 8)).is_empty());
         l.apply("unknown", &snap(9, 900.0, true), Market::Us);
@@ -924,15 +1032,15 @@ mod tests {
     }
 
     fn held(code: &str, qty: f64) -> Held {
-        Held { code: code.into(), name: code.into(), qty, last: 110.0 }
+        Held { code: code.into(), name: code.into(), qty: qty.to_string().parse().unwrap(), last: 110.0 }
     }
 
     #[test]
     fn owned_positions_exclude_other_holdings_and_shrink_to_account() {
         let mut l = Ledger::default();
-        l.lots.insert("TQQQ".into(), Lot { qty: 10, avg_price: 100.0 });
+        l.lots.insert("TQQQ".into(), Lot { qty: 10.into(), avg_price: 100.0, ..Default::default() });
         let (p, notes) = l.owned_on(&[held("TQQQ", 25.5), held("QLD", 4.0)], d(2026, 12, 8));
-        assert_eq!(p, [Position { code: "TQQQ".into(), name: "TQQQ".into(), qty: 10, avg_price: 100.0, current_price: 110.0, eval_krw: 1100.0 }]);
+        assert_eq!(p, [Position { code: "TQQQ".into(), name: "TQQQ".into(), qty: 10.into(), avg_price: 100.0, current_price: 110.0, eval_krw: 1100.0 }]);
         assert!(notes.is_empty(), "직접 산 보유분과 다른 종목은 엔진 보유가 아니다");
 
         let (p, notes) = l.owned_on(&[held("TQQQ", 6.0)], d(2026, 12, 8));
@@ -940,10 +1048,10 @@ mod tests {
         assert_eq!(l.lots["TQQQ"].qty, 6, "직접 팔아 계좌가 적으면 장부를 맞춘다");
         assert_eq!(notes.len(), 1);
 
-        l.orders.push(OwnedOrder { done: true, filled: 6, amount: 600.0, ..order("b2", "TQQQ", Side::Buy) });
+        l.orders.push(OwnedOrder { done: true, filled: 6.into(), amount: 600.0, ..order("b2", "TQQQ", Side::Buy) });
         let (p, notes) = l.owned_on(&[], d(2026, 12, 7));
         assert!(p.is_empty());
-        assert_eq!((l.lots["TQQQ"].qty, notes.len()), (6, 0), "오늘 엔진 주문이 있으면 잔고 반영 지연일 수 있어 장부를 줄이지 않는다");
+        assert_eq!((l.lots["TQQQ"].qty, notes.len()), (6.into(), 0), "오늘 엔진 주문이 있으면 잔고 반영 지연일 수 있어 장부를 줄이지 않는다");
     }
 
     #[test]
@@ -979,7 +1087,7 @@ mod tests {
     #[test]
     fn unresolved_market_order_matches_order_without_price() {
         let placed = DateTime::parse_from_rfc3339("2026-12-08T09:05:00+09:00").unwrap();
-        let u = OwnedOrder { qty: 5, price: String::new(), placed_at: Some(placed), ..order("", "TQQQ", Side::Buy) };
+        let u = OwnedOrder { qty: 5.into(), price: String::new(), placed_at: Some(placed), ..order("", "TQQQ", Side::Buy) };
         let mut market = listed("mkt", "BUY", "5", "0", "2026-12-08T09:05:01+09:00");
         market["price"] = Value::Null;
         let list = json!({"result": {"orders": [listed("lmt", "BUY", "5", "80.25", "2026-12-08T09:05:01+09:00"), market]}});
@@ -990,7 +1098,7 @@ mod tests {
     fn kr_fill_times_stay_in_korean_time() {
         let mut l = Ledger { orders: vec![OwnedOrder { date: d(2026, 12, 8), ..order("k1", "122630", Side::Buy) }], ..Default::default() };
         let at = DateTime::parse_from_rfc3339("2026-12-08T09:05:30+09:00").unwrap();
-        l.apply("k1", &OrderSnapshot { filled: 10, amount: 200_000.0, filled_at: Some(at), done: true }, Market::Kr);
+        l.apply("k1", &OrderSnapshot { filled: 10.into(), amount: 200_000.0, filled_at: Some(at), done: true }, Market::Kr);
         assert_eq!(l.fills(d(2026, 12, 8))[0].time, NaiveTime::from_hms_opt(9, 5, 30).unwrap());
     }
 }

@@ -1,6 +1,6 @@
 import type { Position } from "../../types";
 import { useMarket } from "../../market";
-import { InstrumentLabel, number, signedPct, tone } from "../../pages/screenControls";
+import { InstrumentLabel, shares, signedPct, tone } from "../../pages/screenControls";
 import { Card } from "../common/Card";
 
 /** 보유 화면과 같은 30초 잔고 기준. 수익률은 평가금액 대비 매입금액이다. */
@@ -13,11 +13,11 @@ export function HoldingsNow({ positions, running }: { positions: Position[] | nu
       {empty ? <p className="empty-state">{empty}</p> : (
         <ul className="holdings-now">
           {positions!.map((p) => {
-            const purchase = p.avg_price * p.qty;
+            const purchase = p.avg_price * Number(p.qty);
             const gain = p.eval_krw - purchase;
             return (
               <li key={p.code}>
-                <div><InstrumentLabel name={p.name} code={p.code} /><span className="dashboard-caption">{number(p.qty)}주 · 평균 {money(p.avg_price)}</span></div>
+                <div><InstrumentLabel name={p.name} code={p.code} /><span className="dashboard-caption">{shares(p.qty)}주 · 평균 {money(p.avg_price)}</span></div>
                 <div className="holdings-now-price">
                   <strong>{money(p.current_price)}</strong>
                   <span className={`tone-${tone(gain)}`}>{purchase > 0 ? signedPct(100 * gain / purchase) : "—"} ({signedMoney(gain)})</span>

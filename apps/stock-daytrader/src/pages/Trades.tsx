@@ -5,7 +5,7 @@ import { useMarket } from "../market";
 import { Card } from "../components/common/Card";
 import { StatCard } from "../components/common/StatCard";
 import type { Market, Mode, TradeRow } from "../types";
-import { downloadText, formatAt, Glyph, InstrumentLabel, number, RangeField, SearchField, TableMessage, todayRange, tone, useScreenData } from "./screenControls";
+import { downloadText, formatAt, Glyph, InstrumentLabel, number, shares, RangeField, SearchField, TableMessage, todayRange, tone, useScreenData } from "./screenControls";
 import "./screens.css";
 
 const PAGE_SIZE = 20;
@@ -96,7 +96,7 @@ export default function Trades({ market, mode }: { market: Market; mode: Mode })
                   <td className="screen-dim">{formatAt(row.at, range.from !== range.to)}</td>
                   <td><InstrumentLabel name={row.name} code={row.code} /></td>
                   <td className={row.side === "Buy" ? "screen-gain" : "screen-loss"}><strong>{row.side === "Buy" ? "매수" : "매도"}</strong></td>
-                  <td className="screen-numeric">{number(row.qty)}주</td>
+                  <td className="screen-numeric">{shares(row.qty)}주</td>
                   <td className="screen-numeric">{won(row.price)}</td>
                   <td className="screen-numeric"><strong>{won(row.amount)}</strong></td>
                   <td className={`screen-numeric ${row.realized_pnl === null ? "screen-dim" : `screen-${tone(row.realized_pnl)}`}`}>{row.realized_pnl === null ? "—" : signedWon(row.realized_pnl)}</td>

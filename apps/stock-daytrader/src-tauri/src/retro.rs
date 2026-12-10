@@ -470,7 +470,7 @@ fn rules(record: &DayRecord, regime: Regime, instrument: &crate::config::Instrum
     let force_close = DayTimes::from(times).map(|t| t.force_close).ok();
     let held = sim.fills.iter().find(|f| f.side == Side::Buy).zip(force_close).and_then(|(buy, close)| {
         let sell = bars.iter().rfind(|b| b.time <= close)?.close * (1.0 - slippage_pct / 100.0);
-        Some((close, buy.qty as f64 * (sell - buy.price) - fee_rate * buy.qty as f64 * (buy.price + sell)))
+        Some((close, buy.qty.shares() * (sell - buy.price) - fee_rate * buy.qty.shares() * (buy.price + sell)))
     });
     if let Some((close, pnl_krw)) = held {
         rules.push(RuleResult { label: format!("{}까지 보유", close.format("%H:%M")), pnl_krw, exit_reason: None });
@@ -692,7 +692,7 @@ mod tests {
     }
 
     fn fill(side: Side, price: f64, time: &str) -> Fill {
-        Fill { side, code: "122630".into(), qty: 10, price, time: t(time) }
+        Fill { side, code: "122630".into(), qty: 10.into(), price, time: t(time) }
     }
 
     #[test]
@@ -747,7 +747,7 @@ mod tests {
         let mut up = Settings::default().mapping.up;
         up.code = "069500".into();
         let bars = [bar("13:01", 100.0, 100.0, 100.0, 100.0), bar("13:30", 104.0, 104.0, 104.0, 104.0)];
-        let fills = vec![Fill { side: Side::Buy, code: up.code.clone(), qty: 10, price: 100.0, time: t("13:05") }, Fill { side: Side::Sell, code: up.code.clone(), qty: 10, price: 102.0, time: t("13:20") }];
+        let fills = vec![Fill { side: Side::Buy, code: up.code.clone(), qty: 10.into(), price: 100.0, time: t("13:05") }, Fill { side: Side::Sell, code: up.code.clone(), qty: 10.into(), price: 102.0, time: t("13:20") }];
         let mut rec = record(Decision::Rest { reason: RestReason::NoJudgments }, None, fills);
         rec.midday_outcome = Some(serde_json::from_value(serde_json::json!({ "Applied": { "decision": trade() } })).unwrap());
         let r = run(&rec, &bars);
@@ -761,7 +761,7 @@ mod tests {
     #[test]
     fn fills_filtered_to_instrument() {
         let mut fills = vec![fill(Side::Buy, 100.0, "09:20")];
-        fills.insert(0, Fill { side: Side::Sell, code: "252670".into(), qty: 5, price: 50.0, time: t("09:01") });
+        fills.insert(0, Fill { side: Side::Sell, code: "252670".into(), qty: 5.into(), price: 50.0, time: t("09:01") });
         let r = run(&record(trade(), Some(inst()), fills), &[]);
         assert_eq!(r.fills.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), ["122630"]);
     }

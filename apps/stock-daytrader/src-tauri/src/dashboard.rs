@@ -565,7 +565,7 @@ mod tests {
             .as_deref(),
             Some("진입 조건 미충족")
         );
-        let traded = day(&|d| d.fills.push(Fill { side: crate::broker::Side::Buy, code: "069500".into(), qty: 1, price: 1.0, time: parse_hm("09:05").unwrap() }));
+        let traded = day(&|d| d.fills.push(Fill { side: crate::broker::Side::Buy, code: "069500".into(), qty: 1.into(), price: 1.0, time: parse_hm("09:05").unwrap() }));
         assert_eq!(traded, None);
     }
 
@@ -643,7 +643,7 @@ mod tests {
         .map(|(side, at, qty, price)| Fill {
             side,
             code: "069500".into(),
-            qty,
+            qty: qty.into(),
             price,
             time: parse_hm(at).unwrap(),
         })
@@ -692,7 +692,7 @@ mod tests {
         live.fills.push(Fill {
             side: Side::Buy,
             code: "069500".into(),
-            qty: 2,
+            qty: 2.into(),
             price: 100.0,
             time: parse_hm("09:05").unwrap(),
         });
@@ -701,7 +701,7 @@ mod tests {
         saved.fills.push(Fill {
             side: Side::Sell,
             code: "069500".into(),
-            qty: 2,
+            qty: 2.into(),
             price: 110.0,
             time: parse_hm("10:15").unwrap(),
         });
@@ -741,7 +741,7 @@ mod tests {
     fn recent_trades_borrow_chart_name_when_settings_lack_it() {
         let date = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
         let mut live = journal::tests::record(date, None, vec![]);
-        live.fills.push(Fill { side: Side::Buy, code: "069500".into(), qty: 2, price: 100.0, time: parse_hm("09:05").unwrap() });
+        live.fills.push(Fill { side: Side::Buy, code: "069500".into(), qty: 2.into(), price: 100.0, time: parse_hm("09:05").unwrap() });
         let mut settings = Settings::default();
         settings.mapping.sideways.name.clear();
         let chart = ChartView { code: "069500".into(), name: "KODEX 200".into(), updated_at: parse_hm("09:05").unwrap(), bars: vec![], lines: vec![], fills: vec![] };

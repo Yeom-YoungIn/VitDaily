@@ -41,9 +41,9 @@ let settings: Settings = {
     },
     times: {
       judge_deadline: "09:05", plan: "09:10", entry_start: "09:35", invalidation_until: "10:30",
-      force_close: "15:45", day_close: "16:00", midday_context: "10:40", midday_deadline: "11:25", midday_plan: "11:30",
+      force_close: "15:45", fractional_close: "14:50", day_close: "16:00", midday_context: "10:40", midday_deadline: "11:25", midday_plan: "11:30",
     },
-    index_code: "QQQ", limit_offset_pct: 0.3, monthly_base_usd: 1_000, toss_rate_limit_retries: 3, toss_rate_limit_backoff_ms: 1000,
+    index_code: "QQQ", fractional_buffer_pct: 0.5, fractional_min_usd: 1, limit_offset_pct: 0.3, monthly_base_usd: 1_000, toss_rate_limit_retries: 3, toss_rate_limit_backoff_ms: 1000,
   },
 };
 /** 예시 환율(브라우저 예시 화면 전용) */
@@ -289,19 +289,19 @@ function retroView(date: string): RetroView {
     retro: {
       date, code: "069500", name: "KODEX 200", regime: "sideways", bars,
       fills: [buy, sell], best,
-      actual: { entry_time: buy.time, entry_price: buy.price, exit_time: sell.time, exit_price: sell.price, return_pct: actualPct, exit_reason: "손절", pnl_krw: (sell.price - buy.price) * buy.qty },
+      actual: { entry_time: buy.time, entry_price: buy.price, exit_time: sell.time, exit_price: sell.price, return_pct: actualPct, exit_reason: "손절", pnl_krw: (sell.price - buy.price) * Number(buy.qty) },
       missed_pct: best.return_pct - actualPct,
       rules: [
-        { label: "현재 규칙", pnl_krw: (sell.price - buy.price) * buy.qty, exit_reason: "손절" },
-        { label: "15:15까지 보유", pnl_krw: (bars[375].close - buy.price) * buy.qty, exit_reason: null },
+        { label: "현재 규칙", pnl_krw: (sell.price - buy.price) * Number(buy.qty), exit_reason: "손절" },
+        { label: "15:15까지 보유", pnl_krw: (bars[375].close - buy.price) * Number(buy.qty), exit_reason: null },
       ],
       rest: null,
       instruments: [
         { regime: "up", code: "122630", name: "KODEX 레버리지", strategy_pnl_krw: -8_400, strategy_exit: "손절", hold_pnl_krw: -12_300 },
         { regime: "down", code: "114800", name: "KODEX 인버스", strategy_pnl_krw: 11_940, strategy_exit: "트레일링 스탑", hold_pnl_krw: 15_200 },
-        { regime: "sideways", code: "069500", name: "KODEX 200", strategy_pnl_krw: (sell.price - buy.price) * buy.qty, strategy_exit: "손절", hold_pnl_krw: -6_100 },
+        { regime: "sideways", code: "069500", name: "KODEX 200", strategy_pnl_krw: (sell.price - buy.price) * Number(buy.qty), strategy_exit: "손절", hold_pnl_krw: -6_100 },
       ],
-      midday: { morning_kept_pnl_krw: 11_940, actual_pnl_krw: (sell.price - buy.price) * buy.qty },
+      midday: { morning_kept_pnl_krw: 11_940, actual_pnl_krw: (sell.price - buy.price) * Number(buy.qty) },
       scoring: {
         morning: [
           { model: "Claude-Opus-5.5-High", regime: "up", confidence: 0.4, hit: false },

@@ -4,7 +4,7 @@ import { Card } from "../components/common/Card";
 import { StatCard } from "../components/common/StatCard";
 import type { Market, Mode } from "../types";
 import { MarketContext, marketFormat, Money } from "../market";
-import { InstrumentLabel, number, SearchField, signedPct, TableMessage, tone, useScreenData } from "./screenControls";
+import { InstrumentLabel, number, shares, SearchField, signedPct, TableMessage, tone, useScreenData } from "./screenControls";
 import "./screens.css";
 
 const REFRESH_MS = 30_000;
@@ -26,9 +26,9 @@ export default function Holdings({ market, mode }: { market: Market; mode: Mode 
 
   const format = marketFormat(market, data.fx_krw);
   const { money: won, signedMoney: signedWon } = format;
-  const positions = data.positions.filter((position) => position.qty > 0);
+  const positions = data.positions.filter((position) => Number(position.qty) > 0);
   const stockValue = positions.reduce((sum, position) => sum + position.eval_krw, 0);
-  const cost = positions.reduce((sum, position) => sum + position.avg_price * position.qty, 0);
+  const cost = positions.reduce((sum, position) => sum + position.avg_price * Number(position.qty), 0);
   const pnl = stockValue - cost;
   // 미장 총 평가 자산은 토스 계좌 전체라 구성도 직접 보유분을 포함한 주식 평가금액으로 나눈다.
   const tossAccount = data.engine_only === true;
@@ -91,12 +91,12 @@ export default function Holdings({ market, mode }: { market: Market; mode: Mode 
             <tbody>
               {!shown.length && <TableMessage columns={columns.length}>{query.trim() ? "검색 결과가 없습니다." : "보유 종목이 없습니다."}</TableMessage>}
               {shown.map((position) => {
-                const purchase = position.avg_price * position.qty;
+                const purchase = position.avg_price * Number(position.qty);
                 const gain = position.eval_krw - purchase;
                 return (
                   <tr key={position.code}>
                     <td><InstrumentLabel name={position.name} code={position.code} /></td>
-                    <td className="screen-numeric">{number(position.qty)}주</td>
+                    <td className="screen-numeric">{shares(position.qty)}주</td>
                     <td className="screen-numeric">{won(position.avg_price)}</td>
                     <td className="screen-numeric">{won(position.current_price)}</td>
                     <td className="screen-numeric"><strong>{won(position.eval_krw)}</strong></td>
