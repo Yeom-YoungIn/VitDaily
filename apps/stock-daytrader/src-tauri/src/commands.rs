@@ -497,7 +497,7 @@ fn validate_times(t: &config::Times) -> Result<(), String> {
         ("midday_deadline", &t.midday_deadline),
         ("midday_plan", &t.midday_plan),
     ];
-    for (name, v) in all {
+    for (name, v) in all.into_iter().chain(t.sideways_entry_until.as_ref().map(|v| ("sideways_entry_until", v))) {
         parse_hm(v).map_err(|_| format!("시각 형식이 잘못되었습니다({name}: {v}). HH:MM으로 입력하세요"))?;
     }
     let hm = |v: &str| parse_hm(v).expect("checked above");

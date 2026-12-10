@@ -58,6 +58,9 @@ pub struct Times {
     pub midday_deadline: String,
     #[serde(default = "default_midday_plan")]
     pub midday_plan: String,
+    /// 횡보 거래의 신규 매수 마감(이 시각부터 매수 안 함). None이면 마감 없음.
+    #[serde(default)]
+    pub sideways_entry_until: Option<String>,
 }
 
 fn default_midday_context() -> String {
@@ -274,6 +277,7 @@ impl Default for UsSettings {
                 midday_context: s("10:40"),
                 midday_deadline: s("11:25"),
                 midday_plan: s("11:30"),
+                sideways_entry_until: None,
             },
             index_code: s("QQQ"),
             limit_offset_pct: 0.3,
@@ -421,6 +425,7 @@ impl Default for Settings {
                 midday_context: s("12:00"),
                 midday_deadline: s("12:45"),
                 midday_plan: s("12:50"),
+                sideways_entry_until: Some(s("14:00")),
             },
             vote: VoteSettings { window_days: 20, top_k: 3, min_share: 0.6, use_confidence: false },
             scoring: ScoringSettings { regime_threshold_pct: 0.5 },
