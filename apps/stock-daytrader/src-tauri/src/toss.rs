@@ -242,9 +242,23 @@ pub(crate) fn match_unresolved(list: &Value, u: &OwnedOrder, known: &[String]) -
         .map(|(_, id)| id.to_string())
 }
 
+fn retry_result(result: anyhow::Result<Value>) -> anyhow::Result<Value> {
+    result.map_err(|e| anyhow!("재전송 후에도 원주문 결과를 알 수 없음: {e:#}"))
+}
+
 impl Ledger {
-    /// 지난 날짜 주문은 장 마감 뒤 자동 취소되므로 종결로 본다. 끝내 찾지 못한 결과 불명 주문은 지우고 알릴 문구를 돌려준다.
-    pub fn close_past(&mut self, today: NaiveDate) -> Vec<String> {
+    /// 종목의 장부 수량, 미종결 매도 예약 수량, 추가 매도 가능 수량을 돌려준다.
+    fn sellable(&self, code: &str) -> (u64, u64, u64) {
+        let held = self.lots.get(code).map_or(0, |lot| lot.qty);
+        let reserved = self.orders.iter()
+            .filter(|o| o.code == code && o.side == Side::Sell && !o.done)
+            .map(|o| o.qty.saturating_sub(o.filled))
+            .fold(0, u64::saturating_add);
+        (held, reserved, held.saturating_sub(reserved))
+    }
+
+    /// 상세를 확인한 지난 주문은 장 마감 뒤 자동 취소되므로 종결로 본다. 끝내 찾지 못한 결과 불명 주문은 지우고 알릴 문구를 돌려준다.
+    pub fn close_past(&mut self, today: NaiveDate, unchecked: &[String]) -> Vec<String> {
         let mut notes = Vec::new();
         self.orders.retain_mut(|o| {
             if o.date >= today {
@@ -254,7 +268,9 @@ impl Ledger {
                 notes.push(format!("{} 결과 불명 {:?} 주문({}주 @{})을 주문 목록에서 찾지 못해 장부에서 뺍니다. 토스 앱에서 확인하세요", o.code, o.side, o.qty, o.price));
                 return false;
             }
-            o.done = true;
+            if !unchecked.contains(&o.id) {
+                o.done = true;
+            }
             true
         });
         notes
@@ -518,6 +534,12 @@ impl TossClient {
         };
         {
             let mut ledger = self.ledger.lock().await;
+            if side == Side::Sell {
+                let (held, reserved, sellable) = ledger.sellable(code);
+                if qty > sellable {
+                    return Err(Rejected(format!("{code} {qty}주 매도 거부: 장부 {held}주, 예약 {reserved}주, 매도 가능 {sellable}주")).into());
+                }
+            }
             ledger.orders.push(intent.clone());
             // 적어 두지 못하면 체결을 놓칠 수 있으므로 보내지 않는다.
             if let Err(e) = self.save(&ledger) {
@@ -536,11 +558,7 @@ impl TossClient {
             Err(e) if e.downcast_ref::<Rejected>().is_none() => {
                 let msg = format!("주문 결과를 몰라 같은 주문번호로 다시 확인합니다({side:?} {code} {qty}주)");
                 crate::runtime::record_event(&self.dir, Level::Warn, "Broker API", &msg, Some(format!("{e:#}")));
-                match self.call(Method::POST, "/api/v1/orders", &[], Some(&body), true).await {
-                    // 앞 요청이 아직 처리 중이면 거부가 아니라 결과 불명이다.
-                    Err(e) if e.downcast_ref::<Rejected>().is_some_and(|r| r.0.starts_with("request-in-progress")) => Err(anyhow!("{e:#}")),
-                    r => r,
-                }
+                retry_result(self.call(Method::POST, "/api/v1/orders", &[], Some(&body), true).await)
             }
             r => r,
         };
@@ -597,8 +615,8 @@ impl TossClient {
         let today = self.today();
         let result = self.sync_orders(ledger).await;
         // 조회가 중간에 실패하면 지난 주문의 마지막 체결을 못 읽었을 수 있어 닫지 않고 다음 동기화를 기다린다.
-        if result.is_ok() {
-            for n in ledger.close_past(today) {
+        if let Ok(unchecked) = &result {
+            for n in ledger.close_past(today, unchecked) {
                 log::warn!("{n}");
                 crate::runtime::record_event(&self.dir, Level::Warn, "Broker API", &n, None);
             }
@@ -607,10 +625,11 @@ impl TossClient {
         if *ledger != before {
             self.save(ledger)?;
         }
-        result
+        result.map(|_| ())
     }
 
-    async fn sync_orders(&self, ledger: &mut Ledger) -> anyhow::Result<()> {
+    async fn sync_orders(&self, ledger: &mut Ledger) -> anyhow::Result<Vec<String>> {
+        let mut unchecked = Vec::new();
         for i in 0..ledger.orders.len() {
             if ledger.orders[i].id.is_empty() {
                 let known: Vec<String> = ledger.orders.iter().map(|o| o.id.clone()).filter(|id| !id.is_empty()).collect();
@@ -626,12 +645,14 @@ impl TossClient {
             let id = o.id.clone();
             match self.call(Method::GET, &format!("/api/v1/orders/{id}"), &[], None, true).await.and_then(|v| parse_order_detail(&v)) {
                 Ok(s) => ledger.apply(&id, &s, self.market),
-                // IP 차단 등 4xx 는 풀릴 수 있어 종결하지 않고 다른 주문만 계속 본다. 지난 주문은 close_past 가 닫는다.
-                Err(e) if e.downcast_ref::<Rejected>().is_some() => log::warn!("toss order {} {id} detail rejected, retry next sync: {e:#}", ledger.orders[i].code),
+                Err(e) if e.downcast_ref::<Rejected>().is_some() => {
+                    log::warn!("toss order {} {id} detail rejected, retry next sync: {e:#}", ledger.orders[i].code);
+                    unchecked.push(id);
+                }
                 Err(e) => return Err(e.context("엔진 주문 체결 조회 실패")),
             }
         }
-        Ok(())
+        Ok(unchecked)
     }
 
     async fn usd_krw(&self) -> Option<f64> {
@@ -814,6 +835,21 @@ mod tests {
         OwnedOrder { id: id.into(), qty: 0, price: String::new(), placed_at: None, code: code.into(), side, date: d(2026, 12, 7), filled: 0, amount: 0.0, filled_at: None, done: false }
     }
 
+    #[test]
+    fn sellable_without_open_sells() {
+        let mut ledger = Ledger::default();
+        ledger.lots.insert("TQQQ".into(), Lot { qty: 5, ..Default::default() });
+        assert_eq!(ledger.sellable("TQQQ").2, 5);
+    }
+
+    #[test]
+    fn sellable_after_partial_sell() {
+        let mut ledger = Ledger::default();
+        ledger.lots.insert("TQQQ".into(), Lot { qty: 3, ..Default::default() });
+        ledger.orders.push(OwnedOrder { qty: 5, filled: 2, ..order("", "TQQQ", Side::Sell) });
+        assert_eq!(ledger.sellable("TQQQ").2, 0);
+    }
+
     fn listed(id: &str, side: &str, qty: &str, price: &str, at: &str) -> Value {
         json!({"orderId": id, "symbol": "TQQQ", "side": side, "orderType": "LIMIT", "timeInForce": "DAY", "status": "FILLED",
                "price": price, "quantity": qty, "currency": "USD", "orderedAt": at, "execution": {"filledQuantity": qty}})
@@ -837,10 +873,32 @@ mod tests {
     }
 
     #[test]
+    fn retry_success_preserves_response() {
+        let response = json!({"result": {"orderId": "s1"}});
+        assert_eq!(retry_result(Ok(response.clone())).unwrap(), response);
+    }
+
+    #[test]
+    fn retry_rejection_keeps_original_order_unknown() {
+        let error = retry_result(Err(Rejected("duplicate-key".into()).into())).unwrap_err();
+        assert!(error.downcast_ref::<Rejected>().is_none());
+    }
+
+    #[test]
+    fn unchecked_past_sell_remains_reserved() {
+        let mut ledger = Ledger::default();
+        ledger.lots.insert("TQQQ".into(), Lot { qty: 5, ..Default::default() });
+        ledger.orders.push(OwnedOrder { qty: 5, ..order("s1", "TQQQ", Side::Sell) });
+        ledger.close_past(d(2026, 12, 8), &["s1".into()]);
+        assert!(!ledger.orders[0].done);
+        assert_eq!(ledger.sellable("TQQQ").2, 0);
+    }
+
+    #[test]
     fn past_orders_close_and_unresolved_ones_drop() {
         let mut l = Ledger { orders: vec![order("b1", "TQQQ", Side::Buy), order("", "TQQQ", Side::Sell), order("t1", "TQQQ", Side::Buy)], ..Default::default() };
         l.orders[2].date = d(2026, 12, 8);
-        let notes = l.close_past(d(2026, 12, 8));
+        let notes = l.close_past(d(2026, 12, 8), &[]);
         assert_eq!(l.orders.iter().map(|o| (o.id.as_str(), o.done)).collect::<Vec<_>>(), [("b1", true), ("t1", false)]);
         assert_eq!(notes.len(), 1, "찾지 못한 결과 불명 주문은 알린다");
     }
