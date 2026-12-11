@@ -382,13 +382,14 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
               </div>
               <p>위험 한도는 {marketLabel[market]} {modeLabel[editMode]} 설정을 바꿉니다.</p>
               <fieldset className="settings-fields" disabled={busy}>
-                {market === "Kr" && editMode === "Paper" && <label>
-                  <input type="checkbox" checked={settings.engines.paper.rest_on_sideways ?? false}
-                    onChange={(event) => setSettings({
-                      ...settings,
-                      engines: { ...settings.engines, paper: { ...settings.engines.paper, rest_on_sideways: event.target.checked } },
-                    })} />
-                  횡보 판단이면 쉼 (국장 모의)
+                {!isBtc(market) && <label>
+                  <input type="checkbox" checked={engineSettings(settings, market)[editEngineKey].rest_on_sideways ?? false}
+                    onChange={(event) => {
+                      const current = engineSettings(settings, market);
+                      const next = { ...current, [editEngineKey]: { ...current[editEngineKey], rest_on_sideways: event.target.checked } };
+                      setSettings(withEngines(settings, market, next));
+                    }} />
+                  횡보 판단이면 쉼 ({marketLabel[market]} {modeLabel[editMode]})
                 </label>}
                 <label>
                   <input type="checkbox" checked={engineSettings(settings, market)[editEngineKey].rest_on_weak_evidence}

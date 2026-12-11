@@ -2959,18 +2959,21 @@ mod tests {
     }
 
     #[test]
-    fn sideways_rest_records_vote_only_for_kr_paper() {
-        for (market, mode, enabled) in [
-            (Market::Kr, TradingMode::Paper, true), (Market::Kr, TradingMode::Paper, false),
-            (Market::Kr, TradingMode::Live, true), (Market::Us, TradingMode::Paper, true),
-            (Market::Us, TradingMode::Live, true),
+    fn sideways_rest_follows_own_engine_setting() {
+        for (market, mode, flagged, rests) in [
+            (Market::Us, TradingMode::Live, TradingMode::Live, true),
+            (Market::Us, TradingMode::Live, TradingMode::Paper, false),
         ] {
-            let mut day = if enabled { experiment_day() } else { Day::new() };
+            let mut day = Day::new();
             day.settings.market = market;
             day.settings.mode = mode;
+            match flagged {
+                TradingMode::Paper => day.settings.engines.paper.rest_on_sideways = true,
+                TradingMode::Live => day.settings.engines.live.rest_on_sideways = true,
+            }
             let vote = Decision::Trade { regime: Regime::Sideways, share: 0.75, voters: vec!["a".into()] };
             let plan = plan_for(&day.settings, date(), vote.clone());
-            if market == Market::Kr && mode == TradingMode::Paper && enabled {
+            if rests {
                 assert!(plan.instrument.is_none(), "횡보 계획에 주문 종목이 남음");
                 let json = serde_json::to_value(plan.decision).unwrap();
                 let reason = &json["Rest"]["reason"]["SidewaysVote"];

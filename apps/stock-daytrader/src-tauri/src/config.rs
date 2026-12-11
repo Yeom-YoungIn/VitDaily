@@ -438,8 +438,12 @@ pub fn fractional_deadline() -> chrono::NaiveTime {
 }
 
 impl Settings {
+    /// 이 엔진(`market`·`mode`)의 횡보 쉼 설정. 비트코인은 `rest_regimes`로 따로 쉰다.
     pub fn rest_on_sideways(&self) -> bool {
-        self.market == Market::Kr && self.mode == TradingMode::Paper && self.engines.paper.rest_on_sideways
+        !self.market.is_btc() && match self.mode {
+            TradingMode::Paper => self.engines.paper.rest_on_sideways,
+            TradingMode::Live => self.engines.live.rest_on_sideways,
+        }
     }
 
     /// 이 엔진(`market`·`mode`)의 근거 약함 쉼 설정
