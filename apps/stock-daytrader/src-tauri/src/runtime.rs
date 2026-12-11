@@ -500,7 +500,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     let midday_outcome = restored.and_then(|r| r.midday_outcome.clone());
     let midday_judgments = restored.map(|r| r.midday_judgments.clone()).unwrap_or_default();
     let midday_index = restored.and_then(|r| r.midday_index);
-    let message = plan_message(&plan);
+    let message = plan_message(market, &plan);
     record_event(dir, Level::Info, "Strategy Engine", &message, None);
     notify(&message);
     {
@@ -827,15 +827,15 @@ fn afternoon_label(o: &MiddayOutcome, plan: &DayPlan) -> String {
     }
 }
 
-fn plan_message(p: &DayPlan) -> String {
+fn plan_message(market: Market, p: &DayPlan) -> String {
     match (&p.decision, &p.instrument) {
         (Decision::Trade { regime, share, voters }, Some(i)) => format!(
-            "오늘 계획: {regime:?} (득표 {:.0}%, {}) → {} {:?}, 투입금 {}원",
+            "오늘 계획: {regime:?} (득표 {:.0}%, {}) → {} {:?}, 투입금 {}",
             share * 100.0,
             voters.join("·"),
             i.code,
             i.strategy,
-            p.budget_krw
+            crate::slack::money(market, p.budget_krw as f64, false)
         ),
         (Decision::Rest { reason: reason @ RestReason::SidewaysVote { .. } }, _) => format!("오늘은 쉽니다: {}", rest_ko(reason)),
         (Decision::Rest { reason }, _) => format!("오늘은 쉽니다: {reason:?}"),
@@ -1877,6 +1877,15 @@ mod tests {
     use crate::storage::{read_json, write_json_atomic};
     use crate::strategy::Bar;
     use crate::vote::{Decision, RestReason};
+
+    #[test]
+    fn plan_message_shows_budget_in_market_currency() {
+        let decision = Decision::Trade { regime: Regime::Sideways, share: 1.0, voters: vec!["a".into()] };
+        let instrument = Some(Instrument { code: "QQQ".into(), name: String::new(), strategy: StrategyKind::RangeRevert { band_pct: 0.3 } });
+        let plan = |budget_krw| DayPlan { date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(), decision: decision.clone(), instrument: instrument.clone(), budget_krw };
+        assert!(plan_message(Market::Us, &plan(75)).ends_with("투입금 $75.00"));
+        assert!(plan_message(Market::Kr, &plan(500_000)).ends_with("투입금 500,000원"));
+    }
 
     #[test]
     fn awaiting_midday_only_before_midday_plan_on_eligible_invalidated_days() {
