@@ -67,6 +67,10 @@ pub struct MinuteBars {
 // `async fn` 대신 `+ Send` future를 명시해야 런타임이 tokio::spawn 할 수 있다. 제네릭으로만 쓴다(dyn 금지).
 pub trait Broker: Send + Sync {
     fn is_trading_day(&self, date: NaiveDate) -> impl Future<Output = anyhow::Result<bool>> + Send;
+    /// 그날 정규장 종료 시각(현지). 모르는 증권사는 None이다.
+    fn regular_end(&self, _date: NaiveDate) -> impl Future<Output = anyhow::Result<Option<NaiveTime>>> + Send {
+        async { Ok(None) }
+    }
     /// 당일 분봉(오름차순). 최근 일부만 줄 수 있으므로 호출자가 누적한다.
     fn minute_bars(&self, code: &str) -> impl Future<Output = anyhow::Result<MinuteBars>> + Send;
     /// KOSPI200 지수 당일 분봉(오름차순). 최근 일부만 줄 수 있다.
@@ -132,6 +136,9 @@ impl<B: Broker> Broker for std::sync::Arc<B> {
     }
     fn index_minute_bars(&self) -> impl Future<Output = anyhow::Result<Vec<Bar>>> + Send {
         (**self).index_minute_bars()
+    }
+    fn regular_end(&self, date: NaiveDate) -> impl Future<Output = anyhow::Result<Option<NaiveTime>>> + Send {
+        (**self).regular_end(date)
     }
     fn comparison_index_bars(&self) -> impl Future<Output = Option<anyhow::Result<Vec<Bar>>>> + Send {
         (**self).comparison_index_bars()
@@ -216,6 +223,10 @@ pub(crate) mod fake {
         pub calls: Mutex<Vec<String>>,
         /// Some(n)이면 종목 분봉 응답이 최근 n개만 준다(KIS 한 쪽 30건 재현).
         pub window: Option<usize>,
+        /// 금액 주문 단위 수(달러 센트 100, 원 1)
+        pub amount_units: f64,
+        /// 정규장 종료 시각 조회 결과(Err는 조회 실패)
+        pub regular_end: Result<Option<NaiveTime>, String>,
     }
 
     impl FakeBroker {
@@ -238,6 +249,8 @@ pub(crate) mod fake {
                 comparison_index: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
                 window: None,
+                amount_units: 100.0,
+                regular_end: Ok(None),
             }
         }
 
@@ -296,6 +309,9 @@ pub(crate) mod fake {
         async fn is_trading_day(&self, _date: NaiveDate) -> anyhow::Result<bool> {
             Ok(self.trading_day)
         }
+        async fn regular_end(&self, _date: NaiveDate) -> anyhow::Result<Option<NaiveTime>> {
+            self.regular_end.clone().map_err(anyhow::Error::msg)
+        }
         async fn minute_bars(&self, code: &str) -> anyhow::Result<MinuteBars> {
             self.calls.lock().unwrap().push(format!("bars:{code}"));
             Ok(self.page(code, NaiveTime::from_hms_opt(23, 59, 59).unwrap()))
@@ -326,7 +342,8 @@ pub(crate) mod fake {
         }
         async fn amount_buy(&self, code: &str, cents: u64, _close: NaiveTime) -> anyhow::Result<String> {
             let (price, _) = self.last()?;
-            let shares = cents as f64 / 100.0 / price;
+            self.calls.lock().unwrap().push(format!("amount:{code}"));
+            let shares = cents as f64 / self.amount_units / price;
             self.fill(Side::Buy, code, format!("{shares:.6}").parse().map_err(anyhow::Error::msg)?)
         }
         async fn fractional_sell(&self, code: &str, qty: Quantity) -> anyhow::Result<String> {
@@ -428,6 +445,6 @@ fn fractional_position_quantity_round_trips_exactly() {
     let position = serde_json::from_value::<Position>(row.clone()).expect("one microshare");
     assert_eq!(position.qty.to_string(), "0.000001");
     assert_eq!(serde_json::to_value(position).unwrap()["qty"], "0.000001");
-    row["qty"] = serde_json::json!("0.0000001");
-    assert!(serde_json::from_value::<Position>(row).is_err());
+    row["qty"] = serde_json::json!("0.000000001");
+    assert!(serde_json::from_value::<Position>(row).is_err(), "소수점 8자리(업비트 BTC 단위)까지만 받는다");
 }

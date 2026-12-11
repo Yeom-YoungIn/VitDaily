@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 애널리스트·회고를 모델별 Orca 에이전트로 띄우고, 뒤에서 감시하다 끝나면 탭을 닫는다.
-# 사용: run-analysts.sh kr|us morning|midday|retro  (DRY_RUN=1 이면 명령만 출력, 감시는 하지 않음)
+# 사용: run-analysts.sh kr|us morning|midday|retro, run-analysts.sh btc|btcus morning|midday  (DRY_RUN=1 이면 명령만 출력, 감시는 하지 않음)
 set -euo pipefail
 
 dir=$(cd "$(dirname "$0")" && pwd)
@@ -40,7 +40,7 @@ supervise() {
 
 if [ "${1:-}" = supervise ]; then shift; supervise "$@"; exit 0; fi
 
-usage="사용: run-analysts.sh kr|us morning|midday|retro"
+usage="사용: run-analysts.sh kr|us morning|midday|retro 또는 btc|btcus morning|midday"
 market=${1:?$usage}
 slot=${2:?$usage}
 retro_prompt="$repo/docs/stock-daytrader/retro-agent-prompt.md"
@@ -76,6 +76,14 @@ codex-sol-6.2-max       codex   gpt-6.2-sol        max
     fi
     models='
 claude-opus-5-5-medium  claude  claude-opus-5-5    medium
+codex-sol-6.2-high      codex   gpt-6.2-sol        high
+' ;;
+  # 비트코인은 모델 하나로 판단한다(업비트 btc, 토스 ETF btcus).
+  btc/morning|btc/midday|btcus/morning|btcus/midday)
+    prompt_file="$dir/btc-$slot-analyst.md"
+    market_line=$'\nMARKET: '"$market"
+    extra=" 문서의 MODEL_ID와 MARKET은 위 값으로 바꿔 쓴다."
+    models='
 codex-sol-6.2-high      codex   gpt-6.2-sol        high
 ' ;;
   *) echo "알 수 없는 시장/시간대: $market/$slot ($usage)" >&2; exit 1 ;;

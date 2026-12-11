@@ -6,7 +6,7 @@ import { Modal } from "./components/common/Modal";
 import { RefreshControl, initialRefreshSeconds } from "./components/dashboard/RefreshControl";
 import { Header } from "./components/layout/Header";
 import { Icon } from "./components/layout/Icons";
-import { MarketTabs } from "./components/layout/MarketTabs";
+import { BtcEngineTabs, MarketTabs } from "./components/layout/MarketTabs";
 import { MobileHeader } from "./components/layout/MobileHeader";
 import { Sidebar } from "./components/layout/Sidebar";
 import type { Page } from "./components/layout/navigation";
@@ -17,22 +17,24 @@ import Accuracy from "./pages/Accuracy";
 import Retro from "./pages/Retro";
 import SystemLog from "./pages/SystemLog";
 import Trades from "./pages/Trades";
-import { MarketContext, marketFormat, marketLabel } from "./market";
+import { isBtc, isUsZone, MarketContext, marketFormat, marketLabel } from "./market";
 import type { DashboardView, EngineInfo, Market, Mode } from "./types";
 
 const modeStorageKey = "autotrade.view-mode";
 const marketStorageKey = "autotrade.view-market";
+const markets: Market[] = ["Kr", "Us", "Btc", "BtcUs"];
 
 function initialMarket(): Market {
   try {
-    return localStorage.getItem(marketStorageKey) === "Us" ? "Us" : "Kr";
+    const saved = localStorage.getItem(marketStorageKey);
+    return markets.find((market) => market === saved) ?? "Kr";
   } catch {
     return "Kr";
   }
 }
 
 function clockText(market: Market) {
-  return market === "Us" ? `${marketTime("Us")} ET · ${kstTime()} KST` : `${kstTime()} KST`;
+  return isUsZone(market) ? `${marketTime(market)} ET · ${kstTime()} KST` : `${kstTime()} KST`;
 }
 
 function initialMode(): Mode {
@@ -70,8 +72,9 @@ export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
   const [chosenMode, setMode] = useState<Mode>(initialMode);
   const [market, setMarket] = useState<Market>(initialMarket);
-  // 미장은 토스 실전만 있다.
-  const mode: Mode = market === "Us" ? "Live" : chosenMode;
+  // 모의투자는 국장에만 있다.
+  const mode: Mode = market === "Kr" ? chosenMode : "Live";
+  const [btcMarket, setBtcMarket] = useState<Market>(() => isBtc(market) ? market : "Btc");
   const viewKey = `${market}/${mode}`;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
@@ -87,6 +90,13 @@ export default function App() {
   const [dashboardTick, setDashboardTick] = useState(0);
 
   const refresh = () => setRevision((value) => value + 1);
+  const chooseMarket = (next: Market) => {
+    if (next === market) return;
+    setLoaded(null);
+    setMarket(next);
+    if (isBtc(next)) setBtcMarket(next);
+    try { localStorage.setItem(marketStorageKey, next); } catch { /* 저장소 접근이 막혀도 시장 탭은 바뀐다. */ }
+  };
   useEffect(() => {
     setCurrentTime(clockText(market));
     const timer = window.setInterval(() => setCurrentTime(clockText(market)), 1000);
@@ -177,14 +187,11 @@ export default function App() {
       <Sidebar page={page} onPage={setPage} systemOk={systemOk} />
       <main className="app-main">
         <MobileHeader page={page} onPage={setPage} />
-        <MarketTabs market={market} onMarket={(next) => {
-          if (next === market) return;
-          setLoaded(null);
-          setMarket(next);
-          try { localStorage.setItem(marketStorageKey, next); } catch { /* 저장소 접근이 막혀도 시장 탭은 바뀐다. */ }
-        }} />
+        <MarketTabs market={market} btc={btcMarket} onMarket={chooseMarket} />
         <Header
-          page={page} mode={mode} showModes={market === "Kr"} onMode={(next) => {
+          page={page} mode={mode} showModes={market === "Kr"}
+          tabs={isBtc(market) ? <BtcEngineTabs market={market} onMarket={chooseMarket} /> : undefined}
+          onMode={(next) => {
             if (next === mode) return;
             setLoaded(null);
             setMode(next);

@@ -59,8 +59,17 @@ pub struct DaySession {
     realized: f64,
     fills: Vec<Fill>,
     day_open: Option<f64>,
-    /// 재계획 뒤(오후)에는 판단 틀림 감지를 끈다.
+    /// 재계획 뒤(오후)에는 판단 틀림 감지를 끈다(`invalidation_rebase`면 끄지 않는다).
     invalidation_off: bool,
+    /// 재계획 뒤 판단 틀림 기준 지수. `invalidation_rebase`일 때 재계획 뒤 첫 분봉의 지수 값으로 정한다.
+    rebase_index: Option<f64>,
+    replanned: bool,
+    /// 판단 틀림 조건이 이어진 분봉 수
+    wrong_bars: u32,
+    /// 마지막으로 센 판단 틀림 지수 값. 밀린 분봉을 한 틱에 넣어도 같은 지수 값은 한 번만 센다.
+    wrong_index: Option<f64>,
+    /// 거래량 진입 조건을 통과했는지(조건이 없는 엔진은 늘 true)
+    volume_ok: bool,
     /// OpenEntry 계획 보유분의 진입 이후 최고 종가. 보유가 없으면 None.
     peak: Option<f64>,
     /// 재계획으로 바뀌기 전 계획 종목들. 뒤늦게 온 매수 체결도 실제 보유라 받는다.
@@ -98,6 +107,11 @@ impl DaySession {
             fills: Vec::new(),
             day_open: None,
             invalidation_off: false,
+            rebase_index: None,
+            replanned: false,
+            wrong_bars: 0,
+            wrong_index: None,
+            volume_ok: true,
             peak: None,
             replaced_codes: Vec::new(),
         }
@@ -117,9 +131,13 @@ impl DaySession {
         let day_open = *self.day_open.get_or_insert(open);
 
         // Rest 날에는 판단 틀림을 볼 regime이 없으므로 index_open을 0으로 넘겨 그 검사만 건너뛴다.
+        if self.replanned && self.rebase_index.is_none() && index_last > 0.0 {
+            self.rebase_index = Some(index_last);
+        }
         let (regime, index_open) = match &self.strategy {
-            Some((r, _)) if !self.invalidation_off => (*r, index_open),
-            Some((r, _)) => (*r, 0.0),
+            Some((r, _)) if self.invalidation_off => (*r, 0.0),
+            Some((r, _)) if self.replanned => (*r, self.rebase_index.unwrap_or(0.0)),
+            Some((r, _)) => (*r, index_open),
             None => (Regime::Sideways, 0.0),
         };
         // 재계획으로 갈아타는 중인 옛 보유분은 이 분봉(새 종목)으로 평가하지 않는다.
@@ -128,21 +146,28 @@ impl DaySession {
         // 횡보 전략은 시가 복귀 매도가 익절 역할이라 제외한다.
         let trailing = self.plan.instrument.as_ref().is_some_and(|i| !matches!(i.strategy, StrategyKind::RangeRevert { .. }));
         self.peak = holding.filter(|_| trailing).map(|_| self.peak.map_or(bar.close, |p| p.max(bar.close)));
-        let verdict = evaluate(
-            &RiskInput {
-                now: bar.time,
-                regime,
-                holding,
-                last_price: bar.close,
-                realized_pnl: self.realized,
-                daily_budget: self.plan.budget_krw as f64,
-                index_open,
-                index_last,
-                trailing_peak: self.peak,
-            },
-            &self.risk,
-            &self.times,
-        );
+        let input = |index_open| RiskInput {
+            now: bar.time,
+            regime,
+            holding,
+            last_price: bar.close,
+            realized_pnl: self.realized,
+            daily_budget: self.plan.budget_krw as f64,
+            index_open,
+            index_last,
+            trailing_peak: self.peak,
+        };
+        let mut verdict = evaluate(&input(index_open), &self.risk, &self.times);
+        if verdict == RiskVerdict::EndDay(ExitReason::Invalidated) {
+            if self.wrong_index != Some(index_last) {
+                (self.wrong_bars, self.wrong_index) = (self.wrong_bars + 1, Some(index_last));
+            }
+            if self.wrong_bars < self.risk.invalidation_confirm_bars {
+                verdict = evaluate(&input(0.0), &self.risk, &self.times);
+            }
+        } else {
+            (self.wrong_bars, self.wrong_index) = (0, None);
+        }
         if let RiskVerdict::EndDay(r) = verdict {
             self.ended.get_or_insert(r);
         }
@@ -176,6 +201,8 @@ impl DaySession {
         if self.ended.is_some()
             || self.exit_only
             || self.entries_blocked
+            || !self.volume_ok
+            || self.wrong_bars > 0
             || self.buy_retry_at.is_some_and(|at| bar.time < at)
             || self.entries >= self.risk.max_entries_per_day
             || budget <= 0.0 || (!self.fractional && qty < 1.0)
@@ -337,7 +364,8 @@ impl DaySession {
         self.plan = plan;
         self.ended = None;
         self.buy_retry_at = None; // 거절은 이전 종목 사유라 새 종목 진입을 막지 않는다
-        self.invalidation_off = true;
+        self.invalidation_off = !self.risk.invalidation_rebase;
+        (self.replanned, self.rebase_index, self.wrong_bars, self.wrong_index) = (true, None, 0, None);
         self.times.entry_start = now;
         self.day_open = None;
         let new_code = self.plan.instrument.as_ref().map(|i| i.code.as_str());
@@ -354,6 +382,16 @@ impl DaySession {
 
     pub fn adopt_holding(&mut self, code: &str, h: Holding) {
         self.carry = Some((code.to_string(), h));
+    }
+
+    /// 판단 틀림 검사 기준 지수. 재계획 뒤 재기준이면 그 값, 아니면 `index_open`이다.
+    pub fn invalidation_base(&self, index_open: f64) -> f64 {
+        if self.replanned { self.rebase_index.unwrap_or(0.0) } else { index_open }
+    }
+
+    /// 거래량 진입 조건 결과. false면 신규 진입만 멈춘다.
+    pub fn set_volume_ok(&mut self, ok: bool) {
+        self.volume_ok = ok;
     }
 
     pub fn block_entries(&mut self) {
@@ -723,6 +761,84 @@ mod tests {
         assert_eq!(s.on_bar(&bar(t(9, 31), 10_000.0), 1000.0, 1010.0), vec![], "옛 기준가 10,300이면 여기서 산다");
         assert_eq!(s.on_bar(&bar(t(9, 32), 9_970.0), 1000.0, 1010.0), vec![Action::Buy { code: CODE.into(), qty: 100 }]);
         assert_eq!(s.ended(), None);
+    }
+
+    /// 비트코인 엔진 위험 설정(판단 틀림 1% · 3봉 확인 · 재계획 뒤 재기준)과 종일 검사 시각
+    fn btc_session() -> DaySession {
+        let b = Settings::default().btc;
+        let plan = DayPlan {
+            date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            decision: Decision::Trade { regime: Regime::Up, share: 1.0, voters: vec!["a".into()] },
+            instrument: Some(Instrument { code: CODE.into(), name: String::new(), strategy: StrategyKind::OpenEntry }),
+            budget_krw: 1_000_000,
+        };
+        DaySession::new(plan, b.engines.live.risk, DayTimes::from(&b.times).unwrap(), false)
+    }
+
+    #[test]
+    fn low_volume_holds_entry_until_volume_returns() {
+        let mut s = btc_session();
+        s.set_volume_ok(false);
+        assert_eq!(s.on_bar(&bar(t(9, 5), 10_000.0), 1000.0, 1000.0), vec![], "거래량이 적으면 진입하지 않는다");
+        s.set_volume_ok(true);
+        assert_eq!(s.on_bar(&bar(t(9, 6), 10_000.0), 1000.0, 1000.0), vec![Action::Buy { code: CODE.into(), qty: 100 }]);
+        s.on_fill(&fill(Side::Buy, 100, 10_000.0, t(9, 6)));
+        s.set_volume_ok(false);
+        assert_eq!(s.on_bar(&bar(t(15, 15), 10_000.0), 1000.0, 1000.0), vec![sell(100, Some(ExitReason::ForceClose))], "정리는 거래량과 무관하다");
+    }
+
+    #[test]
+    fn invalidation_needs_consecutive_confirming_bars() {
+        let mut s = btc_session();
+        assert_eq!(s.on_bar(&bar(t(9, 5), 10_000.0), 1000.0, 1000.0), vec![Action::Buy { code: CODE.into(), qty: 100 }]);
+        s.on_fill(&fill(Side::Buy, 100, 10_000.0, t(9, 5)));
+        assert_eq!(s.on_bar(&bar(t(13, 0), 10_000.0), 1000.0, 989.0), vec![], "1봉째는 지켜본다");
+        assert_eq!(s.on_bar(&bar(t(13, 1), 10_000.0), 1000.0, 995.0), vec![], "기준 안으로 돌아오면 다시 센다");
+        assert_eq!(s.on_bar(&bar(t(13, 2), 10_000.0), 1000.0, 989.0), vec![]);
+        assert_eq!(s.on_bar(&bar(t(13, 3), 10_000.0), 1000.0, 988.0), vec![]);
+        assert_eq!(s.on_bar(&bar(t(13, 4), 10_000.0), 1000.0, 987.0), vec![sell(100, Some(ExitReason::Invalidated))], "오후에도 3봉 연속이면 정리");
+        assert_eq!(s.ended(), Some(ExitReason::Invalidated));
+    }
+
+    #[test]
+    fn no_entry_while_invalidation_is_being_confirmed() {
+        let mut s = btc_session();
+        assert_eq!(s.on_bar(&bar(t(9, 5), 10_000.0), 1000.0, 989.0), vec![], "판단 틀림을 확인하는 동안에는 사지 않는다");
+        assert_eq!(s.on_bar(&bar(t(9, 6), 10_000.0), 1000.0, 1000.0), vec![Action::Buy { code: CODE.into(), qty: 100 }], "기준 안으로 돌아오면 산다");
+    }
+
+    #[test]
+    fn same_index_reading_counts_once_toward_confirmation() {
+        let mut s = btc_session();
+        for m in 1..4 {
+            s.on_bar(&bar(t(9, m), 10_000.0), 1000.0, 989.0);
+        }
+        assert_eq!(s.ended(), None, "밀린 분봉 셋을 한 지수 값으로 넣으면 한 번만 센다");
+        s.on_bar(&bar(t(9, 4), 10_000.0), 1000.0, 988.0);
+        s.on_bar(&bar(t(9, 5), 10_000.0), 1000.0, 987.0);
+        assert_eq!(s.ended(), Some(ExitReason::Invalidated));
+        assert_eq!(s.invalidation_base(1000.0), 1000.0);
+    }
+
+    #[test]
+    fn rebased_invalidation_after_replan_uses_replan_index() {
+        let mut s = btc_session();
+        for m in 1..4 {
+            assert_eq!(s.on_bar(&bar(t(9, m), 10_000.0), 1000.0, 990.0 - m as f64), vec![], "진입 시작(09:05) 전");
+        }
+        assert_eq!(s.ended(), Some(ExitReason::Invalidated));
+        assert_eq!(s.replan(plan(Regime::Up, CODE, StrategyKind::OpenEntry), t(12, 50)), Ok(vec![]));
+        // 재계획 시점 지수 980이 새 기준이다. 시가(1000) 대비로는 -2%지만 새 기준 대비 -0.5%라 계속 거래한다.
+        assert_eq!(s.on_bar(&bar(t(12, 51), 10_000.0), 1000.0, 980.0), vec![Action::Buy { code: CODE.into(), qty: 100 }]);
+        s.on_fill(&fill(Side::Buy, 100, 10_000.0, t(12, 51)));
+        for m in 52..54 {
+            assert_eq!(s.on_bar(&bar(t(12, m), 10_000.0), 1000.0, 975.0 + m as f64 / 100.0), vec![]);
+        }
+        assert_eq!(s.ended(), None);
+        for m in 54..57 {
+            s.on_bar(&bar(t(12, m), 10_000.0), 1000.0, 970.0 - m as f64 / 100.0);
+        }
+        assert_eq!(s.ended(), Some(ExitReason::Invalidated), "새 기준 대비 -1%가 3봉 이어지면 정리");
     }
 
     #[test]

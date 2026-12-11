@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use crate::broker::{Balance, Broker, Fill, MinuteBars, Position, Rejected, Side};
-use crate::config::Market;
+use crate::config::{Market, Zone};
 use crate::events::Level;
 use crate::kis::KeyStore;
 use crate::strategy::Bar;
@@ -88,9 +88,9 @@ pub(crate) fn parse_body(status: u16, text: &str) -> anyhow::Result<Value> {
 
 /// 정규장 마감(거래소 시간이라 설정값이 아니다). 조기 마감일은 그 뒤 봉이 오지 않는다.
 fn regular_close(market: Market) -> NaiveTime {
-    match market {
-        Market::Kr => NaiveTime::from_hms_opt(15, 30, 0),
-        Market::Us => NaiveTime::from_hms_opt(16, 0, 0),
+    match market.zone() {
+        Zone::Kr => NaiveTime::from_hms_opt(15, 30, 0),
+        Zone::Us => NaiveTime::from_hms_opt(16, 0, 0),
     }
     .expect("valid time")
 }
@@ -119,11 +119,23 @@ pub(crate) fn parse_trading_day(v: &Value, date: NaiveDate, market: Market) -> a
     if got.parse::<NaiveDate>().with_context(|| format!("today.date={got:?}"))? != date {
         bail!("{date} 장 운영 정보가 아닌 {got} 응답");
     }
-    let sessions = match market {
-        Market::Kr => &today["integrated"],
-        Market::Us => today,
+    let sessions = match market.zone() {
+        Zone::Kr => &today["integrated"],
+        Zone::Us => today,
     };
     Ok(sessions["regularMarket"].is_object())
+}
+
+/// 장 운영 정보의 그날 정규장 종료 시각(시장 현지). 휴장이면 None.
+pub(crate) fn parse_regular_end(v: &Value, date: NaiveDate, market: Market) -> anyhow::Result<Option<NaiveTime>> {
+    if !parse_trading_day(v, date, market)? {
+        return Ok(None);
+    }
+    let sessions = match market.zone() {
+        Zone::Kr => &v["result"]["today"]["integrated"],
+        Zone::Us => &v["result"]["today"],
+    };
+    Ok(Some(market.localize(time_field(&sessions["regularMarket"], "endTime")?).time()))
 }
 
 /// 주문 상세의 누적 체결 상태
@@ -152,9 +164,9 @@ pub(crate) fn parse_order_detail(v: &Value) -> anyhow::Result<OrderSnapshot> {
 
 /// 보유 주식 조회에서 그 시장 종목과 그 시장 종목 평가금액 합계(국장 원, 미장 달러)
 pub(crate) fn parse_holdings(v: &Value, market: Market) -> anyhow::Result<(Vec<Held>, f64)> {
-    let (country, currency) = match market {
-        Market::Kr => ("KR", "krw"),
-        Market::Us => ("US", "usd"),
+    let (country, currency) = match market.zone() {
+        Zone::Kr => ("KR", "krw"),
+        Zone::Us => ("US", "usd"),
     };
     let r = &v["result"];
     let items = r["items"].as_array().ok_or_else(|| anyhow!("items 없음"))?;
@@ -273,7 +285,7 @@ fn retry_result(result: anyhow::Result<Value>) -> anyhow::Result<Value> {
 
 impl Ledger {
     /// 종목의 장부 수량, 미종결 매도 예약 수량, 추가 매도 가능 수량을 돌려준다.
-    fn sellable(&self, code: &str) -> (Quantity, Quantity, Quantity) {
+    pub(crate) fn sellable(&self, code: &str) -> (Quantity, Quantity, Quantity) {
         let held = self.lots.get(code).map_or(Quantity::default(), |lot| lot.qty);
         let reserved = self.orders.iter()
             .filter(|o| o.code == code && o.side == Side::Sell && !o.done)
@@ -436,6 +448,8 @@ pub enum IndexSource {
     Symbol(String),
     /// KIS 실전 업종 분봉(KOSPI200)
     Kis(std::sync::Arc<crate::kis::KisClient>),
+    /// 업비트 KRW-BTC 1분봉(비트코인 ETF)
+    Upbit(crate::upbit::UpbitClient),
 }
 
 /// 주문 방식. 미장은 시장가 대신 즉시 체결용 지정가, 국장은 KIS 국장과 같은 시장가다.
@@ -562,7 +576,7 @@ impl TossClient {
     /// 그래도 모르면 번호 없이 장부에 남겨 다음 동기화 때 주문 목록에서 찾는다.
     /// `limit`이 있으면 그 가격의 지정가, 없으면 `style`대로 낸다.
     async fn order(&self, side: Side, code: &str, qty: Quantity, limit: Option<String>, amount_cents: Option<u64>, cutoff: Option<NaiveTime>) -> anyhow::Result<String> {
-        if cutoff.is_some() && self.market != Market::Us {
+        if cutoff.is_some() && self.market.zone() != Zone::Us {
             return Err(Rejected("미장 전용 주문".into()).into());
         }
         let price = match (limit, self.style) {
@@ -724,12 +738,20 @@ pub(crate) fn limit_price(side: Side, last: f64, offset_pct: f64) -> anyhow::Res
 
 impl Broker for TossClient {
     async fn is_trading_day(&self, date: NaiveDate) -> anyhow::Result<bool> {
-        let path = match self.market {
-            Market::Kr => "/api/v1/market-calendar/KR",
-            Market::Us => "/api/v1/market-calendar/US",
+        let path = match self.market.zone() {
+            Zone::Kr => "/api/v1/market-calendar/KR",
+            Zone::Us => "/api/v1/market-calendar/US",
         };
         let v = self.call(Method::GET, path, &[("date", date.to_string())], None, false).await?;
         parse_trading_day(&v, date, self.market)
+    }
+
+    async fn regular_end(&self, date: NaiveDate) -> anyhow::Result<Option<NaiveTime>> {
+        let path = match self.market.zone() {
+            Zone::Kr => "/api/v1/market-calendar/KR",
+            Zone::Us => "/api/v1/market-calendar/US",
+        };
+        parse_regular_end(&self.call(Method::GET, path, &[("date", date.to_string())], None, false).await?, date, self.market)
     }
 
     async fn minute_bars(&self, code: &str) -> anyhow::Result<MinuteBars> {
@@ -747,6 +769,7 @@ impl Broker for TossClient {
         match &self.index {
             IndexSource::Symbol(code) => self.bars(code, None).await,
             IndexSource::Kis(kis) => kis.real_index_minute_bars(&self.dir).await,
+            IndexSource::Upbit(upbit) => upbit.btc_bars().await,
         }
     }
 
@@ -792,9 +815,9 @@ impl Broker for TossClient {
         let mut ledger = self.ledger.lock().await;
         self.sync(&mut ledger).await?;
         let (held, stock) = parse_holdings(&self.call(Method::GET, "/api/v1/holdings", &[], None, true).await?, self.market)?;
-        let currency = match self.market {
-            Market::Kr => "KRW",
-            Market::Us => "USD",
+        let currency = match self.market.zone() {
+            Zone::Kr => "KRW",
+            Zone::Us => "USD",
         };
         let cash = dec(&self.call(Method::GET, "/api/v1/buying-power", &[("currency", currency.to_string())], None, true).await?["result"], "cashBuyingPower")?;
         let (positions, notes) = ledger.owned_on(&held, self.today());
@@ -806,9 +829,9 @@ impl Broker for TossClient {
             log::warn!("{n}");
             crate::runtime::record_event(&self.dir, Level::Warn, "Broker API", &n, None);
         }
-        let fx_krw = match self.market {
-            Market::Kr => None,
-            Market::Us => self.usd_krw().await,
+        let fx_krw = match self.market.zone() {
+            Zone::Kr => None,
+            Zone::Us => self.usd_krw().await,
         };
         Ok(Balance { positions, cash_krw: cash, total_eval_krw: cash + stock, fx_krw, engine_only: true })
     }
@@ -863,6 +886,15 @@ mod tests {
         assert_eq!(bars.iter().map(|b| (b.time, b.close)).collect::<Vec<_>>(), [(t(9, 30), 11.0), (t(9, 31), 12.0)]);
         assert_eq!((bars[0].open, bars[0].high, bars[0].low, bars[0].volume), (10.0, 11.0, 9.0, 100));
         assert!(parse_candles(&json!({"result": {}}), d(2026, 12, 7), Market::Us).is_err(), "candles 없으면 실패");
+    }
+
+    #[test]
+    fn regular_end_is_local_close_time() {
+        let early = json!({"result": {"today": {"date": "2026-11-27", "regularMarket": {"startTime": "2026-11-27T23:30:00+09:00", "endTime": "2026-11-28T03:00:00+09:00"}}}});
+        assert_eq!(parse_regular_end(&early, d(2026, 11, 27), Market::BtcUs).unwrap(), NaiveTime::from_hms_opt(13, 0, 0), "추수감사절 다음 날 13:00 ET 조기 마감");
+        let holiday = json!({"result": {"today": {"date": "2026-12-25", "regularMarket": null}}});
+        assert_eq!(parse_regular_end(&holiday, d(2026, 12, 25), Market::BtcUs).unwrap(), None);
+        assert!(parse_regular_end(&early, d(2026, 11, 28), Market::BtcUs).is_err(), "다른 날짜 응답");
     }
 
     #[test]

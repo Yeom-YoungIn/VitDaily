@@ -13,6 +13,7 @@ pub mod journal;
 pub mod judgment;
 pub mod kis;
 pub mod toss;
+pub mod upbit;
 pub mod migrate;
 pub mod retro;
 pub mod risk;
@@ -54,6 +55,12 @@ pub fn run() {
                 .map(|o| log::info!("데이터 폴더 이전: {o:?}"))
                 .and_then(|_| migrate::keys(&kis::Keychain))
                 .and_then(|_| migrate::keys_bundle(&kis::Keychain));
+            // 비트코인 엔진은 vitdaily 앱에 저장해 둔 업비트 키를 그대로 쓴다.
+            match upbit::import_vitdaily_keys(&kis::Keychain, &upbit::VitdailyKeychain) {
+                Ok(true) => log::info!("vitdaily 업비트 키를 옮겼습니다"),
+                Ok(false) => {}
+                Err(e) => log::warn!("vitdaily 업비트 키를 옮기지 못함: {e:#}"),
+            }
             match migrated {
                 Ok(()) => engine::start_enabled(app.handle(), &shared),
                 Err(e) => {
@@ -83,6 +90,7 @@ pub fn run() {
             commands::save_settings,
             commands::save_kis_credentials,
             commands::save_toss_credentials,
+            commands::save_upbit_credentials,
             commands::save_slack_webhook,
             commands::get_slack_webhook_set,
             commands::send_slack_test,

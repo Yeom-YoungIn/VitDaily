@@ -1,7 +1,7 @@
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
 use chrono_tz::America::New_York;
 
-use crate::config::Market;
+use crate::config::{Market, Zone};
 
 pub fn kst() -> FixedOffset {
     FixedOffset::east_opt(9 * 3600).expect("valid offset")
@@ -19,9 +19,9 @@ impl Market {
 
     /// 같은 순간을 그 시장 현지 시각으로 바꾼다.
     pub fn localize(self, at: DateTime<FixedOffset>) -> DateTime<FixedOffset> {
-        match self {
-            Market::Kr => at.with_timezone(&kst()),
-            Market::Us => at.with_timezone(&New_York).fixed_offset(),
+        match self.zone() {
+            Zone::Kr => at.with_timezone(&kst()),
+            Zone::Us => at.with_timezone(&New_York).fixed_offset(),
         }
     }
 
@@ -33,9 +33,9 @@ impl Market {
     /// 현지 `date t`. 서머타임 시작으로 없는 시각이면 한 시간 뒤, 겹치면 앞쪽을 쓴다.
     pub fn at(self, date: NaiveDate, t: NaiveTime) -> DateTime<FixedOffset> {
         let local = date.and_time(t);
-        match self {
-            Market::Kr => local.and_local_timezone(kst()).single().expect("fixed offset"),
-            Market::Us => New_York
+        match self.zone() {
+            Zone::Kr => local.and_local_timezone(kst()).single().expect("fixed offset"),
+            Zone::Us => New_York
                 .from_local_datetime(&local)
                 .earliest()
                 .or_else(|| New_York.from_local_datetime(&(local + chrono::Duration::hours(1))).earliest())
@@ -46,27 +46,27 @@ impl Market {
 
     /// 정규장 시작(거래소 시간이라 설정값이 아니다)
     pub fn open(self) -> NaiveTime {
-        match self {
-            Market::Kr => NaiveTime::from_hms_opt(9, 0, 0),
-            Market::Us => NaiveTime::from_hms_opt(9, 30, 0),
+        match self.zone() {
+            Zone::Kr => NaiveTime::from_hms_opt(9, 0, 0),
+            Zone::Us => NaiveTime::from_hms_opt(9, 30, 0),
         }
         .expect("valid time")
     }
 
     /// 잠자기 방지 시작. 계획 시각 20분 전이다(국장 08:30, 미장 08:50).
     pub fn awake_from(self) -> NaiveTime {
-        match self {
-            Market::Kr => NaiveTime::from_hms_opt(8, 30, 0),
-            Market::Us => NaiveTime::from_hms_opt(8, 50, 0),
+        match self.zone() {
+            Zone::Kr => NaiveTime::from_hms_opt(8, 30, 0),
+            Zone::Us => NaiveTime::from_hms_opt(8, 50, 0),
         }
         .expect("valid time")
     }
 
     /// Orca 오전 판단 자동화 실행 시각(앱이 아닌 Orca 일정이라 화면 표시에만 쓴다)
     pub fn judgment_start(self) -> NaiveTime {
-        match self {
-            Market::Kr => NaiveTime::from_hms_opt(8, 20, 0),
-            Market::Us => NaiveTime::from_hms_opt(8, 50, 0),
+        match self.zone() {
+            Zone::Kr => NaiveTime::from_hms_opt(8, 20, 0),
+            Zone::Us => NaiveTime::from_hms_opt(8, 50, 0),
         }
         .expect("valid time")
     }

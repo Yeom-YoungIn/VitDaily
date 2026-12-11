@@ -12,10 +12,21 @@ pub enum TradingMode {
     Live,
 }
 
-/// 거래 시장. 국장(KOSPI200 ETF)과 미장(나스닥)은 투입금·상태·일지·판단을 따로 둔다.
+/// 거래 시장. 국장(KOSPI200 ETF)·미장(나스닥)·비트코인(업비트 KRW-BTC)·비트코인 ETF(토스)는 투입금·상태·일지·판단을 따로 둔다.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Market {
     #[default]
+    Kr,
+    Us,
+    /// 업비트 KRW-BTC 현물. 한국 시간, 매일 거래한다.
+    Btc,
+    /// 토스 비트코인 ETF(BITX·SBIT). 미국 동부 시간, 미국 거래일만 거래한다.
+    BtcUs,
+}
+
+/// 시장의 시간대·통화 묶음. 한국은 KST·원, 미국은 미국 동부·달러다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Zone {
     Kr,
     Us,
 }
@@ -38,9 +49,23 @@ pub enum OrderKind {
 }
 
 impl Market {
-    /// 그 시장에 있는 엔진인지. 미장은 토스 실전만 있다(토스에는 모의투자가 없다).
+    pub const ALL: [Market; 4] = [Market::Kr, Market::Us, Market::Btc, Market::BtcUs];
+
+    /// 그 시장에 있는 엔진인지. 모의투자는 국장(KIS)에만 있다.
     pub fn has_engine(self, mode: TradingMode) -> bool {
-        !(self == Market::Us && mode == TradingMode::Paper)
+        self == Market::Kr || mode == TradingMode::Live
+    }
+
+    /// 시각·거래일·통화 기준(한국은 국장, 미국은 미장과 같다)
+    pub fn zone(self) -> Zone {
+        match self {
+            Market::Kr | Market::Btc => Zone::Kr,
+            Market::Us | Market::BtcUs => Zone::Us,
+        }
+    }
+
+    pub fn is_btc(self) -> bool {
+        matches!(self, Market::Btc | Market::BtcUs)
     }
 }
 
@@ -63,6 +88,9 @@ pub struct Times {
     /// 횡보 거래의 신규 매수 마감(이 시각부터 매수 안 함). None이면 마감 없음.
     #[serde(default)]
     pub sideways_entry_until: Option<String>,
+    /// 정규장이 일찍 끝나는 날 종료 이만큼(분) 전에 전량 정리한다. 종료 시각을 못 읽으면 그날 신규 진입하지 않는다. None이면 보지 않는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_close_lead_min: Option<u32>,
 }
 
 fn default_midday_context() -> String {
@@ -107,6 +135,75 @@ pub struct RiskSettings {
     /// 매수 주문이 거절되면 이만큼(분) 지난 분봉부터 다시 매수한다.
     #[serde(default = "default_buy_retry_cooldown_min")]
     pub buy_retry_cooldown_min: u32,
+    /// 판단 틀림 조건이 이만큼 연속한 분봉에서 이어져야 정리한다. 1이면 바로 정리한다.
+    #[serde(default = "default_one")]
+    pub invalidation_confirm_bars: u32,
+    /// 정오 재계획 뒤에도 그 시점 지수를 기준으로 판단 틀림을 계속 본다. 끄면 재계획 뒤에는 보지 않는다.
+    #[serde(default)]
+    pub invalidation_rebase: bool,
+}
+
+fn default_one() -> u32 {
+    1
+}
+
+/// 비트코인 엔진의 거래량 진입 조건. 직전 `window_min`분 거래량이 최근 `lookback_days`개 기록일의 같은 구간 중앙값 × `min_ratio`보다 적으면 신규 진입하지 않는다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VolumeGate {
+    pub lookback_days: usize,
+    pub window_min: u32,
+    pub min_ratio: f64,
+}
+
+/// 비트코인 엔진 설정. `btc`(업비트, 한국 시간·원)와 `btc_us`(토스 ETF, 미국 동부·달러)가 같은 형식이다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BtcSettings {
+    pub engines: Engines,
+    pub times: Times,
+    /// 실제 장 유형 채점 기준폭(%). 판단 프롬프트의 기준과 같아야 한다.
+    pub regime_threshold_pct: f64,
+    /// 이 장 유형으로 판단되면 거래하지 않는다(업비트는 인버스가 없어 하락도 쉰다).
+    pub rest_regimes: Vec<crate::judgment::Regime>,
+    pub volume: VolumeGate,
+    /// 월 손실 한도 기준 금액(업비트 원, ETF 달러). 계좌에 직접 보유분이 섞여 계좌 평가액 대신 이 값 + 이번 달 일지 손익을 본다. 0이면 거래하지 않는다.
+    #[serde(default)]
+    pub monthly_base: f64,
+}
+
+impl BtcSettings {
+    pub fn upbit() -> Self {
+        let s = |v: &str| v.to_string();
+        let btc = Instrument { code: s(crate::upbit::BTC_MARKET), name: s("비트코인"), strategy: StrategyKind::OpenEntry };
+        let mapping = Mapping { up: btc.clone(), down: btc.clone(), sideways: btc };
+        Self {
+            engines: btc_engines(mapping),
+            times: Times { invalidation_until: s("15:15"), sideways_entry_until: None, ..kr_times() },
+            regime_threshold_pct: 1.0,
+            rest_regimes: vec![crate::judgment::Regime::Down, crate::judgment::Regime::Sideways],
+            volume: VolumeGate { lookback_days: 20, window_min: 60, min_ratio: 0.7 },
+            monthly_base: 0.0,
+        }
+    }
+
+    pub fn etf() -> Self {
+        let s = |v: &str| v.to_string();
+        let inst = |code: &str, name: &str| Instrument { code: s(code), name: s(name), strategy: StrategyKind::OpenEntry };
+        let mapping = Mapping { up: inst("BITX", "2x Bitcoin Strategy ETF"), down: inst("SBIT", "ProShares UltraShort Bitcoin ETF"), sideways: inst("BITX", "2x Bitcoin Strategy ETF") };
+        Self {
+            engines: btc_engines(mapping),
+            times: Times { invalidation_until: s("15:45"), fractional_close: None, early_close_lead_min: Some(15), ..UsSettings::default().times },
+            regime_threshold_pct: 1.0,
+            rest_regimes: vec![crate::judgment::Regime::Sideways],
+            volume: VolumeGate { lookback_days: 20, window_min: 60, min_ratio: 0.7 },
+            monthly_base: 0.0,
+        }
+    }
+}
+
+fn btc_engines(mapping: Mapping) -> Engines {
+    let risk = RiskSettings { invalidation_move_pct: 1.0, invalidation_confirm_bars: 3, invalidation_rebase: true, ..default_risk() };
+    let off = EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: false, daily_budget_krw: 0, mapping, risk };
+    Engines { paper: off.clone(), live: off }
 }
 
 fn default_buy_retry_cooldown_min() -> u32 {
@@ -245,6 +342,16 @@ pub struct Settings {
     /// 런타임·화면이 쓰는 시장(`for_market`이 정한다). 저장하지 않는다.
     #[serde(skip)]
     pub market: Market,
+    #[serde(default = "BtcSettings::upbit")]
+    pub btc: BtcSettings,
+    #[serde(default = "BtcSettings::etf")]
+    pub btc_us: BtcSettings,
+    /// 실행용 값. 이 장 유형 판단이면 쉰다(`for_market`이 채운다).
+    #[serde(skip)]
+    pub rest_regimes: Vec<crate::judgment::Regime>,
+    /// 실행용 값. 거래량 진입 조건(비트코인 엔진만)
+    #[serde(skip)]
+    pub volume_gate: Option<VolumeGate>,
 }
 
 /// 미장(나스닥) 엔진 설정. 시각은 미국 동부 시간, 투입금(`daily_budget_krw` 키)은 달러다.
@@ -286,6 +393,7 @@ impl Default for UsSettings {
                 midday_deadline: s("11:25"),
                 midday_plan: s("11:30"),
                 sideways_entry_until: None,
+                early_close_lead_min: None,
             },
             index_code: s("QQQ"),
             limit_offset_pct: 0.3,
@@ -346,9 +454,19 @@ impl Settings {
     pub fn for_market(&self, market: Market) -> Settings {
         let mut s = self.clone();
         s.market = market;
-        if market == Market::Us {
-            s.times = self.us.times.clone();
-            s.engines = self.us.engines.clone();
+        let btc = match market {
+            Market::Kr => None,
+            Market::Us => {
+                s.times = self.us.times.clone();
+                s.engines = self.us.engines.clone();
+                None
+            }
+            Market::Btc => Some(&self.btc),
+            Market::BtcUs => Some(&self.btc_us),
+        };
+        if let Some(b) = btc {
+            (s.times, s.engines, s.scoring.regime_threshold_pct) = (b.times.clone(), b.engines.clone(), b.regime_threshold_pct);
+            (s.rest_regimes, s.volume_gate) = (b.rest_regimes.clone(), Some(b.volume.clone()));
         }
         s
     }
@@ -378,6 +496,8 @@ impl Settings {
         match market {
             Market::Kr => &mut self.engines,
             Market::Us => &mut self.us.engines,
+            Market::Btc => &mut self.btc.engines,
+            Market::BtcUs => &mut self.btc_us.engines,
         }
     }
 }
@@ -455,28 +575,35 @@ fn default_risk() -> RiskSettings {
         trailing_start_pct: default_trailing_start_pct(),
         trailing_pct: default_trailing_pct(),
         buy_retry_cooldown_min: default_buy_retry_cooldown_min(),
+        invalidation_confirm_bars: default_one(),
+        invalidation_rebase: false,
+    }
+}
+
+fn kr_times() -> Times {
+    let s = |v: &str| v.to_string();
+    Times {
+        judge_deadline: s("08:45"),
+        plan: s("08:50"),
+        entry_start: s("09:05"),
+        invalidation_until: s("10:00"),
+        force_close: s("15:15"),
+        fractional_close: None,
+        day_close: s("15:30"),
+        midday_context: s("12:00"),
+        midday_deadline: s("12:45"),
+        midday_plan: s("12:50"),
+        sideways_entry_until: Some(s("14:00")),
+        early_close_lead_min: None,
     }
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let s = |v: &str| v.to_string();
         Self {
             mode: TradingMode::Paper,
             daily_budget_krw: 0,
-            times: Times {
-                judge_deadline: s("08:45"),
-                plan: s("08:50"),
-                entry_start: s("09:05"),
-                invalidation_until: s("10:00"),
-                force_close: s("15:15"),
-                fractional_close: None,
-                day_close: s("15:30"),
-                midday_context: s("12:00"),
-                midday_deadline: s("12:45"),
-                midday_plan: s("12:50"),
-                sideways_entry_until: Some(s("14:00")),
-            },
+            times: kr_times(),
             vote: VoteSettings { window_days: 20, top_k: 3, min_share: 0.6, use_confidence: false },
             scoring: ScoringSettings { regime_threshold_pct: 0.5 },
             risk: default_risk(),
@@ -499,6 +626,10 @@ impl Default for Settings {
             kr_limit_offset_pct: default_kr_limit_offset_pct(),
             kr_limit_offset_leverage_pct: default_kr_limit_offset_leverage_pct(),
             market: Market::Kr,
+            btc: BtcSettings::upbit(),
+            btc_us: BtcSettings::etf(),
+            rest_regimes: Vec::new(),
+            volume_gate: None,
         }
     }
 }

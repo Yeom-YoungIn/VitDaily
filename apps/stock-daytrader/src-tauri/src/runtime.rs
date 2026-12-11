@@ -73,7 +73,7 @@ pub fn midday_eligible(
         return Err(exit_ko(ExitReason::DailyLossLimit).into());
     }
     match morning {
-        Decision::Trade { .. } | Decision::Rest { reason: RestReason::NoJudgments | RestReason::LowShare { .. } | RestReason::WeakEvidence { .. } } => Ok(()),
+        Decision::Trade { .. } | Decision::Rest { reason: RestReason::NoJudgments | RestReason::LowShare { .. } | RestReason::WeakEvidence { .. } | RestReason::RegimeRest { .. } } => Ok(()),
         Decision::Rest { reason } => Err(format!("오전 쉼({reason:?})")),
     }
 }
@@ -511,8 +511,28 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
 
     let fractional = fractional_plan(settings, &plan);
     if fractional { times.force_close = settings.us.fractional_close()?; }
+    let (mut close_cut, mut no_close_time) = (None, false);
+    if let (Some(lead), Ok(true)) = (settings.times.early_close_lead_min, &trading_day) {
+        match broker.regular_end(date).await {
+            Ok(Some(end)) => {
+                let cut = end - chrono::Duration::minutes(lead.into());
+                if cut < times.force_close {
+                    (times.force_close, close_cut) = (cut, Some(cut));
+                    notify(&format!("조기 마감일(정규장 {} 종료): 전량 정리를 {}로 당깁니다", end.format("%H:%M"), cut.format("%H:%M")));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                no_close_time = true;
+                notify(&format!("정규장 종료 시각을 읽지 못해 오늘은 신규 진입하지 않습니다: {e:#}"));
+            }
+        }
+    }
     let mut session = DaySession::new(plan.clone(), settings.risk.clone(), times.clone(), mode == StartupMode::ExitOnly);
-    session.configure_orders(fractional, times.force_close);
+    session.configure_orders(amount_orders(settings, &plan), times.force_close);
+    if no_close_time {
+        session.block_entries();
+    }
     if let Some(p) = &carry {
         session.adopt_holding(&p.code, Holding { entry_price: p.avg_price, qty: p.qty });
     }
@@ -542,7 +562,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         index: BTreeMap::new(),
         collection: match market {
             Market::Kr => load_collection(&dir.join("bars").join(date.to_string()), settings),
-            Market::Us => BTreeMap::new(),
+            Market::Us | Market::Btc | Market::BtcUs => BTreeMap::new(),
         },
         backfilled: BTreeMap::new(),
         collection_saved_at: None,
@@ -567,6 +587,9 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         manual_resumes: vec![],
         shutting_down: false,
         closed_early: false,
+        volume_history: None,
+        volume_state: None,
+        close_cut,
     };
     let record = day.view_record();
     view.lock().unwrap().day_record = Some(record);
@@ -707,14 +730,21 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
         return rest(RestReason::Halted);
     }
     let month = format!("{:04}-{:02}", date.year(), date.month());
-    let value = match s.market {
-        Market::Us => journal::load_all(dir).and_then(|h| {
+    // 계좌에 직접 보유분이 섞인 미장·비트코인은 기준 금액 + 이번 달 일지 손익을 평가액으로 본다.
+    let base = match s.market {
+        Market::Us => Some(("미장", s.us.monthly_base_usd)),
+        Market::Btc => Some(("비트코인", s.btc.monthly_base)),
+        Market::BtcUs => Some(("비트코인 ETF", s.btc_us.monthly_base)),
+        Market::Kr => None,
+    };
+    let value = match (s.market, base) {
+        (_, Some((label, base))) => journal::load_all(dir).and_then(|h| {
             let days: Vec<_> = h.iter().map(|r| (r.date, crate::dashboard::day_pnl_krw(r))).collect();
-            us_month_value(s.us.monthly_base_usd, &days, &month)
+            us_month_value(label, base, &days, &month)
         }).map(Some),
         // 국장 토스는 계좌에 직접 보유분이 섞여 월 손실 한도를 보지 않는다(기획 결정).
-        Market::Kr if broker.mixed_account() => Ok(None),
-        Market::Kr => broker.account_value_krw().await.map(Some),
+        (Market::Kr, _) if broker.mixed_account() => Ok(None),
+        (_, None) => broker.account_value_krw().await.map(Some),
     };
     let value = match value {
         Ok(v) => v,
@@ -756,8 +786,8 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     };
     let scores = rolling_scores(&journal::to_scored(&history), s.vote.window_days);
     let decision = decide(judgments, &scores, &s.vote, s.rest_on_weak_evidence());
-    // 미장만: 투입금으로 1주도 못 사는 날은 쉼이다(국장은 계획을 두고 진입만 하지 않는다). 현재가를 모르면 계획대로 둔다.
-    if s.market == Market::Us && !fractional_plan(s, &plan_for(s, date, decision.clone())) {
+    // 미장·비트코인 ETF만: 투입금으로 1주도 못 사는 날은 쉼이다(국장은 계획을 두고 진입만 하지 않는다). 현재가를 모르면 계획대로 둔다.
+    if s.market.zone() == config::Zone::Us && !fractional_plan(s, &plan_for(s, date, decision.clone())) {
         if let Some(code) = plan_for(s, date, decision.clone()).instrument.map(|i| i.code) {
             match broker.last_price(&code).await {
                 Ok(price) if (s.daily_budget_krw as f64 / price).floor() < 1.0 => return checked(RestReason::BudgetBelowOneShare),
@@ -769,10 +799,10 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     (decision, true)
 }
 
-/// 미장 월 손실 판단용 평가액: 직접 넣은 기준 금액 + 이번 달 일지 손익. 계좌에 자동매매와 무관한 보유분이 있어 계좌 평가액을 쓰지 않는다.
-pub(crate) fn us_month_value(base_usd: f64, days: &[(NaiveDate, f64)], month: &str) -> anyhow::Result<f64> {
+/// 미장·비트코인 월 손실 판단용 평가액: 직접 넣은 기준 금액 + 이번 달 일지 손익. 계좌에 자동매매와 무관한 보유분이 있어 계좌 평가액을 쓰지 않는다.
+pub(crate) fn us_month_value(label: &str, base_usd: f64, days: &[(NaiveDate, f64)], month: &str) -> anyhow::Result<f64> {
     if base_usd.is_nan() || base_usd <= 0.0 {
-        anyhow::bail!("미장 월 손실 기준 금액이 설정되지 않았습니다. 설정에서 입력하세요");
+        anyhow::bail!("{label} 월 손실 기준 금액이 설정되지 않았습니다. 설정에서 입력하세요");
     }
     Ok(base_usd + days.iter().filter(|(d, _)| d.format("%Y-%m").to_string() == month).map(|(_, pnl)| pnl).sum::<f64>())
 }
@@ -797,6 +827,7 @@ fn plan_for(settings: &Settings, date: NaiveDate, decision: Decision) -> DayPlan
         Decision::Trade { regime: Regime::Sideways, share, voters } if settings.rest_on_sideways() => {
             Decision::Rest { reason: RestReason::SidewaysVote { share, voters, instrument: settings.mapping.sideways.clone() } }
         }
+        Decision::Trade { regime, .. } if settings.rest_regimes.contains(&regime) => Decision::Rest { reason: RestReason::RegimeRest { regime } },
         other => other,
     };
     let instrument = match &decision {
@@ -848,6 +879,8 @@ struct Pending {
     order_id: Option<String>,
     filled: Quantity,
     ticks: u32,
+    /// 주문 직전 그 종목 분봉 종가(체결가 차이 기록용, 비트코인 엔진만)
+    ref_price: Option<f64>,
 }
 
 struct DayRun<'a, B, N> {
@@ -914,13 +947,19 @@ struct DayRun<'a, B, N> {
     shutting_down: bool,
     /// 장 마감 전에 끝냈다. 실제 장 유형을 모르므로 지수 종가를 남기지 않는다.
     closed_early: bool,
+    /// 거래량 진입 조건에 쓰는 지난 기록일 분봉(분봉 이름, 날짜별 분봉)
+    volume_history: Option<(String, Vec<BTreeMap<NaiveTime, Bar>>)>,
+    /// 마지막으로 기록한 거래량 조건 결과(바뀔 때만 이벤트를 남긴다)
+    volume_state: Option<Option<bool>>,
+    /// 조기 마감일에 당긴 전량 정리 시각. 재계획해도 유지한다.
+    close_cut: Option<NaiveTime>,
 }
 
 /// 분봉 폴더의 지수 파일 이름. 미장은 지수 대용 종목이 매핑 종목과 같을 수 있어 종목코드를 쓰지 않는다.
 pub(crate) fn index_bars_name(market: Market) -> &'static str {
     match market {
         Market::Kr => "kospi200",
-        Market::Us => "index",
+        Market::Us | Market::Btc | Market::BtcUs => "index",
     }
 }
 
@@ -974,6 +1013,42 @@ fn missing_ranges(have: &BTreeSet<NaiveTime>, from: NaiveTime, to: NaiveTime) ->
         m += minute;
     }
     out
+}
+
+/// 직전 `window_min`분(지금 분 제외) 거래량 합이 지난 기록일 같은 구간 합의 중앙값 × `min_ratio` 이상인지. 그 구간 기록이 있는 날이 없으면 None.
+pub(crate) fn volume_ok(recent: &BTreeMap<NaiveTime, Bar>, past: &[BTreeMap<NaiveTime, Bar>], now: NaiveTime, gate: &config::VolumeGate) -> Option<bool> {
+    let (from, wrapped) = now.overflowing_sub_signed(chrono::Duration::minutes(gate.window_min.into()));
+    let from = if wrapped != 0 { NaiveTime::MIN } else { from };
+    let sum = |bars: &BTreeMap<NaiveTime, Bar>| bars.range(from..now).map(|(_, b)| b.volume).sum::<u64>();
+    let mut sums: Vec<u64> = past.iter().filter(|d| d.range(from..now).next().is_some()).map(sum).collect();
+    if sums.is_empty() {
+        return None;
+    }
+    sums.sort_unstable();
+    let n = sums.len();
+    let median = if n % 2 == 1 { sums[n / 2] as f64 } else { (sums[n / 2 - 1] + sums[n / 2]) as f64 / 2.0 };
+    Some(sum(recent) as f64 >= median * gate.min_ratio)
+}
+
+/// `date` 전 기록일의 `name` 분봉을 최근 날부터 최대 `days`일 읽는다(봉이 없는 날은 건너뛴다).
+pub(crate) fn volume_history(dir: &Path, date: NaiveDate, name: &str, days: usize) -> Vec<BTreeMap<NaiveTime, Bar>> {
+    let root = dir.join("bars");
+    let mut dates: Vec<NaiveDate> = std::fs::read_dir(&root).into_iter().flatten().flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|d| *d < date)
+        .collect();
+    dates.sort_unstable_by(|a, b| b.cmp(a));
+    dates.into_iter()
+        .filter_map(|d| storage::read_json::<Vec<Bar>>(&root.join(d.to_string()).join(format!("{name}.json"))).ok().flatten())
+        .filter(|bars| !bars.is_empty())
+        .take(days)
+        .map(|bars| bars.into_iter().map(|b| (b.time, b)).collect())
+        .collect()
+}
+
+/// 금액 매수·소수점 매도로 주문하는지(업비트는 항상, 미장은 소수점 횡보 계획)
+fn amount_orders(s: &Settings, plan: &DayPlan) -> bool {
+    s.market == Market::Btc || fractional_plan(s, plan)
 }
 
 fn fractional_plan(s: &Settings, plan: &DayPlan) -> bool {
@@ -1040,6 +1115,10 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                 };
                 if s == fill.side && *c == fill.code {
                     p.filled += dq;
+                    if let Some(r) = p.ref_price.filter(|r| *r > 0.0) {
+                        let pct = (fill.price / r - 1.0) * 100.0;
+                        record_event(self.dir, Level::Info, "Order Worker", &format!("체결가 차이 {pct:+.2}%"), Some(format!("{:?} {} 주문 직전 {r} → 체결 {}", fill.side, fill.code, fill.price)));
+                    }
                 }
             }
             log::info!("fill {fill:?}");
@@ -1142,7 +1221,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             self.session.block_entries();
             (self.notify)(&format!("매수 결과를 알 수 없어 오늘은 더 진입하지 않습니다: {why}"));
         }
-        self.pending = Some(Pending { action: a, order_id: None, filled: 0.into(), ticks: 0 });
+        self.pending = Some(Pending { action: a, order_id: None, filled: 0.into(), ticks: 0, ref_price: None });
     }
 
     fn order_failed(&mut self, a: &Action, why: &str) {
@@ -1179,6 +1258,8 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     async fn execute(&mut self, actions: Vec<Action>, now: NaiveTime) {
         for a in actions {
             let res = match &a {
+                Action::BuyAmount { code, budget } if self.settings.market == Market::Btc => self.broker.amount_buy(code, budget.floor() as u64, self.times.force_close).await,
+                Action::Sell { code, qty, .. } if self.settings.market == Market::Btc => self.broker.fractional_sell(code, *qty).await,
                 Action::BuyAmount { .. } if now < Market::Us.open() || now >= self.times.force_close => Err(Rejected("소수점 진입 시간 종료".into()).into()),
                 Action::BuyAmount { code, budget } => match self.broker.usd_buying_power().await {
                     Ok(cash) => match self.settings.us.fractional_cents(*budget, cash) {
@@ -1213,7 +1294,11 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             match res {
                 Ok(order_id) => {
                     record_event(self.dir, Level::Info, "Order Worker", "주문 접수", Some(format!("{a:?}, 주문번호 {order_id}")));
-                    self.pending = Some(Pending { action: a, order_id: Some(order_id), filled: 0.into(), ticks: 0 });
+                    let ref_price = match &a {
+                        Action::Buy { code, .. } | Action::BuyAmount { code, .. } | Action::Sell { code, .. } if self.settings.market.is_btc() => self.cached_close(code),
+                        _ => None,
+                    };
+                    self.pending = Some(Pending { action: a, order_id: Some(order_id), filled: 0.into(), ticks: 0, ref_price });
                 }
                 Err(e) if e.downcast_ref::<Rejected>().is_some() => self.order_failed(&a, &format!("{e:#}")),
                 Err(e) => self.order_unknown(a, &format!("{e:#}")),
@@ -1311,6 +1396,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                 new.push(Bar { time: now, open: c, high: c, low: c, close: c, volume: 0 });
             }
         }
+        self.check_volume(now);
         let index_open = self.index_open();
         let index_last = self.index.values().next_back().map_or(0.0, |b| b.close);
         for bar in new {
@@ -1319,7 +1405,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             if fractional && now >= self.times.force_close { continue; }
             let actions = self.session.on_bar(&bar, index_open, index_last);
             if ended.is_none() && self.session.ended() == Some(ExitReason::Invalidated) {
-                let mut msg = format!("판단 틀림으로 오늘 거래 종료: 지수 시가 {index_open:.2} → 현재 {index_last:.2} ({:+.2}%)", (index_last / index_open - 1.0) * 100.0);
+                let base = self.session.invalidation_base(index_open);
+                let label = if base == index_open { "지수 시가" } else { "재계획 기준 지수" };
+                let mut msg = format!("판단 틀림으로 오늘 거래 종료: {label} {base:.2} → 현재 {index_last:.2} ({:+.2}%)", (index_last / base - 1.0) * 100.0);
                 if awaiting_midday(self.session.ended(), self.midday_check().is_ok(), self.midday_outcome.is_some(), bar.time, self.midday_plan) {
                     msg += &format!(" · {} 정오 재판단에서 재개될 수 있습니다", self.midday_plan.format("%H:%M"));
                 }
@@ -1339,6 +1427,33 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             self.run_midday_plan(now).await;
         }
         self.update_view(now);
+    }
+
+    /// 거래량 진입 조건(비트코인 엔진)을 세션에 넣는다. 업비트는 KRW-BTC(지수 분봉), ETF는 계획 종목 거래량을 본다.
+    fn check_volume(&mut self, now: NaiveTime) {
+        let Some(gate) = &self.settings.volume_gate else { return };
+        let name = match self.settings.market {
+            Market::BtcUs => match &self.feed_code {
+                Some(code) => code.clone(),
+                None => return,
+            },
+            market => index_bars_name(market).to_string(),
+        };
+        if self.volume_history.as_ref().is_none_or(|(n, _)| *n != name) {
+            self.volume_history = Some((name.clone(), volume_history(self.dir, self.date, &name, gate.lookback_days)));
+        }
+        let recent = if self.settings.market == Market::BtcUs { &self.bars } else { &self.index };
+        let ok = volume_ok(recent, &self.volume_history.as_ref().expect("loaded above").1, now, gate);
+        if self.volume_state != Some(ok) {
+            let msg = match ok {
+                Some(true) => "거래량 회복, 진입 가능",
+                Some(false) => "거래량 부족, 신규 진입 보류",
+                None => "거래량 비교 기록 없음, 조건 없이 진행",
+            };
+            record_event(self.dir, Level::Info, "Strategy Engine", msg, Some(format!("{name} {now}")));
+            self.volume_state = Some(ok);
+        }
+        self.session.set_volume_ok(ok.unwrap_or(true));
     }
 
     fn add_collected(&mut self, name: &str, bars: impl IntoIterator<Item = Bar>) {
@@ -1560,7 +1675,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             return MiddayOutcome::KeptMorning { reason: format!("정오 {label} · 오전 횡보 판단으로 쉼"), vote: Some(vote) };
         }
         let plan = plan_for(self.settings, self.date, vote.clone());
-        if let Decision::Rest { reason } = &plan.decision {
+        // 쉬는 장 유형으로 바뀌면 오전 보유분을 정리하도록 쉼 계획으로 갈아탄다.
+        let rest_switch = matches!(plan.decision, Decision::Rest { reason: RestReason::RegimeRest { .. } }) && matches!(self.session.plan().decision, Decision::Trade { .. });
+        if let (Decision::Rest { reason }, false) = (&plan.decision, rest_switch) {
             return MiddayOutcome::KeptMorning { reason: rest_ko(reason), vote: plan.decision.rested_instrument().map(|_| vote) };
         }
         let decision = plan.decision.clone();
@@ -1575,9 +1692,11 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     async fn apply_replan(&mut self, plan: DayPlan, now: NaiveTime) -> Result<(), ReplanRefusal> {
         let fractional = fractional_plan(self.settings, &plan);
         let close = if fractional { self.settings.us.fractional_close() } else { parse_hm(&self.settings.times.force_close) }.unwrap_or(NaiveTime::MIN);
+        let close = self.close_cut.map_or(close, |cut| close.min(cut));
+        let amount = amount_orders(self.settings, &plan);
         let actions = self.session.replan(plan, now)?;
         self.times.force_close = close;
-        self.session.configure_orders(fractional, close);
+        self.session.configure_orders(amount, close);
         // 새 전략의 기준가는 replan 뒤 첫 분봉이다. 그 전 분봉(오전 쉼이라 안 넣었거나 조회 실패로 밀린 것)은 넣지 않는다.
         self.fed_until = Some(self.fed_until.map_or(now, |f| f.max(now)));
         let code = self.session.plan().instrument.as_ref().map(|i| i.code.clone());
@@ -1962,6 +2081,169 @@ mod tests {
         let notify = |msg: &str| messages.lock().unwrap().push((*broker.now.lock().unwrap(), msg.to_owned()));
         rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &notify, &|_: &str| {}, &|_| true)).unwrap();
         (dir, broker, messages.into_inner().unwrap())
+    }
+
+    /// 비트코인(업비트) 하루를 가짜 브로커로 돌린다. 08:50 계획 + 09:00~15:30 매분, KRW-BTC는 1억 원으로 평탄하다.
+    fn run_btc_day(regime: Regime, midday: Option<Regime>) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        run_btc_day_after(regime, midday, None)
+    }
+
+    fn run_btc_day_after(regime: Regime, midday: Option<Regime>, history: Option<u64>) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        run_btc_day_with(regime, midday, history, 10_000_000.0)
+    }
+
+    /// `history`가 있으면 전날 KRW-BTC 분봉(분당 그 거래대금)을 남겨 두고 돌린다. 오늘 분봉 거래대금은 분당 1이다.
+    fn run_btc_day_with(regime: Regime, midday: Option<Regime>, history: Option<u64>, monthly_base: f64) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(v) = history {
+            let day = (9 * 60..=15 * 60 + 30).map(|m| (t(m / 60, m % 60), Bar { time: t(m / 60, m % 60), open: 1e8, high: 1e8, low: 1e8, close: 1e8, volume: v })).collect();
+            save_bars(&dir.path().join(format!("bars/{}", date().pred_opt().unwrap())), "index", &day).unwrap();
+        }
+        write_json_atomic(&dir.path().join(format!("judgments/{}/sol.json", date())), &judgment(date(), "sol", regime)).unwrap();
+        if let Some(vote) = midday {
+            write_json_atomic(&dir.path().join(format!("judgments/{}/midday/sol.json", date())), &judgment(date(), "sol", vote)).unwrap();
+        }
+        let bars = (9 * 60..=15 * 60 + 30).map(|m| Bar { time: t(m / 60, m % 60), open: 1e8, high: 1e8, low: 1e8, close: 1e8, volume: 1 }).collect::<Vec<_>>();
+        let mut broker = FakeBroker::new(bars.clone(), bars, 10_000_000.0);
+        broker.amount_units = 1.0;
+        let mut settings = Settings::default();
+        settings.btc.engines.live.daily_budget_krw = 1_000_000;
+        settings.btc.monthly_base = monthly_base;
+        settings.mode = TradingMode::Live;
+        let settings = settings.for_engine(Market::Btc, TradingMode::Live);
+        let mut ticks = vec![t(8, 50)];
+        ticks.extend((9 * 60..=15 * 60 + 30).map(|m| t(m / 60, m % 60)));
+        let ticks = ticks.into_iter().inspect(|n| *broker.now.lock().unwrap() = Some(*n));
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let view = Mutex::new(RuntimeView::default());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let messages = Mutex::new(vec![]);
+        let notify = |msg: &str| messages.lock().unwrap().push((*broker.now.lock().unwrap(), msg.to_owned()));
+        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &notify, &|_: &str| {}, &|_| true)).unwrap();
+        (dir, broker, messages.into_inner().unwrap())
+    }
+
+    fn fill_rows(broker: &FakeBroker) -> Vec<(Side, Quantity, NaiveTime)> {
+        broker.fills.lock().unwrap().iter().map(|f| (f.side, f.qty, f.time)).collect()
+    }
+
+    #[test]
+    fn btc_up_day_buys_by_amount_and_sells_fractional_at_force_close() {
+        let (dir, broker, _) = run_btc_day(Regime::Up, None);
+        let q: Quantity = "0.01".parse().unwrap();
+        assert_eq!(fill_rows(&broker), [(Side::Buy, q, t(9, 6)), (Side::Sell, q, t(15, 15))], "100만 원 금액 매수, 15:15 전량 정리");
+        assert!(broker.calls.lock().unwrap().iter().any(|c| c == "fractional_sell:KRW-BTC"));
+        let events = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+        assert_eq!(events.matches("체결가 차이 +0.00%").count(), 2, "매수·매도마다 주문 직전 가격 대비 차이를 남긴다");
+    }
+
+    #[test]
+    fn btc_down_day_rests_and_midday_up_trades_afternoon() {
+        let (dir, broker, _) = run_btc_day(Regime::Down, None);
+        assert!(broker.fills.lock().unwrap().is_empty());
+        let r: DayRecord = read_json(&dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap();
+        assert_eq!(r.plan.decision, Decision::Rest { reason: RestReason::RegimeRest { regime: Regime::Down } });
+        assert_eq!(r.plan.decision.prediction(), Some(Regime::Down), "쉬어도 판단은 채점한다");
+
+        let (_, broker, _) = run_btc_day(Regime::Down, Some(Regime::Up));
+        let q: Quantity = "0.01".parse().unwrap();
+        assert_eq!(fill_rows(&broker), [(Side::Buy, q, t(12, 52)), (Side::Sell, q, t(15, 15))], "재계획 뒤 첫 완성 봉(12:51)을 넣는 12:52에 산다");
+    }
+
+    #[test]
+    fn btc_rests_without_monthly_base_and_halts_on_monthly_loss() {
+        let (dir, broker, messages) = run_btc_day_with(Regime::Up, None, None, 0.0);
+        assert!(broker.fills.lock().unwrap().is_empty());
+        let r: DayRecord = read_json(&dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap();
+        assert_eq!(r.plan.decision, Decision::Rest { reason: RestReason::DataError }, "기준 금액이 없으면 쉰다");
+        assert!(messages.iter().any(|(_, m)| m.contains("비트코인 월 손실 기준 금액")), "{messages:?}");
+        let month = format!("{:04}-{:02}", date().year(), date().month());
+        assert!(monthly_halt(1_000_000.0, us_month_value("비트코인", 1_000_000.0, &[(date(), -90_000.0)], &month).unwrap(), &Settings::default().btc.engines.live.risk), "기준 + 이번 달 손익으로 8% 넘게 줄면 정지");
+    }
+
+    #[test]
+    fn btc_low_volume_holds_entry_and_records_it() {
+        let (dir, broker, _) = run_btc_day_after(Regime::Up, None, Some(1_000));
+        assert!(broker.fills.lock().unwrap().is_empty(), "전날보다 거래대금이 적으면 사지 않는다");
+        let events = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+        assert!(events.contains("거래량 부족"), "{events}");
+        let (_, broker, _) = run_btc_day_after(Regime::Up, None, Some(1));
+        assert_eq!(broker.fills.lock().unwrap().len(), 2, "같은 수준이면 진입한다");
+    }
+
+    /// 비트코인 ETF 하루(09:10 계획 + 09:30~16:00 매분). BITX 20달러, 정규장 종료 조회 결과를 정한다.
+    fn run_btc_us_day(regime: Regime, regular_end: Result<Option<NaiveTime>, String>) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        let dir = tempfile::tempdir().unwrap();
+        write_json_atomic(&dir.path().join(format!("judgments/{}/sol.json", date())), &judgment(date(), "sol", regime)).unwrap();
+        let bars = |close: f64| (9 * 60..=16 * 60).map(|m| Bar { time: t(m / 60, m % 60), open: close, high: close, low: close, close, volume: 1 }).collect::<Vec<_>>();
+        let mut broker = FakeBroker::new(bars(20.0), bars(1e8), 10_000.0);
+        broker.regular_end = regular_end;
+        let mut settings = Settings::default();
+        settings.btc_us.engines.live.daily_budget_krw = 1_000;
+        settings.btc_us.monthly_base = 10_000.0;
+        settings.mode = TradingMode::Live;
+        let settings = settings.for_engine(Market::BtcUs, TradingMode::Live);
+        let mut ticks = vec![t(9, 10)];
+        ticks.extend((9 * 60 + 30..=16 * 60).map(|m| t(m / 60, m % 60)));
+        let ticks = ticks.into_iter().inspect(|n| *broker.now.lock().unwrap() = Some(*n));
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let view = Mutex::new(RuntimeView::default());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let messages = Mutex::new(vec![]);
+        let notify = |msg: &str| messages.lock().unwrap().push((*broker.now.lock().unwrap(), msg.to_owned()));
+        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &notify, &|_: &str| {}, &|_| true)).unwrap();
+        (dir, broker, messages.into_inner().unwrap())
+    }
+
+    #[test]
+    fn btc_etf_closes_fifteen_minutes_before_early_close() {
+        let (_, broker, _) = run_btc_us_day(Regime::Up, Ok(None));
+        let codes = |b: &FakeBroker| b.fills.lock().unwrap().iter().map(|f| (f.side, f.code.clone(), f.time)).collect::<Vec<_>>();
+        assert_eq!(codes(&broker), [(Side::Buy, "BITX".to_string(), t(9, 36)), (Side::Sell, "BITX".to_string(), t(15, 45))]);
+        let (_, broker, messages) = run_btc_us_day(Regime::Down, Ok(Some(t(13, 0))));
+        assert_eq!(codes(&broker), [(Side::Buy, "SBIT".to_string(), t(9, 36)), (Side::Sell, "SBIT".to_string(), t(12, 45))], "13:00 조기 마감이면 12:45 정리");
+        assert!(messages.iter().any(|(_, m)| m.contains("조기 마감")), "{messages:?}");
+    }
+
+    #[test]
+    fn btc_etf_without_close_time_takes_no_new_entry() {
+        let (_, broker, messages) = run_btc_us_day(Regime::Up, Err("calendar timeout".into()));
+        assert!(broker.fills.lock().unwrap().is_empty());
+        assert!(messages.iter().any(|(_, m)| m.contains("정규장 종료 시각")), "{messages:?}");
+        let (_, broker, _) = run_btc_us_day(Regime::Sideways, Ok(None));
+        assert!(broker.fills.lock().unwrap().is_empty(), "횡보 판단이면 쉰다");
+    }
+
+    #[test]
+    fn btc_midday_rest_regime_closes_morning_holding() {
+        let (_, broker, _) = run_btc_day(Regime::Up, Some(Regime::Down));
+        let q: Quantity = "0.01".parse().unwrap();
+        assert_eq!(fill_rows(&broker), [(Side::Buy, q, t(9, 6)), (Side::Sell, q, t(12, 50))], "정오 하락 판단이면 보유분을 판다");
+    }
+
+    #[test]
+    fn volume_gate_compares_same_window_median() {
+        let gate = config::VolumeGate { lookback_days: 20, window_min: 60, min_ratio: 0.7 };
+        let day = |v: u64| (0..180).map(|m| (t(9 + m / 60, m % 60), Bar { time: t(9 + m / 60, m % 60), open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: v })).collect::<BTreeMap<_, _>>();
+        let afternoon_only: BTreeMap<_, _> = day(1000).into_iter().filter(|(t0, _)| *t0 >= t(11, 0)).collect();
+        let past = [day(10), day(20), day(30), afternoon_only];
+        // 11:00 기준 10:00~10:59 합: 600·1200·1800 → 중앙값 1200, 기준 840. 그 구간 봉이 없는 날은 뺀다.
+        assert_eq!(volume_ok(&day(14), &past, t(11, 0), &gate), Some(true), "840 = 기준");
+        assert_eq!(volume_ok(&day(13), &past, t(11, 0), &gate), Some(false), "780 < 840");
+        assert_eq!(volume_ok(&day(13), &[], t(11, 0), &gate), None, "비교할 기록 없음");
+        let wide = config::VolumeGate { window_min: 600, ..gate };
+        assert!(volume_ok(&day(13), &past, t(9, 31), &wide).is_some(), "자정을 넘는 구간은 0시부터 센다(패닉하지 않는다)");
+    }
+
+    #[test]
+    fn volume_history_reads_recent_recorded_days_before_today() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = |v: u64| BTreeMap::from([(t(9, 0), Bar { time: t(9, 0), open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: v })]);
+        for (day, v) in [(1, 1), (3, 3), (4, 4), (11, 99)] {
+            save_bars(&dir.path().join(format!("bars/2026-12-{day:02}")), "KRW-BTC", &one(v)).unwrap();
+        }
+        let h = volume_history(dir.path(), NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(), "KRW-BTC", 2);
+        assert_eq!(h.iter().map(|d| d[&t(9, 0)].volume).collect::<Vec<_>>(), [4, 3], "오늘은 빼고 최근 기록일부터");
     }
 
     #[test]
@@ -3019,8 +3301,8 @@ mod tests {
     fn us_month_value_adds_this_months_pnl_to_base() {
         let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
         let days = [(d(11, 28), -9.0), (d(12, 1), -3.0), (d(12, 2), 1.5)];
-        assert_eq!(us_month_value(100.0, &days, "2026-12").unwrap(), 98.5);
-        assert!(us_month_value(0.0, &days, "2026-12").is_err(), "기준 금액이 없으면 판단하지 않는다");
+        assert_eq!(us_month_value("미장", 100.0, &days, "2026-12").unwrap(), 98.5);
+        assert!(us_month_value("미장", 0.0, &days, "2026-12").is_err(), "기준 금액이 없으면 판단하지 않는다");
     }
 
     fn save_baseline(day: &Day, value_krw: f64, mode: crate::config::TradingMode) {

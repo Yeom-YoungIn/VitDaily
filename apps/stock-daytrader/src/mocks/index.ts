@@ -17,7 +17,18 @@ const defaultRisk = {
   per_trade_stop_pct: 1.5, daily_loss_pct: 2, invalidation_move_pct: 0.7,
   sideways_invalidation_pct: 1, monthly_loss_pct: 8, max_entries_per_day: 3,
   trailing_start_pct: 2, trailing_pct: 1, buy_retry_cooldown_min: 5,
+  invalidation_confirm_bars: 1, invalidation_rebase: false,
 };
+const btcRisk = { ...defaultRisk, invalidation_move_pct: 1, invalidation_confirm_bars: 3, invalidation_rebase: true };
+const btcInstrument = { code: "KRW-BTC", name: "비트코인", strategy: { kind: "OpenEntry" } } as const;
+const btcUsMapping = {
+  up: { code: "BITX", name: "2x Bitcoin Strategy ETF", strategy: { kind: "OpenEntry" } },
+  down: { code: "SBIT", name: "ProShares UltraShort Bitcoin ETF", strategy: { kind: "OpenEntry" } },
+  sideways: { code: "BITX", name: "2x Bitcoin Strategy ETF", strategy: { kind: "OpenEntry" } },
+} as const;
+const btcEngine = (enabled: boolean, budget: number, mapping: Settings["engines"]["live"]["mapping"]) =>
+  ({ enabled, rest_on_weak_evidence: false, daily_budget_krw: budget, mapping: structuredClone(mapping), risk: { ...btcRisk } });
+const btcVolume = { lookback_days: 20, window_min: 60, min_ratio: 0.7 };
 let settings: Settings = {
   mode: "Paper",
   daily_budget_krw: 0,
@@ -45,6 +56,22 @@ let settings: Settings = {
     },
     index_code: "QQQ", fractional_buffer_pct: 0.5, fractional_min_usd: 1, limit_offset_pct: 0.3, monthly_base_usd: 1_000, toss_rate_limit_retries: 3, toss_rate_limit_backoff_ms: 1000,
   },
+  btc: {
+    engines: { paper: btcEngine(false, 0, { up: btcInstrument, down: btcInstrument, sideways: btcInstrument }), live: btcEngine(true, 1_000_000, { up: btcInstrument, down: btcInstrument, sideways: btcInstrument }) },
+    times: {
+      judge_deadline: "08:45", plan: "08:50", entry_start: "09:05", invalidation_until: "15:15",
+      force_close: "15:15", day_close: "15:30", midday_context: "12:00", midday_deadline: "12:45", midday_plan: "12:50",
+    },
+    regime_threshold_pct: 1, rest_regimes: ["down", "sideways"], volume: { ...btcVolume }, monthly_base: 3_000_000,
+  },
+  btc_us: {
+    engines: { paper: btcEngine(false, 0, btcUsMapping), live: btcEngine(false, 0, btcUsMapping) },
+    times: {
+      judge_deadline: "09:05", plan: "09:10", entry_start: "09:35", invalidation_until: "15:45",
+      force_close: "15:45", day_close: "16:00", midday_context: "10:40", midday_deadline: "11:25", midday_plan: "11:30",
+    },
+    regime_threshold_pct: 1, rest_regimes: ["sideways"], volume: { ...btcVolume }, monthly_base: 0,
+  },
 };
 /** 예시 환율(브라우저 예시 화면 전용) */
 const mockFx = 1385.2;
@@ -52,11 +79,13 @@ const mockFx = 1385.2;
 const mockShift = 840;
 
 const modes = ["Paper", "Live"] as const;
-const markets = ["Kr", "Us"] as const;
-const getConfig = (mode: Mode, market: Market = "Kr") => (market === "Us" ? settings.us.engines : settings.engines)[mode === "Paper" ? "paper" : "live"];
+const markets = ["Kr", "Us", "Btc", "BtcUs"] as const;
+const marketEngines = (market: Market) => ({ Kr: settings.engines, Us: settings.us.engines, Btc: settings.btc.engines, BtcUs: settings.btc_us.engines })[market];
+const getConfig = (mode: Mode, market: Market = "Kr") => marketEngines(market)[mode === "Paper" ? "paper" : "live"];
+let hasUpbitKeys = true;
 const hasKeys = { Paper: true, Live: true };
 let hasTossKeys = true;
-const stopped: Record<string, boolean> = { "Kr/Paper": true, "Kr/Live": false, "Us/Paper": false, "Us/Live": false };
+const stopped: Record<string, boolean> = { "Kr/Paper": true, "Kr/Live": false, "Us/Paper": false, "Us/Live": false, "Btc/Live": false, "BtcUs/Live": false };
 
 const usInstruments = [
   { name: "ProShares UltraPro QQQ", code: "TQQQ", price: 82.41 },
@@ -348,6 +377,21 @@ export const mockApi = {
   },
   async getDashboard(market: Market, mode: Mode): Promise<DashboardView> {
     if (market === "Us") return usDashboard(mode);
+    if (market === "BtcUs") {
+      const view = await usDashboard(mode);
+      const enabled = getConfig(mode, market).enabled;
+      return { ...view, running_mode: enabled ? mode : null, chart: null, recent_trades: [],
+        positions: enabled ? [{ code: "BITX", name: "2x Bitcoin Strategy ETF", qty: 10, avg_price: 38.2, current_price: 38.9, eval_krw: 389 }] : null,
+        today: view.today && { ...view.today, decision: { Trade: { regime: "up", share: 1, voters: ["codex-sol-6.2-high"] } }, instrument: btcUsMapping.up, afternoon: null } };
+    }
+    if (market === "Btc") {
+      const view = await mockApi.getDashboard("Kr", "Live");
+      const enabled = getConfig(mode, market).enabled;
+      return { ...view, running_mode: enabled ? mode : null, chart: null, recent_trades: [],
+        positions: enabled ? [{ code: "KRW-BTC", name: "비트코인", qty: "0.0072", avg_price: 138_500_000, current_price: 139_200_000, eval_krw: 1_002_240 }] : null,
+        today: view.today && { ...view.today, status: "보유", can_resume: false, decision: { Trade: { regime: "up", share: 1, voters: ["codex-sol-6.2-high"] } }, instrument: btcInstrument, afternoon: null,
+          reasons: ["간밤 현물 ETF 순유입과 미국 선물 강세로 장중 상승 지속을 예상해요."] } };
+    }
     const date = kstDate();
     const fills = trades(mode, date);
     const today_trades: TodayTradesView = {
@@ -420,11 +464,11 @@ export const mockApi = {
   },
   async getHoldings(market: Market, mode: Mode) {
     if (!getConfig(mode, market).enabled) throw new Error("엔진 꺼짐");
-    const view = market === "Us" ? usHoldings(mode) : holdings(mode);
-    return { ...view, engine_only: market === "Us" || (mode === "Live" && settings.kr_live_broker === "Toss") };
+    const view = market === "Us" || market === "BtcUs" ? usHoldings(mode) : holdings(mode);
+    return { ...view, engine_only: market !== "Kr" || (mode === "Live" && settings.kr_live_broker === "Toss") };
   },
   async getSystemLog(market: Market, mode: Mode, from: string, to: string, level?: EventLevel, service?: string, search?: string): Promise<SystemLogView> {
-    const today = market === "Us" ? usEvents(mode) : events(mode);
+    const today = market === "Us" || market === "BtcUs" ? usEvents(mode) : events(mode);
     const inRange = today.filter(({ at }) => from <= at.slice(0, 10) && at.slice(0, 10) <= to);
     const term = search?.trim().toLowerCase();
     const enabled = getConfig(mode, market).enabled;
@@ -445,8 +489,9 @@ export const mockApi = {
   async getEngines(): Promise<EngineInfo[]> {
     return markets.flatMap((market) => modes.filter((mode) => market === "Kr" || mode === "Live").map((mode) => {
       const { enabled } = getConfig(mode, market);
-      const toss = market === "Us" || (mode === "Live" && settings.kr_live_broker === "Toss");
-      return { market, mode, enabled, status: enabled ? "Running" : "Off", has_keys: toss ? hasTossKeys && (market === "Us" || hasKeys.Live) : hasKeys[mode] } as EngineInfo;
+      const toss = market === "Us" || market === "BtcUs" || (market === "Kr" && mode === "Live" && settings.kr_live_broker === "Toss");
+      const has_keys = market === "Btc" ? hasUpbitKeys : toss ? hasTossKeys && (market !== "Kr" || hasKeys.Live) : hasKeys[mode];
+      return { market, mode, enabled, status: enabled ? "Running" : "Off", has_keys } as EngineInfo;
     }));
   },
   async setEngineEnabled(market: Market, mode: Mode, enabled: boolean, confirmed: boolean) {
@@ -464,13 +509,11 @@ export const mockApi = {
     if (next.kr_live_order !== settings.kr_live_order && settings.engines.live.enabled) {
       throw new Error("설정을 저장하지 못했습니다: 국장 실전 엔진을 끈 뒤 매수 주문 방식·지정가 여유를 바꾸세요");
     }
-    const kr = { paper: settings.engines.paper.enabled, live: settings.engines.live.enabled };
-    const us = { paper: settings.us.engines.paper.enabled, live: settings.us.engines.live.enabled };
+    const enabled = markets.map((market) => [marketEngines(market).paper.enabled, marketEngines(market).live.enabled]);
     settings = structuredClone(next);
-    settings.engines.paper.enabled = kr.paper;
-    settings.engines.live.enabled = kr.live;
-    settings.us.engines.paper.enabled = us.paper;
-    settings.us.engines.live.enabled = us.live;
+    markets.forEach((market, i) => {
+      [marketEngines(market).paper.enabled, marketEngines(market).live.enabled] = enabled[i];
+    });
   },
   async saveSlackWebhook(url: string) {
     if (url.trim() && !url.trim().startsWith("https://hooks.slack.com/")) throw new Error("Slack Webhook URL은 https://hooks.slack.com/ 으로 시작해야 합니다");
@@ -485,6 +528,10 @@ export const mockApi = {
   async saveKisCredentials(mode: Mode, key: string, secret: string, account: string) {
     if (!key.trim() || !secret.trim() || !/^\d{8}-\d{2}$/.test(account)) throw new Error("키와 계좌번호(12345678-01)를 확인해 주세요");
     hasKeys[mode] = true;
+  },
+  async saveUpbitCredentials(accessKey: string, secretKey: string) {
+    if (!accessKey.trim() || !secretKey.trim()) throw new Error("업비트 Access Key와 Secret Key를 입력하세요");
+    hasUpbitKeys = true;
   },
   async saveTossCredentials(clientId: string, clientSecret: string, account: string) {
     if (!clientId.trim() || !clientSecret.trim() || !/^[\d -]*\d[\d -]*$/.test(account)) throw new Error("클라이언트 ID·시크릿과 계좌번호를 확인해 주세요");
