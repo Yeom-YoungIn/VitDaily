@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState, type FormEvent } from "react";
 import { api, errorText, isMock } from "../../api";
 import { marketDate, marketTime } from "../../clock";
-import { marketFormat, marketLabel } from "../../market";
+import { isBtc, isUsZone, marketFormat, marketLabel, qtyUnit } from "../../market";
 import { loadTheme, saveTheme, type ThemePref } from "../../theme";
 import type { EngineInfo, Market, Mode, Settings } from "../../types";
 import { Badge } from "../common/Badge";
@@ -10,21 +10,27 @@ import { Modal } from "../common/Modal";
 import { wonUnits } from "../../wonUnits";
 
 const modes = ["Paper", "Live"] as const;
-const markets = ["Kr", "Us"] as const;
-const currency = { Kr: "원", Us: "달러" };
+const markets = ["Kr", "Us", "Btc", "BtcUs"] as const;
+const currency = { Kr: "원", Us: "달러", Btc: "원", BtcUs: "달러" };
 const modeLabel = { Paper: "모의 투자", Live: "실전 투자" };
 const modeKey = { Paper: "paper", Live: "live" } as const;
 const blankCredentials = { key: "", secret: "", account: "" };
 const blankToss = { id: "", secret: "", account: "" };
-/** 미장은 토스 실전만 있다. */
-const engineModes = (market: Market) => market === "Us" ? (["Live"] as const) : modes;
+const blankUpbit = { access: "", secret: "" };
+/** 모의투자는 국장에만 있다. */
+const engineModes = (market: Market) => market === "Kr" ? modes : (["Live"] as const);
 const tabs = [["basic", "기본 설정"], ["slack", "Slack"], ["keys", "API 키"]] as const;
-const brokerLabel = { Kis: "한국투자증권", Toss: "토스증권" };
+const brokerLabel = { Kis: "한국투자증권", Toss: "토스증권", Upbit: "업비트" };
 const orderLabel = { Market: "시장가", Limit: "지정가" };
 /** 시장가는 증권사가 상한가 기준으로 주문가능금액을 묶는다. KRX는 2배 레버리지 ETF 가격제한폭을 60%로 안내한다. */
 const marketReservePct = { normal: 30, leverage: 60 };
 const themes: [ThemePref, string][] = [["light", "라이트"], ["dark", "다크"], ["system", "시스템"]];
 const mappingFields = [["up", "상승"], ["down", "하락"], ["sideways", "횡보"]] as const;
+/** 비트코인 엔진만 화면에서 고치는 판단 틀림 설정 */
+const btcRiskFields = [
+  ["invalidation_move_pct", "판단 틀림 기준 (%)", false],
+  ["invalidation_confirm_bars", "판단 틀림 확인 분봉 수", true],
+] as const;
 const riskFields = [
   ["per_trade_stop_pct", "거래별 손절 (%)", false],
   ["trailing_start_pct", "트레일링 익절 시작 (%)", false],
@@ -53,8 +59,10 @@ function engineLabel(engine: EngineInfo) {
 function outsideSession(settings: Settings, market: Market) {
   const day = new Date(`${marketDate(market)}T00:00:00Z`).getUTCDay();
   const time = marketTime(market);
-  const [open, close] = market === "Us" ? ["09:30", settings.us.times.day_close] : ["09:00", settings.times.day_close];
-  return day === 0 || day === 6 || time < open || time >= close;
+  const close = { Kr: settings.times, Us: settings.us.times, Btc: settings.btc.times, BtcUs: settings.btc_us.times }[market].day_close;
+  const open = isUsZone(market) ? "09:30" : "09:00";
+  // 업비트 엔진은 주말에도 돈다.
+  return (market !== "Btc" && (day === 0 || day === 6)) || time < open || time >= close;
 }
 
 /** 백엔드(save_keeping_enabled)와 같이 켜짐 설정이거나 시작·실행·정리 중이면 국장 실전 증권사·주문 방식을 못 바꾼다. 꺼진 연결 실패는 허용. */
@@ -63,7 +71,20 @@ function krLiveLocked(engine: EngineInfo | undefined) {
 }
 
 function engineSettings(settings: Settings, market: Market) {
-  return market === "Us" ? settings.us.engines : settings.engines;
+  return { Kr: settings.engines, Us: settings.us.engines, Btc: settings.btc.engines, BtcUs: settings.btc_us.engines }[market];
+}
+
+function withEngines(settings: Settings, market: Market, engines: Settings["engines"]): Settings {
+  switch (market) {
+    case "Kr": return { ...settings, engines };
+    case "Us": return { ...settings, us: { ...settings.us, engines } };
+    case "Btc": return { ...settings, btc: { ...settings.btc, engines } };
+    case "BtcUs": return { ...settings, btc_us: { ...settings.btc_us, engines } };
+  }
+}
+
+function btcSettingsKey(market: Market) {
+  return market === "BtcUs" ? "btc_us" : "btc";
 }
 
 export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
@@ -76,9 +97,10 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [credMode, setCredMode] = useState(mode);
   const [chosenEditMode, setEditMode] = useState(mode);
-  const editMode: Mode = market === "Us" ? "Live" : chosenEditMode;
+  const editMode: Mode = market === "Kr" ? chosenEditMode : "Live";
   const [credentials, setCredentials] = useState(blankCredentials);
   const [toss, setToss] = useState(blankToss);
+  const [upbit, setUpbit] = useState(blankUpbit);
   const [webhook, setWebhook] = useState("");
   const [slackSet, setSlackSet] = useState<boolean | null>(null);
   const [confirm, setConfirm] = useState<Action | null>(null);
@@ -127,8 +149,10 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
     if (enabled && engine.mode === "Live") {
       setConfirm({
         market: engine.market, mode: engine.mode, enabled,
-        detail: engine.market === "Us"
-          ? "등록된 토스 계좌에 미장 실제 주문이 나갈 수 있습니다. 직접 보유한 종목은 건드리지 않고 자동매매가 산 수량만 사고팝니다. 앱을 다시 열면 실전 엔진이 자동으로 시작됩니다."
+        detail: engine.market === "Btc"
+          ? "등록된 업비트 계좌에 KRW-BTC 실제 주문이 나갈 수 있습니다. 직접 보유한 BTC는 건드리지 않고 자동매매가 산 수량만 사고팝니다. 앱을 다시 열면 실전 엔진이 자동으로 시작됩니다."
+          : isUsZone(engine.market)
+          ? `등록된 토스 계좌에 ${marketLabel[engine.market]} 실제 주문이 나갈 수 있습니다. 직접 보유한 종목은 건드리지 않고 자동매매가 산 수량만 사고팝니다. 앱을 다시 열면 실전 엔진이 자동으로 시작됩니다.`
           : `등록된 실전 계좌에 ${marketLabel[engine.market]} 실제 주문이 나갈 수 있습니다. 앱을 다시 열면 실전 엔진이 자동으로 시작됩니다.`,
       });
       return;
@@ -141,7 +165,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
         const balance = await api.getHoldings(engine.market, engine.mode);
         const held = balance.positions.filter(({ qty }) => Number(qty) > 0);
         if (held.length > 0) {
-          warning = `보유분이 남아 있습니다. ${held.map(({ name, code, qty }) => `${name || code} ${qty}주`).join(", ")}.`;
+          warning = `보유분이 남아 있습니다. ${held.map(({ name, code, qty }) => `${name || code} ${qty}${qtyUnit(engine.market)}`).join(", ")}.`;
         }
       } catch {
         warning = "보유 종목을 확인할 수 없습니다.";
@@ -171,7 +195,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
           mapping: { ...engine.mapping, [regime]: { ...engine.mapping[regime], [field]: value } },
         },
       };
-      return market === "Us" ? { ...current, us: { ...current.us, engines: next } } : { ...current, engines: next };
+      return withEngines(current, market, next);
     });
   }
 
@@ -247,6 +271,23 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
       await api.saveTossCredentials(toss.id, toss.secret, toss.account);
       setToss(blankToss);
       setNote("토스 키를 저장했습니다. 미장 엔진을 다시 켜면 적용됩니다.");
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+      onChanged();
+    }
+  }
+
+  async function saveUpbit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setNote(null);
+    setError(null);
+    try {
+      await api.saveUpbitCredentials(upbit.access, upbit.secret);
+      setUpbit(blankUpbit);
+      setNote("업비트 키를 저장했습니다. 비트코인 엔진을 다시 켜면 적용됩니다.");
     } catch (cause) {
       setError(errorText(cause));
     } finally {
@@ -354,7 +395,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                     onChange={(event) => {
                       const current = engineSettings(settings, market);
                       const next = { ...current, [editEngineKey]: { ...current[editEngineKey], rest_on_weak_evidence: event.target.checked } };
-                      setSettings(market === "Us" ? { ...settings, us: { ...settings.us, engines: next } } : { ...settings, engines: next });
+                      setSettings(withEngines(settings, market, next));
                     }} />
                   근거 약하면 쉼 ({marketLabel[market]} {modeLabel[editMode]})
                 </label>
@@ -363,7 +404,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                   const current = engineSettings(settings, targetMarket);
                   const update = (value: number) => {
                     const next = { ...current, [key]: { ...current[key], daily_budget_krw: value } };
-                    setSettings(targetMarket === "Us" ? { ...settings, us: { ...settings.us, engines: next } } : { ...settings, engines: next });
+                    setSettings(withEngines(settings, targetMarket, next));
                   };
                   return <label key={`${targetMarket}/${target}`}>{marketLabel[targetMarket]} {modeLabel[target]} 하루 투입금 ({currency[targetMarket]})
                     <input className="field" type="number" min="0" step="1" required value={current[key].daily_budget_krw}
@@ -371,12 +412,12 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                     <small>{budgetText(targetMarket, current[key].daily_budget_krw)}</small>
                   </label>;
                 }))}
-                {riskFields.map(([key, label, integer]) => {
+                {[...riskFields, ...(isBtc(market) ? btcRiskFields : [])].map(([key, label, integer]) => {
                   const engineKey = modeKey[editMode];
                   const current = engineSettings(settings, market);
                   const update = (value: number) => {
                     const next = { ...current, [engineKey]: { ...current[engineKey], risk: { ...current[engineKey].risk, [key]: value } } };
-                    setSettings(market === "Us" ? { ...settings, us: { ...settings.us, engines: next } } : { ...settings, engines: next });
+                    setSettings(withEngines(settings, market, next));
                   };
                   return <label key={key}>{label}
                     <input className="field" type="number" min={integer ? 1 : 0} step={integer ? 1 : "any"} required value={current[engineKey].risk[key]}
@@ -402,14 +443,16 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                     onChange={(event) => setSettings({ ...settings, us: { ...settings.us, monthly_base_usd: Number(event.target.value) } })} />
                   <small>이번 달 자동매매 손익이 이 금액의 월 누적 손실 한도(%)에 닿으면 정지합니다. 0이면 거래하지 않습니다.</small>
                 </label>}
+                {isBtc(market) && <BtcFields settings={settings} market={market} onChange={setSettings} />}
                 <label>최소 득표율 (0~1)
                   <input className="field" type="number" min="0" max="1" step="any" required value={settings.vote.min_share}
                     onChange={(event) => setSettings({ ...settings, vote: { ...settings.vote, min_share: Number(event.target.value) } })} />
                 </label>
               </fieldset>
+              {market === "Btc" ? <p>업비트 엔진은 KRW-BTC만 사고, 하락·횡보 판단이면 쉽니다.</p> : <>
               <h3>{marketLabel[market]} {modeLabel[editMode]} 종목 매핑</h3>
               <fieldset className="settings-fields" disabled={busy}>
-                {mappingFields.map(([regime, label]) => (
+                {mappingFields.filter(([regime]) => market !== "BtcUs" || !settings.btc_us.rest_regimes.includes(regime)).map(([regime, label]) => (
                   <Fragment key={regime}>
                     <label>{label} 종목 코드
                       <input className="field" type="text" value={mapping[regime].code}
@@ -422,6 +465,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                   </Fragment>
                 ))}
               </fieldset>
+              </>}
               <Button type="submit" variant="primary" disabled={busy}>거래 설정 저장</Button>
             </form>
           ) : loadError
@@ -431,11 +475,11 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
           {tab === "keys" && <div className="settings-panel" role="tabpanel" id="settings-panel-keys" aria-labelledby="settings-tab-keys">
           <section aria-label="사용 중인 증권사" className="settings-section">
             <h3>사용 중인 증권사</h3>
-            <p>국장 모의는 한국투자증권, 미장은 토스증권만 지원합니다. 국장 실전 증권사는 국장 실전 엔진이 꺼져 있을 때만 바꿀 수 있고, 바꾸기 전 증권사에 남은 보유분은 직접 정리해야 합니다. 토스로 돌려도 KOSPI200 분봉은 한국투자증권 실전 키로 받습니다.</p>
+            <p>국장 모의는 한국투자증권, 미장·비트코인 ETF는 토스증권, 비트코인은 업비트만 지원합니다. 국장 실전 증권사는 국장 실전 엔진이 꺼져 있을 때만 바꿀 수 있고, 바꾸기 전 증권사에 남은 보유분은 직접 정리해야 합니다. 토스로 돌려도 KOSPI200 분봉은 한국투자증권 실전 키로 받습니다.</p>
             {markets.flatMap((targetMarket) => engineModes(targetMarket).map((target) => {
               const engine = engines.find((item) => item.market === targetMarket && item.mode === target);
               const switchable = targetMarket === "Kr" && target === "Live";
-              const broker = targetMarket === "Us" ? "Toss" : target === "Paper" ? "Kis" : settings?.kr_live_broker;
+              const broker = targetMarket === "Btc" ? "Upbit" : targetMarket !== "Kr" ? "Toss" : target === "Paper" ? "Kis" : settings?.kr_live_broker;
               return (
                 <div className="engine-row" key={`${targetMarket}/${target}`}>
                   <div className="engine-name">
@@ -511,6 +555,23 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
               </label>
             </fieldset>
             <Button type="submit" variant="primary" disabled={busy}>토스 키 저장</Button>
+          </form>
+          <form onSubmit={saveUpbit} className="settings-section">
+            <h3>업비트 API 키</h3>
+            <p>{isMock
+              ? "예시 값을 입력해 저장 과정을 확인할 수 있습니다."
+              : "업비트 Open API 관리에서 자산조회·주문조회·주문하기 권한으로 발급하고, 이 기기의 IP를 허용 IP에 등록해야 합니다. vitdaily 앱에 저장한 키가 있으면 처음 실행할 때 자동으로 옮겨 옵니다. 키는 키체인에 저장되고 비트코인 엔진을 다시 켜면 적용됩니다."}</p>
+            <fieldset className="settings-fields" disabled={busy}>
+              <label>Access Key
+                <input className="field" type="password" autoComplete="off" required value={upbit.access}
+                  onChange={(event) => setUpbit({ ...upbit, access: event.target.value })} />
+              </label>
+              <label>Secret Key
+                <input className="field" type="password" autoComplete="off" required value={upbit.secret}
+                  onChange={(event) => setUpbit({ ...upbit, secret: event.target.value })} />
+              </label>
+            </fieldset>
+            <Button type="submit" variant="primary" disabled={busy}>업비트 키 저장</Button>
           </form>
           </div>}
           {tab === "slack" && <div className="settings-panel" role="tabpanel" id="settings-panel-slack" aria-labelledby="settings-tab-slack">
@@ -589,6 +650,34 @@ function OrderChangeDetail({ order, settings }: { order: Settings["kr_live_order
         : "지정가는 현재가에 위 여유를 얹어 호가 단위로 올린 가격으로 내고, 체결은 그보다 싼 매도호가에 됩니다. 가격이 급히 오르면 체결되지 않고 취소될 수 있습니다. 레버리지는 이름에 '레버리지'·'2X'가 들어간 종목입니다."}</p>
     </div>
   );
+}
+
+/** 비트코인 엔진의 장 유형 기준폭과 거래량 진입 조건 */
+function BtcFields({ settings, market, onChange }: { settings: Settings; market: Market; onChange: (next: Settings) => void }) {
+  const key = btcSettingsKey(market);
+  const btc = settings[key];
+  const set = (patch: Partial<Settings["btc"]>) => onChange({ ...settings, [key]: { ...btc, ...patch } });
+  const setVolume = (patch: Partial<Settings["btc"]["volume"]>) => set({ volume: { ...btc.volume, ...patch } });
+  return <>
+    <label>장 유형 기준폭 (%)
+      <input className="field" type="number" min="0" step="any" required value={btc.regime_threshold_pct}
+        onChange={(event) => set({ regime_threshold_pct: Number(event.target.value) })} />
+      <small>판단 프롬프트의 상승·하락 기준과 같아야 합니다.</small>
+    </label>
+    <label>거래량 기준 배수
+      <input className="field" type="number" min="0" step="any" required value={btc.volume.min_ratio}
+        onChange={(event) => setVolume({ min_ratio: Number(event.target.value) })} />
+      <small>직전 {btc.volume.window_min}분 거래량이 최근 {btc.volume.lookback_days}개 기록일 같은 구간 중앙값의 이 배수보다 적으면 새로 사지 않습니다.</small>
+    </label>
+    <label>거래량 비교 기록일 수
+      <input className="field" type="number" min="1" step="1" required value={btc.volume.lookback_days}
+        onChange={(event) => setVolume({ lookback_days: Number(event.target.value) })} />
+    </label>
+    <label>거래량 비교 구간 (분)
+      <input className="field" type="number" min="1" step="1" required value={btc.volume.window_min}
+        onChange={(event) => setVolume({ window_min: Number(event.target.value) })} />
+    </label>
+  </>;
 }
 
 function ThemeSection() {

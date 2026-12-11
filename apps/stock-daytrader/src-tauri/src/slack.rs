@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::broker::Side;
-use crate::config::{self, Market};
+use crate::config::{self, Market, Zone};
 use crate::kis::{KeyStore, Keychain};
 use crate::storage::data_dir;
 
@@ -79,7 +79,8 @@ pub fn fill_text(market: Market, side: Side, label: &str, qty: impl std::fmt::Di
         Side::Buy => "매수",
         Side::Sell => "매도",
     };
-    format!("{side} 체결 · {label} · {qty}주 · {}", money(market, price, false))
+    let unit = if market == Market::Btc { " BTC" } else { "주" };
+    format!("{side} 체결 · {label} · {qty}{unit} · {}", money(market, price, false))
 }
 
 pub fn sell_done_text(market: Market, label: &str, pnl: f64) -> String {
@@ -88,8 +89,8 @@ pub fn sell_done_text(market: Market, label: &str, pnl: f64) -> String {
 
 /// 국장은 원 단위 천 단위 쉼표, 미장은 센트까지. 부호는 반올림한 값으로 정한다.
 pub(crate) fn money(market: Market, v: f64, signed: bool) -> String {
-    let (r, body) = match market {
-        Market::Kr => {
+    let (r, body) = match market.zone() {
+        Zone::Kr => {
             let r = v.round();
             let digits = (r.abs() as u64).to_string();
             let mut out = String::new();
@@ -101,7 +102,7 @@ pub(crate) fn money(market: Market, v: f64, signed: bool) -> String {
             }
             (r, format!("{out}원"))
         }
-        Market::Us => {
+        Zone::Us => {
             let r = (v * 100.0).round() / 100.0;
             (r, format!("${:.2}", r.abs()))
         }

@@ -216,7 +216,7 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
             morning_judgments: &morning_judgments,
         },
     )?;
-    if market == Market::Us {
+    if market.zone() == crate::config::Zone::Us {
         // 미장 화면은 단계 시각 옆에 한국 시간을 함께 보인다.
         for step in &mut plan_steps {
             step.kst_time = parse_hm(&step.time).ok().map(|t| market.at(date, t).with_timezone(&kst()).format("%H:%M").to_string());

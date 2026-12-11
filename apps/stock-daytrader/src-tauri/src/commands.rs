@@ -205,7 +205,7 @@ pub fn get_dashboard(market: Market, mode: TradingMode, engines: State<Shared>) 
         chart,
         fx_krw: balance.as_ref().and_then(|b| b.fx_krw),
         positions: held(balance.as_ref()),
-        kst_offset_minutes: (market == Market::Us).then(|| (9 * 3600 - snapshot.offset().local_minus_utc()) / 60),
+        kst_offset_minutes: (market.zone() == config::Zone::Us).then(|| (9 * 3600 - snapshot.offset().local_minus_utc()) / 60),
     })
 }
 
@@ -439,7 +439,7 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
     let s = config::load_settings(&data_dir()).map_err(|e| format!("설정을 읽지 못했습니다: {e:#}"))?;
     let modes: Vec<_> = {
         let m = engines.lock().unwrap();
-        [Market::Kr, Market::Us]
+        Market::ALL
             .into_iter()
             .flat_map(|market| {
                 let e = s.for_market(market).engines;
@@ -448,7 +448,7 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
             .filter(|(market, mode, ..)| market.has_engine(*mode))
             .collect()
     };
-    // 국장 키는 모드별 KIS 묶음, 미장 키는 토스 묶음이다.
+    // 국장 키는 모드별 KIS 묶음, 미장·비트코인 ETF 키는 토스 묶음, 비트코인은 업비트 묶음이다.
     Ok(modes
         .into_iter()
         .map(|(market, mode, enabled, status)| EngineInfo {
@@ -460,7 +460,8 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
                 let kis = |mode| load_credentials(&Keychain, mode).ok().flatten().is_some();
                 let toss = || crate::toss::load_credentials(&Keychain).ok().flatten().is_some();
                 match (market, mode) {
-                    (Market::Us, _) => toss(),
+                    (Market::Us | Market::BtcUs, _) => toss(),
+                    (Market::Btc, _) => crate::upbit::load_credentials(&Keychain).ok().flatten().is_some(),
                     // 국장 토스도 KOSPI200 분봉은 KIS 실전 키로 받는다.
                     (Market::Kr, TradingMode::Live) if s.kr_live_broker == config::BrokerKind::Toss => toss() && kis(TradingMode::Live),
                     (Market::Kr, _) => kis(mode),
@@ -525,6 +526,13 @@ fn save_settings_at(dir: &Path, mut settings: Settings, kr_live_running: bool) -
     }
     validate_times(&settings.times)?;
     validate_times(&settings.us.times).map_err(|e| format!("미장 {e}"))?;
+    for (label, b) in [("비트코인", &settings.btc), ("비트코인 ETF", &settings.btc_us)] {
+        validate_times(&b.times).map_err(|e| format!("{label} {e}"))?;
+        let v = &b.volume;
+        if !(b.regime_threshold_pct > 0.0 && v.lookback_days > 0 && v.window_min > 0 && v.min_ratio.is_finite() && v.min_ratio >= 0.0) {
+            return Err(format!("{label} 장 유형 기준폭·거래량 조건은 0보다 커야 합니다"));
+        }
+    }
     settings.us.fractional_close().map_err(|e| e.to_string())?;
     if !(0.0..100.0).contains(&settings.us.fractional_buffer_pct) || !settings.us.fractional_min_usd.is_finite() || settings.us.fractional_min_usd <= 0.0 {
         return Err("소수점 여유율은 0 이상 100 미만, 최소 금액은 양수여야 합니다".into());
@@ -544,17 +552,19 @@ fn save_settings_at(dir: &Path, mut settings: Settings, kr_live_running: bool) -
     save_keeping_enabled(dir, settings, kr_live_running).map_err(|e| format!("설정을 저장하지 못했습니다: {e:#}"))
 }
 
-/// 위험 한도는 네 엔진(국장·미장 × 모의·실전) 모두 본다.
+/// 위험 한도는 모든 엔진(시장 × 모의·실전) 설정을 본다.
 fn validate_risk(settings: &Settings) -> Result<(), String> {
-    let (kr, us) = (&settings.engines, &settings.us.engines);
+    let (kr, us, btc, btc_us) = (&settings.engines, &settings.us.engines, &settings.btc.engines, &settings.btc_us.engines);
     for (market, mode, r) in [
         ("국장", "모의 투자", &kr.paper.risk),
         ("국장", "실전 투자", &kr.live.risk),
         ("미장", "모의 투자", &us.paper.risk),
         ("미장", "실전 투자", &us.live.risk),
+        ("비트코인", "실전 투자", &btc.live.risk),
+        ("비트코인 ETF", "실전 투자", &btc_us.live.risk),
     ] {
         let pcts = [r.per_trade_stop_pct, r.daily_loss_pct, r.invalidation_move_pct, r.sideways_invalidation_pct, r.monthly_loss_pct];
-        if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 || r.buy_retry_cooldown_min == 0 {
+        if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 || r.buy_retry_cooldown_min == 0 || r.invalidation_confirm_bars == 0 {
             return Err(format!("{market} {mode} 위험 한도는 0보다 커야 합니다. {market} 화면의 설정에서 ‘{mode}’ 탭을 확인하세요."));
         }
     }
@@ -565,7 +575,7 @@ fn validate_risk(settings: &Settings) -> Result<(), String> {
 }
 
 fn normalize_mapping_codes(settings: &mut Settings) -> Result<(), String> {
-    for (market, label) in [(Market::Kr, "국장"), (Market::Us, "미장")] {
+    for (market, label) in [(Market::Kr, "국장"), (Market::Us, "미장"), (Market::Btc, "비트코인"), (Market::BtcUs, "비트코인 ETF")] {
         let engines = settings.engines_mut(market);
         for (mode, engine) in [("모의 투자", &mut engines.paper), ("실전 투자", &mut engines.live)] {
             for (regime, instrument) in [
@@ -579,12 +589,14 @@ fn normalize_mapping_codes(settings: &mut Settings) -> Result<(), String> {
                         let code_body = if code.len() == 7 { code.strip_prefix('Q').unwrap_or(code) } else { code };
                         code_body.len() == 6 && code_body.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
                     }
-                    Market::Us => !code.is_empty(),
+                    Market::Us | Market::BtcUs => !code.is_empty(),
+                    Market::Btc => code == crate::upbit::BTC_MARKET,
                 };
                 if !valid {
                     let hint = match market {
                         Market::Kr => "숫자·영문 대문자 6자리 또는 Q로 시작하는 ETN 코드를 입력하세요",
-                        Market::Us => "코드를 입력하세요",
+                        Market::Us | Market::BtcUs => "코드를 입력하세요",
+                        Market::Btc => "KRW-BTC만 거래합니다",
                     };
                     return Err(format!("{label} {mode} {regime} 종목 코드가 잘못되었습니다. {hint}"));
                 }
@@ -627,7 +639,7 @@ fn save_keeping_enabled(dir: &Path, mut settings: Settings, kr_live_running: boo
             config::save_state(&edir, &st)?;
         }
     }
-    for market in [Market::Kr, Market::Us] {
+    for market in Market::ALL {
         let (from, to) = (cur.for_market(market).engines, settings.engines_mut(market));
         to.paper.enabled = from.paper.enabled;
         to.live.enabled = from.live.enabled;
@@ -675,7 +687,7 @@ fn store_toss_credentials(store: &dyn KeyStore, root: &Path, client_id: &str, cl
     let prev = crate::toss::load_credentials(store).ok().flatten();
     crate::toss::save_credentials(store, &bundle).map_err(|e| format!("키체인 저장 실패(토스): {e:#}"))?;
     if prev.is_some_and(|p| p.account_no != bundle.account_no) {
-        for market in [Market::Kr, Market::Us] {
+        for market in [Market::Kr, Market::Us, Market::BtcUs] {
             set_toss_ledger_aside(root, market).map_err(|e| format!("키는 저장했지만 이전 계좌 장부를 치우지 못했습니다(toss_ledger.json): {e}"))?;
         }
     }
@@ -683,6 +695,20 @@ fn store_toss_credentials(store: &dyn KeyStore, root: &Path, client_id: &str, cl
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("키는 저장했지만 예전 토큰을 지우지 못했습니다(toss_token.json): {e}")),
         _ => Ok(()),
     }
+}
+
+/// 키체인 `upbit` 항목에 저장한다. 실행 중인 비트코인 엔진은 다시 켤 때 새 키를 쓴다. 값은 로그·반환에 쓰지 않는다.
+#[tauri::command]
+pub fn save_upbit_credentials(access_key: String, secret_key: String) -> Result<(), String> {
+    store_upbit_credentials(&Keychain, &access_key, &secret_key)
+}
+
+fn store_upbit_credentials(store: &dyn KeyStore, access_key: &str, secret_key: &str) -> Result<(), String> {
+    if access_key.trim().is_empty() || secret_key.trim().is_empty() {
+        return Err("업비트 Access Key와 Secret Key를 입력하세요".into());
+    }
+    let c = crate::upbit::UpbitCredentials { access_key: access_key.trim().into(), secret_key: secret_key.trim().into() };
+    crate::upbit::save_credentials(store, &c).map_err(|e| format!("키체인 저장 실패(업비트): {e:#}"))
 }
 
 /// 비우고 저장하면 Slack 알림을 끈다.

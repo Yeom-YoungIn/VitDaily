@@ -6,6 +6,7 @@ import {
 } from "lightweight-charts";
 import { shiftHm } from "../../clock";
 import type { ChartView, Market } from "../../types";
+import { isUsZone } from "../../market";
 import { number, shares, signedPct, tone, won } from "../../pages/screenControls";
 import { Card } from "../common/Card";
 import { useThemeVersion } from "../../theme";
@@ -19,7 +20,7 @@ const krSession: ChartSession = { open: 9 * 60, close: 15 * 60 + 30, hours: [9, 
 
 /** 미장 분봉 축: 정규장 09:30~16:00 ET, 센트 단위 가격, 시각 라벨에 KST 병기. 국장은 기본값을 쓴다. */
 export function marketChartProps(market: Market, kstOffsetMinutes?: number) {
-  if (market !== "Us") return {};
+  if (!isUsZone(market)) return {};
   return {
     session: { open: 9 * 60 + 30, close: 16 * 60, hours: [10, 12, 14, 16] },
     price: (value: number) => value.toFixed(2),

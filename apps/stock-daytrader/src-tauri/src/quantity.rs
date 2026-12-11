@@ -1,11 +1,12 @@
-//! 주 단위로 입출력하고 내부에서는 마이크로주 정수로 계산한다.
+//! 주 단위로 입출력하고 내부에서는 1억분의 1주 정수로 계산한다.
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{fmt, ops, str::FromStr};
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Quantity(u128);
 
-const SCALE: u128 = 1_000_000;
+// 업비트 BTC 수량이 소수점 8자리다.
+const SCALE: u128 = 100_000_000;
 
 impl From<u64> for Quantity {
     fn from(shares: u64) -> Self {
@@ -37,16 +38,16 @@ impl FromStr for Quantity {
         let fraction = fraction.trim_end_matches('0');
         if whole.is_empty()
             || !whole.bytes().all(|b| b.is_ascii_digit())
-            || fraction.len() > 6
+            || fraction.len() > 8
             || !fraction.bytes().all(|b| b.is_ascii_digit())
         {
-            return Err("수량은 소수점 여섯 자리 이하의 음이 아닌 십진수여야 합니다");
+            return Err("수량은 소수점 여덟 자리 이하의 음이 아닌 십진수여야 합니다");
         }
         let whole: u64 = whole.parse().map_err(|_| "수량 범위 초과")?;
         let fraction = fraction
             .bytes()
             .fold(0u128, |v, d| 10 * v + u128::from(d - b'0'))
-            * 10u128.pow(6 - fraction.len() as u32);
+            * 10u128.pow(8 - fraction.len() as u32);
         Ok(Self(u128::from(whole) * SCALE + fraction))
     }
 }
@@ -55,7 +56,7 @@ impl fmt::Display for Quantity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0 / SCALE)?;
         if self.is_fractional() {
-            let tail = format!("{:06}", self.0 % SCALE);
+            let tail = format!("{:08}", self.0 % SCALE);
             write!(f, ".{}", tail.trim_end_matches('0'))?;
         }
         Ok(())

@@ -21,6 +21,8 @@ pub enum RestReason {
     DataError,
     /// 미장 전용: 하루 투입금으로 계획 종목 1주도 살 수 없음
     BudgetBelowOneShare,
+    /// 이 장 유형에는 거래하지 않는 엔진(비트코인: 업비트 하락·횡보, ETF 횡보)
+    RegimeRest { regime: Regime },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +37,7 @@ impl Decision {
         match self {
             Self::Trade { regime, .. } => Some(*regime),
             Self::Rest { reason: RestReason::SidewaysVote { .. } } => Some(Regime::Sideways),
+            Self::Rest { reason: RestReason::RegimeRest { regime } } => Some(*regime),
             Self::Rest { .. } => None,
         }
     }
@@ -113,6 +116,7 @@ pub fn rest_ko(r: &RestReason) -> String {
         RestReason::NoBudget => "투입금 미설정".into(),
         RestReason::DataError => "데이터 오류".into(),
         RestReason::BudgetBelowOneShare => "투입금이 1주 가격보다 작음".into(),
+        RestReason::RegimeRest { regime } => format!("{} 판단", crate::judgment::regime_ko(*regime)),
     }
 }
 

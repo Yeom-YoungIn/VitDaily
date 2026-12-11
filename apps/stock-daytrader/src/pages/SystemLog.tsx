@@ -4,6 +4,7 @@ import { marketDate } from "../clock";
 import { Card } from "../components/common/Card";
 import { StatCard } from "../components/common/StatCard";
 import type { EventLevel, Market, Mode } from "../types";
+import { isUsZone } from "../market";
 import { downloadText, formatAt, Glyph, number, RangeField, SearchField, TableMessage, todayRange, useScreenData } from "./screenControls";
 import "./screens.css";
 
@@ -119,7 +120,7 @@ export default function SystemLog({ market, mode }: { market: Market; mode: Mode
                       <td className="screen-log-message">{event.message}</td>
                       <td><button type="button" className="screen-link" aria-expanded={open} aria-controls={open ? `event-detail-${index}` : undefined} onClick={() => setExpanded(open ? null : key)}>{open ? "닫기" : "보기"} <Glyph name={open ? "down" : "right"} /></button></td>
                     </tr>
-                    {open && <tr><td id={`event-detail-${index}`} colSpan={columns.length} className="screen-event-detail"><strong>{formatAt(event.at, true, true)} {market === "Us" ? "ET" : "KST"}</strong><p>{event.detail ?? event.message}</p></td></tr>}
+                    {open && <tr><td id={`event-detail-${index}`} colSpan={columns.length} className="screen-event-detail"><strong>{formatAt(event.at, true, true)} {isUsZone(market) ? "ET" : "KST"}</strong><p>{event.detail ?? event.message}</p></td></tr>}
                   </Fragment>
                 );
               })}

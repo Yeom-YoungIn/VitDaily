@@ -14,20 +14,26 @@ export interface MarketFormat {
   approxKrw: (value: number) => string | null;
 }
 
+/** 미국 동부 시간·달러로 도는 시장 */
+export const isUsZone = (market: Market) => market === "Us" || market === "BtcUs";
+export const isBtc = (market: Market) => market === "Btc" || market === "BtcUs";
+
 export function marketFormat(market: Market, fxKrw?: number | null): MarketFormat {
-  const money = market === "Us" ? usdText : wonText;
-  const unit = market === "Us" ? 0.005 : 0.5;
+  const money = isUsZone(market) ? usdText : wonText;
+  const unit = isUsZone(market) ? 0.005 : 0.5;
   return {
     market,
     money,
     signedMoney: (value) => `${value >= unit ? "+" : ""}${money(value)}`,
-    approxKrw: (value) => market === "Us" && fxKrw ? `≈ ₩${Math.round(value * fxKrw).toLocaleString("ko-KR")}` : null,
+    approxKrw: (value) => isUsZone(market) && fxKrw ? `≈ ₩${Math.round(value * fxKrw).toLocaleString("ko-KR")}` : null,
   };
 }
 
 export const MarketContext = createContext<MarketFormat>(marketFormat("Kr"));
 export const useMarket = () => useContext(MarketContext);
-export const marketLabel = { Kr: "국장", Us: "미장" } as const;
+/** 수량 단위. 업비트는 BTC 개수다. */
+export const qtyUnit = (market: Market) => market === "Btc" ? " BTC" : "주";
+export const marketLabel = { Kr: "국장", Us: "미장", Btc: "비트코인", BtcUs: "비트코인 ETF" } as const;
 
 /** 금액과 (미장이면) 원화 환산 한 줄 */
 export function Money({ value, signed = false }: { value: number; signed?: boolean }) {

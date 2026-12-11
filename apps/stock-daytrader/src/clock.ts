@@ -17,9 +17,9 @@ export function shiftDate(date: string, days: number): string {
   return next.toISOString().slice(0, 10);
 }
 
-const zones = { Kr: "Asia/Seoul", Us: "America/New_York" } as const;
+const zones = { Kr: "Asia/Seoul", Us: "America/New_York", Btc: "Asia/Seoul", BtcUs: "America/New_York" } as const;
 
-/** 시장 현지 날짜(미장은 미국 동부). 거래일·일지 날짜 기준이다. */
+/** 시장 현지 날짜(미장·비트코인 ETF는 미국 동부). 거래일·일지 날짜 기준이다. */
 export function marketDate(market: keyof typeof zones, now = new Date()): string {
   return new Intl.DateTimeFormat("sv-SE", { timeZone: zones[market] }).format(now);
 }

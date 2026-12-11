@@ -31,6 +31,8 @@ pub fn prefix((market, mode): EngineKey) -> &'static str {
         (Market::Kr, TradingMode::Live) => "[실전]",
         (Market::Us, TradingMode::Paper) => "[미장 모의]",
         (Market::Us, TradingMode::Live) => "[미장 실전]",
+        (Market::Btc, _) => "[비트코인]",
+        (Market::BtcUs, _) => "[비트코인 ETF]",
     }
 }
 
@@ -279,8 +281,8 @@ pub async fn launch(
         notify(&app, key, &format!("자동매매가 시작되지 않았습니다(설정 또는 {name} 자격증명 확인): {e:#}"));
     };
     if !market.has_engine(mode) {
-        let e = anyhow::anyhow!("미장은 모의투자를 지원하지 않습니다(토스 실전만)");
-        fail("토스", &e);
+        let e = anyhow::anyhow!("모의투자는 국장에만 있습니다");
+        fail("증권사", &e);
         return Err(e);
     }
     let settings = config::load_settings(&dir).inspect_err(|e| fail("증권사", e))?;
@@ -289,9 +291,21 @@ pub async fn launch(
         use std::time::Duration;
         KisClient::from_keyring(mode, &engine_dir(Market::Kr, mode), Duration::from_millis(settings.kis_min_interval_ms), settings.kis_rate_limit_retries, Duration::from_millis(settings.kis_rate_limit_backoff_ms))
     };
-    if market == Market::Us || (mode == TradingMode::Live && settings.kr_live_broker == BrokerKind::Toss) {
+    if market == Market::Btc {
+        let creds = crate::upbit::load_credentials(&Keychain)
+            .and_then(|c| c.ok_or_else(|| anyhow::anyhow!("키체인 {}/{} 없음", crate::kis::KEYRING_SERVICE, crate::upbit::UPBIT_ACCOUNT)))
+            .inspect_err(|e| fail("업비트", e))?;
+        let upbit = crate::upbit::UpbitClient::new(Some(creds), market, edir.clone()).inspect_err(|e| fail("업비트", e))?;
+        ENGINE.scope(prefix(key), upbit.check_connection()).await.inspect_err(|e| fail("업비트", e))?;
+        return Ok(engine_run(app, shared, key, upbit, view, rx, "업비트"));
+    }
+    if matches!(market, Market::Us | Market::BtcUs) || (mode == TradingMode::Live && settings.kr_live_broker == BrokerKind::Toss) {
         // 국장 토스는 KOSPI200 분봉용 KIS 실전 인증도 거친다.
-        let name = if market == Market::Kr { "토스·KIS 실전" } else { "토스" };
+        let name = match market {
+            Market::Kr => "토스·KIS 실전",
+            Market::BtcUs => "토스·업비트 시세",
+            _ => "토스",
+        };
         let broker = ENGINE.scope(prefix(key), launch_toss(&shared, &settings, key, &edir, build)).await.inspect_err(|e| fail(name, e))?;
         return Ok(engine_run(app, shared, key, broker, view, rx, "토스"));
     }
@@ -326,6 +340,8 @@ async fn launch_toss(shared: &Shared, settings: &config::Settings, key: EngineKe
     let us = &settings.us;
     let (index, style) = match key.0 {
         Market::Us => (IndexSource::Symbol(us.index_code.clone()), OrderStyle::Limit(us.limit_offset_pct)),
+        Market::BtcUs => (IndexSource::Upbit(crate::upbit::UpbitClient::new(None, Market::BtcUs, edir.to_path_buf())?), OrderStyle::Limit(us.limit_offset_pct)),
+        Market::Btc => anyhow::bail!("비트코인 엔진은 업비트로 주문합니다"),
         Market::Kr => {
             let kis = shared_client(shared, TradingMode::Live, || build(TradingMode::Live)).context("KOSPI200 분봉 조회에 한국투자증권 실전 키가 필요합니다")?;
             kis.check_connection().await.context("KOSPI200 분봉 조회용 한국투자증권 실전 인증 실패")?;
@@ -368,7 +384,7 @@ pub fn start_enabled(app: &AppHandle, shared: &Shared) {
     };
     let (app, shared) = (app.clone(), shared.clone());
     tauri::async_runtime::spawn(async move {
-        for market in [Market::Kr, Market::Us] {
+        for market in Market::ALL {
             let e = &s.for_market(market).engines;
             for (mode, on) in [(TradingMode::Paper, e.paper.enabled), (TradingMode::Live, e.live.enabled)] {
                 // 예전 설정에 미장 모의가 켜져 있어도 시작하지 않는다.

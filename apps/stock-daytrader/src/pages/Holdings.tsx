@@ -3,7 +3,15 @@ import { api, isMock } from "../api";
 import { Card } from "../components/common/Card";
 import { StatCard } from "../components/common/StatCard";
 import type { Market, Mode } from "../types";
-import { MarketContext, marketFormat, Money } from "../market";
+import { MarketContext, marketFormat, Money, qtyUnit } from "../market";
+
+/** 자동매매와 무관한 보유분이 섞인 계좌의 총평가 범위 */
+const accountLabel: Record<Market, string> = {
+  Kr: "토스 계좌 총 평가 자산(국내 주식·원화)",
+  Us: "토스 계좌 총 평가 자산(미국 주식·달러)",
+  Btc: "업비트 계좌 총 평가 자산(원화·BTC)",
+  BtcUs: "토스 계좌 총 평가 자산(미국 주식·달러)",
+};
 import { InstrumentLabel, number, shares, SearchField, signedPct, TableMessage, tone, useScreenData } from "./screenControls";
 import "./screens.css";
 
@@ -55,7 +63,7 @@ export default function Holdings({ market, mode }: { market: Market; mode: Mode 
       <div className="screen-holdings-charts">
         <Card className="screen-panel">
           <h2>자산 구성</h2>
-          <div className="screen-total-label">{tossAccount ? `토스 계좌 총 평가 자산(${market === "Us" ? "미국 주식·달러" : "국내 주식·원화"})` : "총 평가 자산"}</div>
+          <div className="screen-total-label">{tossAccount ? accountLabel[market] : "총 평가 자산"}</div>
           <strong className="screen-total-amount"><Money value={data.total_eval_krw} /></strong>
           <div className="screen-composition" aria-hidden="true">
             {stockShare !== null && <span style={{ width: `${stockShare}%` }} />}
@@ -96,7 +104,7 @@ export default function Holdings({ market, mode }: { market: Market; mode: Mode 
                 return (
                   <tr key={position.code}>
                     <td><InstrumentLabel name={position.name} code={position.code} /></td>
-                    <td className="screen-numeric">{shares(position.qty)}주</td>
+                    <td className="screen-numeric">{shares(position.qty)}{qtyUnit(market)}</td>
                     <td className="screen-numeric">{won(position.avg_price)}</td>
                     <td className="screen-numeric">{won(position.current_price)}</td>
                     <td className="screen-numeric"><strong>{won(position.eval_krw)}</strong></td>

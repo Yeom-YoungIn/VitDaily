@@ -9,11 +9,13 @@ pub fn data_dir() -> PathBuf {
         .join("stock-daytrader")
 }
 
-/// 시장 폴더(판단·컨텍스트·엔진 폴더의 부모). 국장은 기존 루트 그대로, 미장은 `us/`다.
+/// 시장 폴더(판단·컨텍스트·엔진 폴더의 부모). 국장은 기존 루트 그대로, 미장은 `us/`, 비트코인은 `btc/`·`btc-us/`다.
 pub fn market_dir_in(root: &Path, market: Market) -> PathBuf {
     match market {
         Market::Kr => root.to_path_buf(),
         Market::Us => root.join("us"),
+        Market::Btc => root.join("btc"),
+        Market::BtcUs => root.join("btc-us"),
     }
 }
 

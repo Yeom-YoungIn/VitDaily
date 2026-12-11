@@ -1,12 +1,14 @@
 export type Mode = "Paper" | "Live";
-export type Market = "Kr" | "Us";
+/** Btc: 업비트 KRW-BTC(한국 시간·원), BtcUs: 토스 비트코인 ETF(미국 동부·달러) */
+export type Market = "Kr" | "Us" | "Btc" | "BtcUs";
 export type TradingMode = Mode;
 export type Regime = "up" | "down" | "sideways";
 export type RestReason =
   | "NoJudgments" | "Halted" | "StoppedByUser" | "NotTradingDay" | "StartedLate" | "NoBudget" | "DataError" | "BudgetBelowOneShare"
   | { LowShare: { share: number } }
   | { WeakEvidence: { weak: number; total: number } }
-  | { SidewaysVote: { share: number; voters: string[]; instrument: Instrument } };
+  | { SidewaysVote: { share: number; voters: string[]; instrument: Instrument } }
+  | { RegimeRest: { regime: Regime } };
 export type Decision =
   | { Trade: { regime: Regime; share: number; voters: string[] } }
   | { Rest: { reason: RestReason } };
@@ -154,6 +156,18 @@ export interface RiskSettings {
   trailing_start_pct: number;
   trailing_pct: number;
   buy_retry_cooldown_min: number;
+  /** 판단 틀림 조건이 이만큼 연속한 분봉에서 이어져야 정리한다 */
+  invalidation_confirm_bars: number;
+  /** 정오 재계획 뒤 그 시점 지수를 기준으로 판단 틀림을 계속 본다 */
+  invalidation_rebase: boolean;
+}
+/** 비트코인 엔진 설정(업비트·ETF 같은 형식) */
+export interface BtcSettings {
+  engines: { paper: EngineSettings; live: EngineSettings };
+  times: Record<string, string>;
+  regime_threshold_pct: number;
+  rest_regimes: Regime[];
+  volume: { lookback_days: number; window_min: number; min_ratio: number };
 }
 export interface Mapping { up: Instrument; down: Instrument; sideways: Instrument }
 export interface EngineSettings { enabled: boolean; rest_on_sideways?: boolean; rest_on_weak_evidence: boolean; daily_budget_krw: number; mapping: Mapping; risk: RiskSettings }
@@ -162,6 +176,10 @@ export interface Settings {
   /** 미장 설정. 시각은 미국 동부, 투입금은 달러 */
   us: { engines: { paper: EngineSettings; live: EngineSettings }; times: Record<string, string>; monthly_base_usd: number; fractional_buffer_pct: number; fractional_min_usd: number; [key: string]: unknown };
   times: { day_close: string; [key: string]: string };
+  /** 업비트 KRW-BTC. 시각은 한국 시간, 투입금은 원 */
+  btc: BtcSettings;
+  /** 토스 비트코인 ETF. 시각은 미국 동부, 투입금은 달러 */
+  btc_us: BtcSettings;
   /** 국장 실전 증권사. 엔진이 꺼져 있을 때만 바꿀 수 있다 */
   kr_live_broker: "Kis" | "Toss";
   /** 국장 실전 매수 주문 방식(매도는 항상 시장가). 엔진이 꺼져 있을 때만 바꿀 수 있다 */
