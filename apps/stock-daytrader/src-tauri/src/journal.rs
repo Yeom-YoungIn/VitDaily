@@ -268,7 +268,7 @@ pub(crate) mod tests {
                 date,
                 decision: Decision::Trade { regime: Regime::Up, share: 1.0, voters: vec![] },
                 instrument: None,
-                budget_krw: 1_000_000,
+                budget_krw: 1_000_000, fractional: false,
             },
             fills: vec![],
             carry_fill_costs: BTreeMap::new(),

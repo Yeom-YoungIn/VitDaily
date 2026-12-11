@@ -39,6 +39,7 @@ fn plan(s: &Settings, date: NaiveDate, regime: Option<Regime>) -> DayPlan {
         decision,
         instrument,
         budget_krw: s.daily_budget_krw,
+        fractional: false,
     }
 }
 

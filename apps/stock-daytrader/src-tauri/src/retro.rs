@@ -527,7 +527,7 @@ mod tests {
         DayRecord {
             date,
             judgments: vec![],
-            plan: DayPlan { date, decision, instrument, budget_krw: 1_000_000 },
+            plan: DayPlan { date, decision, instrument, budget_krw: 1_000_000, fractional: false },
             fills,
             carry_fill_costs: BTreeMap::new(),
             exit_reason: None,
