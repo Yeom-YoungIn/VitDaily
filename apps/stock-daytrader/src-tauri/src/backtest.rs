@@ -34,7 +34,7 @@ pub fn simulate_day(input: &DayInput, risk: &RiskSettings, times: &Times, fee_ra
         date: input.date,
         decision: Decision::Trade { regime: input.regime, share: 1.0, voters: vec![] },
         instrument: Some(input.instrument.clone()),
-        budget_krw: input.budget_krw,
+        budget_krw: input.budget_krw, fractional: false,
     };
     let mut session = DaySession::new(plan, risk.clone(), day_times.clone(), false);
     // runtime과 같은 규칙: 진입 시작 전에 본 첫 지수 봉일 때만 시가로 믿는다.

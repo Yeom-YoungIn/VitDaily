@@ -497,7 +497,10 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         .then(|| journal::load_day(dir, date));
     let restored = prior.as_ref().and_then(|r| r.as_ref().ok()?.as_ref())
         .filter(|r| r.plan.decision.rested_instrument().is_some());
-    let plan = restored.map_or_else(|| plan_for(settings, date, decision), |r| r.plan.clone());
+    let plan = match restored {
+        Some(r) => r.plan.clone(),
+        None => with_fraction(broker, settings, plan_for(settings, date, decision)).await,
+    };
     let judgments = restored.map_or(judgments, |r| r.judgments.clone());
     let midday_outcome = restored.and_then(|r| r.midday_outcome.clone());
     let midday_judgments = restored.map(|r| r.midday_judgments.clone()).unwrap_or_default();
@@ -793,8 +796,9 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     };
     let scores = rolling_scores(&journal::to_scored(&history), s.vote.window_days);
     let decision = decide(judgments, &scores, &s.vote, s.rest_on_weak_evidence());
-    // 미장·비트코인 ETF만: 투입금으로 1주도 못 사는 날은 쉼이다(국장은 계획을 두고 진입만 하지 않는다). 현재가를 모르면 계획대로 둔다.
-    if s.market.zone() == config::Zone::Us && !fractional_plan(s, &plan_for(s, date, decision.clone())) {
+    // 미장만: 투입금으로 1주도 못 사는 날은 쉼이다(국장은 계획을 두고 진입만 하지 않는다). 현재가를 모르면 계획대로 둔다.
+    // 비트코인 ETF는 1주가 투입금보다 비싸면 쉬지 않고 소수점으로 산다(`with_fraction`).
+    if s.market == Market::Us && !fractional_plan(s, &plan_for(s, date, decision.clone())) {
         if let Some(code) = plan_for(s, date, decision.clone()).instrument.map(|i| i.code) {
             match broker.last_price(&code).await {
                 Ok(price) if (s.daily_budget_krw as f64 / price).floor() < 1.0 => return checked(RestReason::BudgetBelowOneShare),
@@ -843,7 +847,7 @@ fn plan_for(settings: &Settings, date: NaiveDate, decision: Decision) -> DayPlan
         Decision::Trade { regime: Regime::Sideways, .. } => Some(settings.mapping.sideways.clone()),
         Decision::Rest { .. } => None,
     };
-    DayPlan { date, decision, instrument, budget_krw: settings.daily_budget_krw }
+    DayPlan { date, decision, instrument, budget_krw: settings.daily_budget_krw, fractional: false }
 }
 
 /// 화면 예: "하락 (득표 80%) → 252670"
@@ -1058,8 +1062,18 @@ fn amount_orders(s: &Settings, plan: &DayPlan) -> bool {
     s.market == Market::Btc || fractional_plan(s, plan)
 }
 
+/// 비트코인 ETF 계획 종목 1주가 투입금보다 비싸면 금액(소수점) 주문 계획으로 바꾼다. 현재가를 모르면 정수 주 계획으로 둔다.
+async fn with_fraction<B: Broker>(broker: &B, s: &Settings, mut plan: DayPlan) -> DayPlan {
+    let Some(code) = plan.instrument.as_ref().map(|i| i.code.clone()).filter(|_| s.market == Market::BtcUs) else { return plan };
+    match broker.last_price(&code).await {
+        Ok(price) => plan.fractional = (plan.budget_krw as f64 / price).floor() < 1.0,
+        Err(e) => log::warn!("{code} 현재가를 몰라 정수 주로 계획함: {e:#}"),
+    }
+    plan
+}
+
 fn fractional_plan(s: &Settings, plan: &DayPlan) -> bool {
-    s.market == Market::Us && s.mode == TradingMode::Live
+    plan.fractional || s.market == Market::Us && s.mode == TradingMode::Live
         && matches!(plan.decision, Decision::Trade { regime: crate::judgment::Regime::Sideways, .. })
         && plan.instrument.as_ref().is_some_and(|i| i.code == s.mapping.sideways.code)
 }
@@ -1275,8 +1289,8 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                     },
                     Err(e) => Err(Rejected(format!("매수가능금액 조회 실패: {e:#}")).into()),
                 },
-                Action::Sell { code, qty, .. } if self.settings.market == Market::Us
-                    && (qty.is_fractional() || code == &self.settings.mapping.sideways.code && fractional_plan(self.settings, self.session.plan())) => {
+                Action::Sell { code, qty, .. } if self.settings.market.zone() == config::Zone::Us
+                    && (qty.is_fractional() || fractional_plan(self.settings, self.session.plan()) && self.session.plan().instrument.as_ref().is_some_and(|i| &i.code == code)) => {
                     if now >= config::fractional_deadline() || now < Market::Us.open() {
                         self.session.finish_pending(&a);
                         continue;
@@ -1354,9 +1368,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.check_pending().await;
 
         let fractional = fractional_plan(self.settings, self.session.plan());
-        if self.settings.market == Market::Us && now >= config::fractional_deadline() && !self.fractional_carry_notified {
+        if self.settings.market.zone() == config::Zone::Us && now >= config::fractional_deadline() && !self.fractional_carry_notified {
             if let Some((code, h)) = [self.session.holding(), self.session.carry()].into_iter().flatten()
-                .find(|(code, h)| h.qty.is_fractional() || (fractional && *code == self.settings.mapping.sideways.code)) {
+                .find(|(code, h)| h.qty.is_fractional() || (fractional && self.session.plan().instrument.as_ref().is_some_and(|i| i.code == *code))) {
                 (self.notify)(&format!("소수점 주문 접수 종료. {code} {}주는 이월하며 다음 거래일 개장 후 정리합니다", h.qty));
                 self.fractional_carry_notified = true;
             }
@@ -1681,7 +1695,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             };
             return MiddayOutcome::KeptMorning { reason: format!("정오 {label} · 오전 횡보 판단으로 쉼"), vote: Some(vote) };
         }
-        let plan = plan_for(self.settings, self.date, vote.clone());
+        let plan = with_fraction(self.broker, self.settings, plan_for(self.settings, self.date, vote.clone())).await;
         // 쉬는 장 유형으로 바뀌면 오전 보유분을 정리하도록 쉼 계획으로 갈아탄다.
         let rest_switch = matches!(plan.decision, Decision::Rest { reason: RestReason::RegimeRest { .. } }) && matches!(self.session.plan().decision, Decision::Trade { .. });
         if let (Decision::Rest { reason }, false) = (&plan.decision, rest_switch) {
@@ -2007,7 +2021,7 @@ mod tests {
     fn plan_message_shows_budget_in_market_currency() {
         let decision = Decision::Trade { regime: Regime::Sideways, share: 1.0, voters: vec!["a".into()] };
         let instrument = Some(Instrument { code: "QQQ".into(), name: String::new(), strategy: StrategyKind::RangeRevert { band_pct: 0.3 } });
-        let plan = |budget_krw| DayPlan { date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(), decision: decision.clone(), instrument: instrument.clone(), budget_krw };
+        let plan = |budget_krw| DayPlan { date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(), decision: decision.clone(), instrument: instrument.clone(), budget_krw, fractional: false };
         assert!(plan_message(Market::Us, &plan(75)).ends_with("투입금 $75.00"));
         assert!(plan_message(Market::Kr, &plan(500_000)).ends_with("투입금 500,000원"));
         let weak = DayPlan { decision: Decision::Rest { reason: RestReason::WeakEvidence { weak: 2, total: 2 } }, instrument: None, ..plan(75) };
@@ -2213,13 +2227,17 @@ mod tests {
 
     /// 비트코인 ETF 하루(09:10 계획 + 09:30~16:00 매분). BITX 20달러, 정규장 종료 조회 결과를 정한다.
     fn run_btc_us_day(regime: Regime, regular_end: Result<Option<NaiveTime>, String>) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        run_btc_us_day_with(regime, regular_end, 1_000)
+    }
+
+    fn run_btc_us_day_with(regime: Regime, regular_end: Result<Option<NaiveTime>, String>, budget_usd: u64) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
         let dir = tempfile::tempdir().unwrap();
         write_json_atomic(&dir.path().join(format!("judgments/{}/sol.json", date())), &judgment(date(), "sol", regime)).unwrap();
         let bars = |close: f64| (9 * 60..=16 * 60).map(|m| Bar { time: t(m / 60, m % 60), open: close, high: close, low: close, close, volume: 1 }).collect::<Vec<_>>();
         let mut broker = FakeBroker::new(bars(20.0), bars(1e8), 10_000.0);
         broker.regular_end = regular_end;
         let mut settings = Settings::default();
-        settings.btc_us.engines.live.daily_budget_krw = 1_000;
+        settings.btc_us.engines.live.daily_budget_krw = budget_usd;
         settings.btc_us.monthly_base = 10_000.0;
         settings.mode = TradingMode::Live;
         let settings = settings.for_engine(Market::BtcUs, TradingMode::Live);
@@ -2243,6 +2261,18 @@ mod tests {
         let (_, broker, messages) = run_btc_us_day(Regime::Down, Ok(Some(t(13, 0))));
         assert_eq!(codes(&broker), [(Side::Buy, "SBIT".to_string(), t(9, 36)), (Side::Sell, "SBIT".to_string(), t(12, 45))], "13:00 조기 마감이면 12:45 정리");
         assert!(messages.iter().any(|(_, m)| m.contains("조기 마감")), "{messages:?}");
+    }
+
+    #[test]
+    fn btc_etf_buys_fraction_only_when_one_share_costs_more_than_budget() {
+        let (dir, broker, _) = run_btc_us_day_with(Regime::Up, Ok(None), 10);
+        let fills = broker.fills.lock().unwrap().clone();
+        assert_eq!(fills.iter().map(|f| (f.side, f.qty.to_string(), f.time)).collect::<Vec<_>>(),
+            [(Side::Buy, "0.4975".to_string(), t(9, 36)), (Side::Sell, "0.4975".to_string(), t(14, 50))], "20달러 BITX를 10달러로 소수점 매수, 소수점 정리 시각에 매도");
+        let r: DayRecord = read_json(&dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap();
+        assert!(r.plan.fractional, "일지에 소수점 계획을 남긴다");
+        let (_, broker, _) = run_btc_us_day_with(Regime::Up, Ok(None), 50);
+        assert_eq!(broker.fills.lock().unwrap()[0].qty, Quantity::from(2), "1주를 살 수 있으면 정수 주만 산다");
     }
 
     #[test]

@@ -16,6 +16,9 @@ pub struct DayPlan {
     /// `Rest`이면 None
     pub instrument: Option<Instrument>,
     pub budget_krw: u64,
+    /// 금액(소수점) 주문으로 사는 계획. 비트코인 ETF는 1주가 투입금보다 비쌀 때 켠다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fractional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -470,7 +473,7 @@ mod tests {
             date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             decision: Decision::Trade { regime: Regime::Up, share: 1.0, voters: vec!["a".into()] },
             instrument: Some(Instrument { code: CODE.into(), name: String::new(), strategy }),
-            budget_krw: 1_000_000,
+            budget_krw: 1_000_000, fractional: false,
         };
         DaySession::new(plan, s.risk, DayTimes::from(&s.times).unwrap(), exit_only)
     }
@@ -610,7 +613,7 @@ mod tests {
             date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             decision: Decision::Trade { regime: Regime::Down, share: 1.0, voters: vec!["a".into()] },
             instrument: Some(Instrument { code: "252670".into(), name: String::new(), strategy: StrategyKind::OpenEntry }),
-            budget_krw: 1_000_000,
+            budget_krw: 1_000_000, fractional: false,
         };
         let mut s = DaySession::new(plan, s0.risk, DayTimes::from(&s0.times).unwrap(), false);
         s.adopt_holding(CODE, Holding { entry_price: 10_000.0, qty: 50.into() });
@@ -670,7 +673,7 @@ mod tests {
             date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             decision: Decision::Trade { regime, share: 1.0, voters: vec!["a".into()] },
             instrument: Some(Instrument { code: code.into(), name: String::new(), strategy }),
-            budget_krw: 1_000_000,
+            budget_krw: 1_000_000, fractional: false,
         }
     }
 
@@ -770,7 +773,7 @@ mod tests {
             date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             decision: Decision::Trade { regime: Regime::Up, share: 1.0, voters: vec!["a".into()] },
             instrument: Some(Instrument { code: CODE.into(), name: String::new(), strategy: StrategyKind::OpenEntry }),
-            budget_krw: 1_000_000,
+            budget_krw: 1_000_000, fractional: false,
         };
         DaySession::new(plan, b.engines.live.risk, DayTimes::from(&b.times).unwrap(), false)
     }
