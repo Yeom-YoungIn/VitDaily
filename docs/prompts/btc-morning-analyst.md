@@ -75,9 +75,9 @@
   "confidence": 0.55,
   "evidence_grade": 2,
   "reasons": [
-    "현물 ETF 전일 순유입 4억 달러(Farside, 전일 마감)",
+    "주요 근거: 현물 ETF 전일 순유입 4억 달러(Farside, 전일 마감)",
     "펀딩비 0.01%로 과열 아님(Coinglass 08:30 KST)",
-    "다만 22:30 KST CPI 발표 전후 변동성 가능성"
+    "반대 근거: 22:30 KST CPI 발표 전후 변동성 가능성"
   ],
   "indicators": {
     "sp500_pct": 0.8,
@@ -97,7 +97,7 @@
 ```
 
 - `status`: `"ok"` | `"market_closed"` | `"insufficient_data"`. 조사가 거의 불가능했다면 `insufficient_data`로 쓰고 `regime`·`confidence`·`evidence_grade`는 `null`로 둔다.
-- `reasons`: 한국어 짧은 문장 2–4개. 핵심 근거 한 문장과 가장 강한 대안 장 유형의 근거 한 문장을 넣고, 두 문장에는 관측 시각이나 출처를 적는다.
+- `reasons`: 한국어 짧은 문장 2–4개. 핵심 근거 한 문장과 가장 강한 대안 장 유형의 근거 한 문장을 넣고, 두 문장에는 관측 시각이나 출처를 적는다. 핵심 근거 문장은 "주요 근거: "로, 반대 근거 문장은 "반대 근거: "로 시작한다.
 - `indicators`: 위 키를 모두 포함한다(앱이 국장·미장과 같은 형식으로 읽는다). 국장 전용 키 `kospi200_prev_pct`, `foreign_net_buy_krw_bn`은 항상 `null`이다. 못 찾은 값은 `null`이다.
 - `written_at`: 실제 작성 시각을 시간대 오프셋과 함께 쓴다. 마감 판정은 앱이 이 값으로 한다.
 

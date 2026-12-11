@@ -5,8 +5,10 @@ use tokio::sync::mpsc;
 
 use crate::broker::Side;
 use crate::config::{self, Market, Zone};
+use crate::judgment::Judgment;
 use crate::kis::{KeyStore, Keychain};
 use crate::storage::data_dir;
+use crate::vote::{Decision, RestReason};
 
 /// 키체인에 저장하는 Slack Incoming Webhook URL 항목 이름.
 pub const WEBHOOK_KEY: &str = "slack_webhook";
@@ -70,6 +72,50 @@ pub fn validate_webhook(url: &str) -> Result<(), String> {
     }
 }
 
+pub(crate) fn market_message(market: Market, message: &str) -> String {
+    let title = match market {
+        Market::Kr => "🇰🇷 *국장 · 실전*",
+        Market::Us => "🇺🇸 *미장 · 실전*",
+        Market::Btc => "🟠 *비트코인 현물 · 실전*",
+        Market::BtcUs => "🟣 *비트코인 ETF · 실전*",
+    };
+    format!("{title}\n{message}")
+}
+
+pub(crate) fn premarket_plan_text(message: &str, decision: &Decision, judgments: &[Judgment]) -> String {
+    let prediction = decision.prediction();
+    let eligible = |j: &&Judgment| prediction.is_none_or(|regime| j.regime == Some(regime));
+    let judgment = match decision {
+        Decision::Trade { voters, .. } | Decision::Rest { reason: RestReason::SidewaysVote { voters, .. } } => voters
+            .iter()
+            .find_map(|id| judgments.iter().filter(eligible).find(|j| &j.model_id == id)),
+        _ => judgments.iter().find(eligible),
+    };
+    let Some(judgment) = judgment else { return message.to_owned() };
+    if judgment.reasons.is_empty() && judgment.events_today.is_empty() && judgment.sources.is_empty() {
+        return message.to_owned();
+    }
+
+    let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let reason = |prefix: &str| judgment.reasons.iter()
+        .filter_map(|line| line.trim().strip_prefix(prefix).map(str::trim))
+        .find(|text| !text.is_empty())
+        .map_or_else(|| "미기록".to_owned(), escape);
+    let list = |items: &[String]| {
+        let items: Vec<_> = items.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).take(3).map(escape).collect();
+        if items.is_empty() { "미기록".to_owned() } else { items.join(" · ") }
+    };
+
+    format!(
+        "{message}\n판단 근거 · {}\n주요 근거: {}\n반대 근거: {}\n이벤트: {}\n출처: {}",
+        escape(&judgment.model_id),
+        reason("주요 근거:"),
+        reason("반대 근거:"),
+        list(&judgment.events_today),
+        list(&judgment.sources),
+    )
+}
+
 pub fn label(name: &str, code: &str) -> String {
     if name.is_empty() { code.into() } else { format!("{name}({code})") }
 }
@@ -114,6 +160,19 @@ pub(crate) fn money(market: Market, v: f64, signed: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn market_message_uses_distinct_headers_and_preserves_multiline_body() {
+        let body = "오늘 계획\n주요 근거: 선물 상승";
+        for (market, title) in [
+            (Market::Kr, "🇰🇷 *국장 · 실전*"),
+            (Market::Us, "🇺🇸 *미장 · 실전*"),
+            (Market::Btc, "🟠 *비트코인 현물 · 실전*"),
+            (Market::BtcUs, "🟣 *비트코인 ETF · 실전*"),
+        ] {
+            assert_eq!(market_message(market, body), format!("{title}\n{body}"));
+        }
+    }
 
     #[test]
     fn kr_fill_text_shows_name_code_qty_and_won() {

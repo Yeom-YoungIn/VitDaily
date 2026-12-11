@@ -341,6 +341,7 @@ pub async fn run<B: Broker>(
 ) {
     let notify = |msg: &str| crate::engine::notify(&app, (market, mode), msg);
     let slack = |msg: &str| crate::engine::slack((market, mode), msg);
+    let plan_notify = |msg: &str, slack_msg: &str| crate::engine::notify_with_slack(&app, (market, mode), msg, slack_msg);
     let now_local = || market.now();
     loop {
         {
@@ -380,7 +381,7 @@ pub async fn run<B: Broker>(
                     .map_err(|e| log::warn!("caffeinate spawn failed: {e}"))
                     .ok();
                 let ticks = day_ticks(market.now().time(), plan, market.open(), day_close);
-                let shut = run_day(&broker, &settings, &dir, &shared_dir, date, ticks.into_iter(), true, &mut requests, &view, &notify, &slack, &may_write).await;
+                let shut = run_day(&broker, &settings, &dir, &shared_dir, date, ticks.into_iter(), true, &mut requests, &view, &notify, &plan_notify, &slack, &may_write).await;
                 if let Some(mut c) = caffeinate {
                     let _ = c.kill();
                     let _ = c.wait();
@@ -432,6 +433,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     requests: &mut mpsc::UnboundedReceiver<Request>,
     view: &Mutex<RuntimeView>,
     notify: &N,
+    plan_notify: &(dyn Fn(&str, &str) + Sync),
     slack: &(dyn Fn(&str) + Sync),
     may_write: &(dyn Fn(ContextWrite) -> bool + Sync),
 ) -> anyhow::Result<bool> {
@@ -502,7 +504,12 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     let midday_index = restored.and_then(|r| r.midday_index);
     let message = plan_message(market, &plan);
     record_event(dir, Level::Info, "Strategy Engine", &message, None);
-    notify(&message);
+    if first < market.open() {
+        let slack_message = crate::slack::premarket_plan_text(&message, &plan.decision, &judgments);
+        plan_notify(&message, &slack_message);
+    } else {
+        notify(&message);
+    }
     {
         let mut v = view.lock().unwrap();
         v.plan = Some(plan.clone());
@@ -2008,6 +2015,39 @@ mod tests {
     }
 
     #[test]
+    fn premarket_slack_includes_evidence_from_a_winning_voter() {
+        let day = Day::new();
+        let path = day.dir.path().join(format!("judgments/{}/a.json", date()));
+        let mut j = judgment(date(), "a", Regime::Up);
+        j.reasons = vec!["컨텍스트 파일 없음".into(), "반대 근거: 개장 직후 차익 실현".into(), "주요 근거: 선물 상승".into()];
+        j.events_today = vec!["10:00 경제지표".into()];
+        j.sources = vec!["https://example.org/market?a=1&b=2".into()];
+        write_json_atomic(&path, &j).unwrap();
+        let dissent_path = path.with_file_name("0.json");
+        let mut dissent = judgment(date(), "0", Regime::Down);
+        dissent.reasons = vec!["주요 근거: 선물 하락".into()];
+        write_json_atomic(&dissent_path, &dissent).unwrap();
+        day.run();
+        let messages = day.slack.lock().unwrap();
+        let plans: Vec<_> = messages.iter().filter(|m| m.starts_with("오늘 계획:")).collect();
+        assert_eq!(plans.len(), 1);
+        let plan = plans[0];
+        for expected in ["판단 근거 · a", "주요 근거: 선물 상승", "반대 근거: 개장 직후 차익 실현", "이벤트: 10:00 경제지표", "출처: https://example.org/market?a=1&amp;b=2"] {
+            assert!(plan.contains(expected), "missing {expected} in {plan}");
+        }
+        assert!(day.notes.lock().unwrap().iter().any(|m| m.starts_with("오늘 계획:") && !m.contains("주요 근거")));
+    }
+
+    #[test]
+    fn premarket_slack_keeps_plan_when_judgments_are_missing() {
+        let day = Day::new();
+        std::fs::remove_dir_all(day.dir.path().join("judgments")).unwrap();
+        day.run();
+        let messages = day.slack.lock().unwrap();
+        assert_eq!(messages.iter().filter(|m| m.starts_with("오늘은 쉽니다:")).collect::<Vec<_>>(), vec!["오늘은 쉽니다: 판단 없음"]);
+    }
+
+    #[test]
     fn awaiting_midday_only_before_midday_plan_on_eligible_invalidated_days() {
         let inv = Some(ExitReason::Invalidated);
         assert!(awaiting_midday(inv, true, false, t(10, 0), t(12, 50)));
@@ -2079,7 +2119,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let messages = Mutex::new(vec![]);
         let notify = |msg: &str| messages.lock().unwrap().push((*broker.now.lock().unwrap(), msg.to_owned()));
-        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &notify, &|_: &str| {}, &|_| true)).unwrap();
+        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &notify, &|msg, _| notify(msg), &|_: &str| {}, &|_| true)).unwrap();
         (dir, broker, messages.into_inner().unwrap())
     }
 
@@ -2119,7 +2159,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let messages = Mutex::new(vec![]);
         let notify = |msg: &str| messages.lock().unwrap().push((*broker.now.lock().unwrap(), msg.to_owned()));
-        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &notify, &|_: &str| {}, &|_| true)).unwrap();
+        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &notify, &|msg, _| notify(msg), &|_: &str| {}, &|_| true)).unwrap();
         (dir, broker, messages.into_inner().unwrap())
     }
 
@@ -2191,7 +2231,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let messages = Mutex::new(vec![]);
         let notify = |msg: &str| messages.lock().unwrap().push((*broker.now.lock().unwrap(), msg.to_owned()));
-        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &notify, &|_: &str| {}, &|_| true)).unwrap();
+        rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &notify, &|msg, _| notify(msg), &|_: &str| {}, &|_| true)).unwrap();
         (dir, broker, messages.into_inner().unwrap())
     }
 
@@ -2548,7 +2588,7 @@ mod tests {
             });
             let base = |_| self.base;
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, rx, view, &notify, &slack, &base))
+            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, rx, view, &notify, &|msg, slack_msg| { notify(msg); slack(slack_msg); }, &slack, &base))
                 .unwrap()
         }
 
@@ -2561,7 +2601,7 @@ mod tests {
                 self.broker.calls.lock().unwrap().push("tick".into());
             });
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, &mut rx, &self.view, &|_: &str| {}, &|_: &str| {}, &|_| self.base))
+            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, &mut rx, &self.view, &|_: &str| {}, &|_, _| {}, &|_: &str| {}, &|_| self.base))
                 .unwrap();
         }
 
@@ -2615,7 +2655,7 @@ mod tests {
         let day = Day::new();
         day.run();
         let fee = 2_000_000.0 * day.settings.fee_rate;
-        assert_eq!(*day.slack.lock().unwrap(), [
+        assert_eq!(day.slack.lock().unwrap()[1..], [
             "매수 체결 · KODEX 레버리지(122630) · 100주 · 10,000원".to_string(),
             "매도 체결 · KODEX 레버리지(122630) · 100주 · 10,000원".to_string(),
             format!("매도 완료 · KODEX 레버리지(122630) · 손익 -{fee}원"),

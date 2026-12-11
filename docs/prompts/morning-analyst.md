@@ -51,15 +51,15 @@
   "regime": "up",
   "forecast": {
     "model_version": "MODEL_ID",
-    "prompt_version": "kr-am-v3",
+    "prompt_version": "kr-am-v4",
     "inputs": ["판단 시점까지 확인한 자료의 시각·출처·관측값"],
     "p_up": 0.40, "p_down": 0.35, "p_sideways": 0.25
   },
   "confidence": 0.55,
   "reasons": [
-    "간밤 SOX +2.1%로 반도체 강세",
+    "주요 근거: 간밤 SOX +2.1%로 반도체 강세",
     "원·달러 환율 하락으로 외국인 수급 우호적",
-    "다만 갭 상승 폭이 커 장중 차익 실현 가능성"
+    "반대 근거: 갭 상승 폭이 커 장중 차익 실현 가능성"
   ],
   "indicators": {
     "sp500_pct": 0.8,
@@ -82,9 +82,9 @@
 
 }
 - status: "ok" | "market_closed" | "insufficient_data". 조사가 거의 불가능했다면 insufficient_data로 쓰고 regime과 confidence는 null로 둔다.
-- `forecast`: 기존 판단을 마친 뒤 같은 응답에서 같은 예측 구간의 세 장세 확률을 각각 0~1, 합계 1로 기록한다. 예시 숫자는 실제 추정으로 교체한다. 최댓값에 맞춰 기존 판단을 바꾸지 않는다. model_version에는 자동화 프롬프트 첫 줄의 MODEL_ID 값을 그대로 복사한다. prompt_version에는 `kr-am-v3`를 쓴다. inputs에는 실제 사용한 마감 전 입력만 적는다. status가 ok가 아니면 forecast는 생략한다.
+- `forecast`: 기존 판단을 마친 뒤 같은 응답에서 같은 예측 구간의 세 장세 확률을 각각 0~1, 합계 1로 기록한다. 예시 숫자는 실제 추정으로 교체한다. 최댓값에 맞춰 기존 판단을 바꾸지 않는다. model_version에는 자동화 프롬프트 첫 줄의 MODEL_ID 값을 그대로 복사한다. prompt_version에는 `kr-am-v4`를 쓴다. inputs에는 실제 사용한 마감 전 입력만 적는다. status가 ok가 아니면 forecast는 생략한다.
 - regime: "up" | "down" | "sideways" | null
-- reasons: 판단 근거를 한국어 짧은 문장 2–4개로 쓴다. 판단을 뒤집을 수 있는 반대 근거를 하나 이상 포함한다.
+- reasons: 판단 근거를 한국어 짧은 문장 2–4개로 쓴다. 판단을 뒤집을 수 있는 반대 근거를 하나 이상 포함한다. 핵심 근거 문장은 "주요 근거: "로, 반대 근거 문장은 "반대 근거: "로 시작한다.
 - indicators: 위 키를 모두 포함한다. 못 찾은 값은 null이다. 단위는 퍼센트는 %, 환율은 원, 순매수는 십억 원이다.
 파일 쓰기 방법 (반드시 지킨다):
 1. judgments/TODAY/ 폴더가 없으면 만든다.

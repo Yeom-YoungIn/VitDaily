@@ -43,11 +43,15 @@ pub fn log_prefix() -> &'static str {
 
 /// 엔진 알림. 본문과 로그 모두 `[모의]`/`[실전]`으로 시작한다.
 pub fn notify(app: &AppHandle, key: EngineKey, msg: &str) {
+    notify_with_slack(app, key, msg, msg);
+}
+
+pub(crate) fn notify_with_slack(app: &AppHandle, key: EngineKey, msg: &str, slack_msg: &str) {
     ENGINE.sync_scope(prefix(key), || {
         log::warn!("notify: {msg}");
         runtime::record_event(&engine_dir(key.0, key.1), Level::Info, "Trading Engine", "알림", Some(msg.into()));
     });
-    slack(key, msg);
+    slack(key, slack_msg);
     let body = format!("{} {msg}", prefix(key));
     if let Err(e) = app.notification().builder().title("Stock Daytrader").body(body).show() {
         log::error!("notification failed: {e}");
@@ -57,7 +61,7 @@ pub fn notify(app: &AppHandle, key: EngineKey, msg: &str) {
 /// 실전 엔진 알림만 Slack으로 보낸다.
 pub fn slack(key: EngineKey, msg: &str) {
     if key.1 == TradingMode::Live {
-        crate::slack::send(format!("{} {msg}", prefix(key)));
+        crate::slack::send(crate::slack::market_message(key.0, msg));
     }
 }
 
