@@ -22,8 +22,8 @@ let settings: Settings = {
   mode: "Paper",
   daily_budget_krw: 0,
   engines: {
-    paper: { enabled: true, rest_on_sideways: false, daily_budget_krw: 1_000_000, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
-    live: { enabled: true, daily_budget_krw: 800_000, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
+    paper: { enabled: true, rest_on_sideways: false, rest_on_weak_evidence: false, daily_budget_krw: 1_000_000, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
+    live: { enabled: true, rest_on_weak_evidence: false, daily_budget_krw: 800_000, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
   },
   times: {
     judge_deadline: "08:45", plan: "08:50", entry_start: "09:05", invalidation_until: "10:00",
@@ -36,8 +36,8 @@ let settings: Settings = {
   kr_limit_offset_leverage_pct: 0.5,
   us: {
     engines: {
-      paper: { enabled: false, daily_budget_krw: 0, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
-      live: { enabled: true, daily_budget_krw: 500, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
+      paper: { enabled: false, rest_on_weak_evidence: true, daily_budget_krw: 0, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
+      live: { enabled: true, rest_on_weak_evidence: true, daily_budget_krw: 500, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
     },
     times: {
       judge_deadline: "09:05", plan: "09:10", entry_start: "09:35", invalidation_until: "10:30",

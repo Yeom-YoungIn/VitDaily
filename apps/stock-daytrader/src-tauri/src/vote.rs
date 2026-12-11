@@ -9,6 +9,8 @@ pub enum RestReason {
     NoJudgments,
     SidewaysVote { share: f64, voters: Vec<String>, instrument: crate::config::Instrument },
     LowShare { share: f64 },
+    /// 이긴 장 유형 투표자 `total` 중 근거 1등급·등급 없음이 `weak`로 과반
+    WeakEvidence { weak: usize, total: usize },
     Halted,
     StoppedByUser,
     NotTradingDay,
@@ -45,7 +47,7 @@ impl Decision {
     }
 }
 
-pub fn decide(judgments: &[Judgment], scores: &[ModelScore], s: &VoteSettings) -> Decision {
+pub fn decide(judgments: &[Judgment], scores: &[ModelScore], s: &VoteSettings, rest_on_weak_evidence: bool) -> Decision {
     // 같은 모델의 파일이 여러 개면 가장 늦게 쓴 것만 투표한다.
     let mut latest: BTreeMap<&str, &Judgment> = BTreeMap::new();
     for j in judgments.iter().filter(|j| j.regime.is_some()) {
@@ -87,6 +89,14 @@ pub fn decide(judgments: &[Judgment], scores: &[ModelScore], s: &VoteSettings) -
     if share < s.min_share {
         return Decision::Rest { reason: RestReason::LowShare { share } };
     }
+    if rest_on_weak_evidence {
+        // 등급 누락은 근거 없음으로 센다.
+        let winners: Vec<_> = voters.iter().filter(|(j, _)| j.regime == Some(regime)).collect();
+        let weak = winners.iter().filter(|(j, _)| matches!(j.evidence_grade, None | Some(1))).count();
+        if weak * 2 > winners.len() {
+            return Decision::Rest { reason: RestReason::WeakEvidence { weak, total: winners.len() } };
+        }
+    }
     Decision::Trade { regime, share, voters: voters.iter().map(|(j, _)| j.model_id.clone()).collect() }
 }
 
@@ -95,6 +105,7 @@ pub fn rest_ko(r: &RestReason) -> String {
         RestReason::SidewaysVote { .. } => "횡보 판단".into(),
         RestReason::NoJudgments => "판단 없음".into(),
         RestReason::LowShare { share } => format!("득표 부족 {:.0}%", share * 100.0),
+        RestReason::WeakEvidence { weak, total } => format!("근거 약함 {weak}/{total}"),
         RestReason::Halted => "월 손실 정지".into(),
         RestReason::StoppedByUser => "사용자 중지".into(),
         RestReason::NotTradingDay => "휴장".into(),
@@ -119,6 +130,7 @@ mod tests {
             status: JudgmentStatus::Ok,
             regime: Some(regime),
             forecast: None,
+            evidence_grade: None,
             confidence: None,
             reasons: vec![],
             indicators: Indicators {
@@ -152,7 +164,7 @@ mod tests {
     fn top_k_weighted_vote_trades() {
         let js = [j("a", Regime::Up, T), j("b", Regime::Up, T), j("c", Regime::Down, T), j("d", Regime::Down, T)];
         let scores = [sc("a", 0.7), sc("b", 0.6), sc("c", 0.5), sc("d", 0.2)];
-        let Decision::Trade { regime, share, voters } = decide(&js, &scores, &vs()) else {
+        let Decision::Trade { regime, share, voters } = decide(&js, &scores, &vs(), false) else {
             panic!("expected trade");
         };
         assert_eq!(regime, Regime::Up);
@@ -164,14 +176,14 @@ mod tests {
     fn unsorted_scores_still_pick_top_k() {
         let js = [j("a", Regime::Up, T), j("b", Regime::Up, T), j("c", Regime::Down, T), j("d", Regime::Down, T)];
         let scores = [sc("d", 0.2), sc("c", 0.5), sc("b", 0.6), sc("a", 0.7)];
-        let Decision::Trade { voters, .. } = decide(&js, &scores, &vs()) else { panic!("expected trade") };
+        let Decision::Trade { voters, .. } = decide(&js, &scores, &vs(), false) else { panic!("expected trade") };
         assert_eq!(voters, ["a", "b", "c"]);
     }
 
     #[test]
     fn split_vote_rests() {
         let js = [j("a", Regime::Up, T), j("b", Regime::Down, T)];
-        assert_eq!(decide(&js, &[], &vs()), Decision::Rest { reason: RestReason::LowShare { share: 0.5 } });
+        assert_eq!(decide(&js, &[], &vs(), false), Decision::Rest { reason: RestReason::LowShare { share: 0.5 } });
     }
 
     #[test]
@@ -182,11 +194,28 @@ mod tests {
             j("b", Regime::Up, T),
         ];
         // 중복을 세면 Up 2/3 으로 거래하지만, 최신 파일만 세면 Up 1 : Down 1 이다.
-        assert_eq!(decide(&js, &[], &vs()), Decision::Rest { reason: RestReason::LowShare { share: 0.5 } });
+        assert_eq!(decide(&js, &[], &vs(), false), Decision::Rest { reason: RestReason::LowShare { share: 0.5 } });
+    }
+
+    #[test]
+    fn weak_evidence_majority_of_winning_voters_rests() {
+        let g = |model, regime, grade| Judgment { evidence_grade: grade, ..j(model, regime, T) };
+        // 이긴 상승 투표자 3명 중 1등급·등급 없음이 2명. 하락 투표자의 1등급은 세지 않는다.
+        let weak = [g("a", Regime::Up, Some(1)), g("b", Regime::Up, None), g("c", Regime::Up, Some(3)), g("d", Regime::Down, Some(1))];
+        let rest = Decision::Rest { reason: RestReason::WeakEvidence { weak: 2, total: 3 } };
+        assert_eq!(decide(&weak, &[], &vs(), true), rest);
+        assert!(matches!(decide(&weak, &[], &vs(), false), Decision::Trade { regime: Regime::Up, .. }), "설정이 꺼져 있으면 거래");
+        // 정확히 절반은 과반이 아니다.
+        let half = [g("a", Regime::Up, Some(1)), g("b", Regime::Up, None), g("c", Regime::Up, Some(2)), g("d", Regime::Up, Some(4))];
+        assert!(matches!(decide(&half, &[], &vs(), true), Decision::Trade { .. }));
+        // 득표 부족이 먼저 판정된다.
+        let split = [g("a", Regime::Up, None), g("b", Regime::Down, None)];
+        assert_eq!(decide(&split, &[], &vs(), true), Decision::Rest { reason: RestReason::LowShare { share: 0.5 } });
+        assert_eq!(rest_ko(&RestReason::WeakEvidence { weak: 4, total: 6 }), "근거 약함 4/6");
     }
 
     #[test]
     fn no_judgments_rests() {
-        assert_eq!(decide(&[], &[], &vs()), Decision::Rest { reason: RestReason::NoJudgments });
+        assert_eq!(decide(&[], &[], &vs(), false), Decision::Rest { reason: RestReason::NoJudgments });
     }
 }

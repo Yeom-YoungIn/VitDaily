@@ -349,6 +349,15 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                     })} />
                   횡보 판단이면 쉼 (국장 모의)
                 </label>}
+                <label>
+                  <input type="checkbox" checked={engineSettings(settings, market)[editEngineKey].rest_on_weak_evidence}
+                    onChange={(event) => {
+                      const current = engineSettings(settings, market);
+                      const next = { ...current, [editEngineKey]: { ...current[editEngineKey], rest_on_weak_evidence: event.target.checked } };
+                      setSettings(market === "Us" ? { ...settings, us: { ...settings.us, engines: next } } : { ...settings, engines: next });
+                    }} />
+                  근거 약하면 쉼 ({marketLabel[market]} {modeLabel[editMode]})
+                </label>
                 {markets.flatMap((targetMarket) => engineModes(targetMarket).map((target) => {
                   const key = modeKey[target];
                   const current = engineSettings(settings, targetMarket);

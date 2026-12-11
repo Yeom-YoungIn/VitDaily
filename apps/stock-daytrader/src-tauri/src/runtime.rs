@@ -73,7 +73,7 @@ pub fn midday_eligible(
         return Err(exit_ko(ExitReason::DailyLossLimit).into());
     }
     match morning {
-        Decision::Trade { .. } | Decision::Rest { reason: RestReason::NoJudgments | RestReason::LowShare { .. } } => Ok(()),
+        Decision::Trade { .. } | Decision::Rest { reason: RestReason::NoJudgments | RestReason::LowShare { .. } | RestReason::WeakEvidence { .. } } => Ok(()),
         Decision::Rest { reason } => Err(format!("오전 쉼({reason:?})")),
     }
 }
@@ -755,7 +755,7 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
         }
     };
     let scores = rolling_scores(&journal::to_scored(&history), s.vote.window_days);
-    let decision = decide(judgments, &scores, &s.vote);
+    let decision = decide(judgments, &scores, &s.vote, s.rest_on_weak_evidence());
     // 미장만: 투입금으로 1주도 못 사는 날은 쉼이다(국장은 계획을 두고 진입만 하지 않는다). 현재가를 모르면 계획대로 둔다.
     if s.market == Market::Us && !fractional_plan(s, &plan_for(s, date, decision.clone())) {
         if let Some(code) = plan_for(s, date, decision.clone()).instrument.map(|i| i.code) {
@@ -837,8 +837,7 @@ fn plan_message(market: Market, p: &DayPlan) -> String {
             i.strategy,
             crate::slack::money(market, p.budget_krw as f64, false)
         ),
-        (Decision::Rest { reason: reason @ RestReason::SidewaysVote { .. } }, _) => format!("오늘은 쉽니다: {}", rest_ko(reason)),
-        (Decision::Rest { reason }, _) => format!("오늘은 쉽니다: {reason:?}"),
+        (Decision::Rest { reason }, _) => format!("오늘은 쉽니다: {}", rest_ko(reason)),
         (d, None) => format!("오늘 계획: {d:?}"),
     }
 }
@@ -1552,7 +1551,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             Err(e) => return MiddayOutcome::KeptMorning { reason: format!("일지를 읽지 못함: {e:#}"), vote: None },
         };
         let scores = rolling_scores(&journal::to_scored_midday(&history), self.settings.vote.window_days);
-        let vote = decide(&self.midday_judgments, &scores, &self.settings.vote);
+        let vote = decide(&self.midday_judgments, &scores, &self.settings.vote, self.settings.rest_on_weak_evidence());
         if resting_today {
             let label = match &vote {
                 Decision::Trade { regime, .. } => regime_ko(*regime).to_string(),
@@ -1667,7 +1666,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             ("정오", midday, journal::to_scored_midday(&history))
         };
         let scores = rolling_scores(&scored, self.settings.vote.window_days);
-        let plan = plan_for(self.settings, self.date, decide(&judgments, &scores, &self.settings.vote));
+        let plan = plan_for(self.settings, self.date, decide(&judgments, &scores, &self.settings.vote, self.settings.rest_on_weak_evidence()));
         if let Decision::Rest { reason } = &plan.decision {
             return Err(format!("{set} 판단 투표 결과 쉼({})", rest_ko(reason)));
         }
@@ -1885,6 +1884,8 @@ mod tests {
         let plan = |budget_krw| DayPlan { date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(), decision: decision.clone(), instrument: instrument.clone(), budget_krw };
         assert!(plan_message(Market::Us, &plan(75)).ends_with("투입금 $75.00"));
         assert!(plan_message(Market::Kr, &plan(500_000)).ends_with("투입금 500,000원"));
+        let weak = DayPlan { decision: Decision::Rest { reason: RestReason::WeakEvidence { weak: 2, total: 2 } }, instrument: None, ..plan(75) };
+        assert_eq!(plan_message(Market::Us, &weak), "오늘은 쉽니다: 근거 약함 2/2");
     }
 
     #[test]
@@ -1923,11 +1924,17 @@ mod tests {
 
     /// 미장 하루(09:10 계획 + 09:30~16:00 매분)를 가짜 브로커로 돌린다. 종목 분봉은 09:00부터 80달러.
     fn run_us_day(budget_usd: u64, regime: Regime, midday: Option<Regime>, sell_failures: u32) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        run_us_day_graded(Some(3), budget_usd, regime, midday, sell_failures)
+    }
+
+    /// 판단 파일의 근거 등급을 정해 미장 하루를 돌린다(미장은 근거 약함 쉼이 기본으로 켜져 있다).
+    fn run_us_day_graded(grade: Option<u8>, budget_usd: u64, regime: Regime, midday: Option<Regime>, sell_failures: u32) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
         let dir = tempfile::tempdir().unwrap();
+        let judgment = |m, regime| Judgment { evidence_grade: grade, ..judgment(date(), m, regime) };
         for m in ["a", "b"] {
-            write_json_atomic(&dir.path().join(format!("judgments/{}/{m}.json", date())), &judgment(date(), m, regime)).unwrap();
+            write_json_atomic(&dir.path().join(format!("judgments/{}/{m}.json", date())), &judgment(m, regime)).unwrap();
             if let Some(vote) = midday {
-                write_json_atomic(&dir.path().join(format!("judgments/{}/midday/{m}.json", date())), &judgment(date(), m, vote)).unwrap();
+                write_json_atomic(&dir.path().join(format!("judgments/{}/midday/{m}.json", date())), &judgment(m, vote)).unwrap();
             }
         }
         let bars = |close: f64| (9 * 60..=16 * 60).map(|m| Bar { time: t(m / 60, m % 60), open: close, high: close, low: close, close, volume: 1 }).collect::<Vec<_>>();
@@ -1963,6 +1970,14 @@ mod tests {
         let fills: Vec<_> = broker.fills.lock().unwrap().iter().map(|f| (f.side, f.code.clone(), f.qty, f.time)).collect();
         assert_eq!(fills, [(Side::Buy, "TQQQ".to_string(), 12.into(), t(9, 36)), (Side::Sell, "TQQQ".to_string(), 12.into(), t(15, 45))], "진입 09:36(09:35 봉 완성 후), 전량 정리 15:45");
         assert!(dir.path().join(format!("bars/{}/index.json", date())).exists());
+    }
+
+    #[test]
+    fn us_day_rests_on_weak_evidence_by_default() {
+        let (dir, broker, _) = run_us_day_graded(None, 1_000, Regime::Up, None, 0);
+        assert!(broker.fills.lock().unwrap().is_empty());
+        let r: DayRecord = read_json(&dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap();
+        assert_eq!(r.plan.decision, Decision::Rest { reason: RestReason::WeakEvidence { weak: 2, total: 2 } });
     }
 
     #[test]
@@ -2727,6 +2742,20 @@ mod tests {
     }
 
     #[test]
+    fn weak_midday_vote_keeps_morning_plan() {
+        let mut day = Day::new();
+        day.settings.engines.paper.rest_on_weak_evidence = true;
+        for m in ["a", "b"] {
+            let p = day.dir.path().join(format!("judgments/{}/{m}.json", date()));
+            write_json_atomic(&p, &crate::judgment::Judgment { evidence_grade: Some(3), ..judgment(date(), m, Regime::Up) }).unwrap();
+        }
+        day.write_judgments("midday/", &["a", "b", "c"], Regime::Down);
+        day.run();
+        assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(15, 15))]);
+        assert_eq!(day.record().midday_outcome, Some(MiddayOutcome::KeptMorning { reason: "근거 약함 3/3".into(), vote: None }));
+    }
+
+    #[test]
     fn midday_keeps_morning_when_no_valid_judgments() {
         let day = Day::new();
         let late = crate::judgment::Judgment {
@@ -2865,6 +2894,7 @@ mod tests {
         assert!(ok(Some(ExitReason::Invalidated), &trade).is_ok());
         assert!(ok(None, &rest(RestReason::LowShare { share: 0.5 })).is_ok());
         assert!(ok(None, &rest(RestReason::NoJudgments)).is_ok());
+        assert!(ok(None, &rest(RestReason::WeakEvidence { weak: 2, total: 3 })).is_ok(), "근거 약함 쉼도 정오에 다시 판단");
         assert!(ok(Some(ExitReason::DailyLossLimit), &trade).is_err());
         assert!(ok(None, &rest(RestReason::NotTradingDay)).is_err());
         assert!(midday_eligible(None, &trade, StartupMode::ExitOnly, false, false, 0.0, 20_000.0).is_err());
