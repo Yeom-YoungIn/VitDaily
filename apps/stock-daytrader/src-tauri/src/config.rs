@@ -146,6 +146,9 @@ pub struct ContextSettings {
 pub struct EngineSettings {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rest_on_sideways: bool,
+    /// 이긴 장 유형 투표자의 과반이 근거 1등급(또는 등급 없음)이면 쉼. 키가 없으면 미장 켬, 국장 끔
+    #[serde(default)]
+    pub rest_on_weak_evidence: bool,
     pub enabled: bool,
     /// 0 = 거래 안 함. 시장 통화 단위(국장 원, 미장 달러)다.
     pub daily_budget_krw: u64,
@@ -171,8 +174,8 @@ impl Engines {
 impl Default for Engines {
     fn default() -> Self {
         Self {
-            paper: EngineSettings { rest_on_sideways: false, enabled: true, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk() },
-            live: EngineSettings { rest_on_sideways: false, enabled: false, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk() },
+            paper: EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: true, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk() },
+            live: EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: false, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk() },
         }
     }
 }
@@ -267,7 +270,7 @@ pub struct UsSettings {
 impl Default for UsSettings {
     fn default() -> Self {
         let s = |v: &str| v.to_string();
-        let off = EngineSettings { rest_on_sideways: false, enabled: false, daily_budget_krw: 0, mapping: us_mapping(), risk: default_risk() };
+        let off = EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: true, enabled: false, daily_budget_krw: 0, mapping: us_mapping(), risk: default_risk() };
         Self {
             engines: Engines { paper: off.clone(), live: off },
             // 진입 시작·무효화 종료는 국장의 개장 대비 간격(+5분, +60분)을 09:30 개장에 옮긴 값이다.
@@ -329,6 +332,14 @@ pub fn fractional_deadline() -> chrono::NaiveTime {
 impl Settings {
     pub fn rest_on_sideways(&self) -> bool {
         self.market == Market::Kr && self.mode == TradingMode::Paper && self.engines.paper.rest_on_sideways
+    }
+
+    /// 이 엔진(`market`·`mode`)의 근거 약함 쉼 설정
+    pub fn rest_on_weak_evidence(&self) -> bool {
+        match self.mode {
+            TradingMode::Paper => self.engines.paper.rest_on_weak_evidence,
+            TradingMode::Live => self.engines.live.rest_on_weak_evidence,
+        }
     }
 
     /// 그 시장의 시각과 엔진 목록을 선택한다. 종목과 위험 한도는 `for_engine`에서 선택한다.
@@ -552,6 +563,10 @@ pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
             // 최상위 risk도 없는 새 형식 파일에서 미장 섹션만 빠졌으면 기본값을 쓴다.
             let risk = risk.unwrap_or(serde_json::to_value(default_risk())?);
             fill_engines(us.get_mut("engines"), Some(mapping), Some(risk));
+            // 근거 약함 쉼은 미장 엔진에만 먼저 켠다. 국장은 serde 기본값(false)이다.
+            for e in us.get_mut("engines").and_then(|e| e.as_object_mut()).into_iter().flat_map(|e| e.values_mut()).filter_map(|e| e.as_object_mut()) {
+                e.entry("rest_on_weak_evidence").or_insert(json!(true));
+            }
         }
     }
     Ok(serde_json::from_value(v)?)
@@ -636,6 +651,27 @@ mod tests {
         v["us"] = serde_json::json!({ "times": 1 });
         std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
         assert!(load_settings(dir.path()).is_err(), "형식이 틀린 미장 설정은 기본값으로 덮지 않고 실패한다");
+    }
+
+    #[test]
+    fn weak_evidence_rest_defaults_on_for_us_engines_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        for engines in ["/engines", "/us/engines"] {
+            for e in ["paper", "live"] {
+                v.pointer_mut(&format!("{engines}/{e}")).unwrap().as_object_mut().unwrap().remove("rest_on_weak_evidence");
+            }
+        }
+        std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
+        let s = load_settings(dir.path()).unwrap();
+        let on = |e: &Engines| (e.paper.rest_on_weak_evidence, e.live.rest_on_weak_evidence);
+        assert_eq!((on(&s.engines), on(&s.us.engines)), ((false, false), (true, true)), "키 없는 설정 파일");
+        assert_eq!((on(&Settings::default().engines), on(&Settings::default().us.engines)), ((false, false), (true, true)));
+        assert!(s.for_engine(Market::Us, TradingMode::Live).rest_on_weak_evidence() && !Settings { mode: TradingMode::Live, ..s.for_engine(Market::Kr, TradingMode::Live) }.rest_on_weak_evidence());
+
+        v["us"]["engines"]["live"]["rest_on_weak_evidence"] = false.into();
+        std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
+        assert!(!load_settings(dir.path()).unwrap().us.engines.live.rest_on_weak_evidence, "미장에서 끈 값은 기본값으로 덮지 않는다");
     }
 
     #[test]

@@ -78,6 +78,21 @@ fn read_forecast<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Op
     Ok(Some(forecast))
 }
 
+// forecast 와 같이 잘못된 등급은 버리고 판단은 남긴다(등급 없음은 근거 약함으로 센다).
+fn read_evidence_grade<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    match raw.as_u64().filter(|g| (1..=4).contains(g)) {
+        Some(g) => Ok(Some(g as u8)),
+        None => {
+            log::warn!("evidence_grade omitted: invalid value {raw}");
+            Ok(None)
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Judgment {
     pub schema_version: u32,
@@ -88,6 +103,9 @@ pub struct Judgment {
     #[serde(default, deserialize_with = "read_forecast", skip_serializing_if = "Option::is_none")]
     pub forecast: Option<Forecast>,
     pub confidence: Option<f64>,
+    /// 근거 강도 등급(1~4). 1 = 결론을 받칠 관측이 없거나 대안과 우열이 없음
+    #[serde(default, deserialize_with = "read_evidence_grade", skip_serializing_if = "Option::is_none")]
+    pub evidence_grade: Option<u8>,
     pub reasons: Vec<String>,
     pub indicators: Indicators,
     pub events_today: Vec<String>,
@@ -234,6 +252,25 @@ mod tests {
         assert_eq!(judgments.len(), 1);
         assert_eq!(judgments[0].regime, Some(Regime::Up));
         assert!(judgments[0].forecast.is_none());
+    }
+
+    #[test]
+    fn evidence_grade_outside_range_is_dropped_but_keeps_judgment() {
+        let (root, d, date, dl) = setup();
+        let mut value: serde_json::Value = serde_json::from_str(&json("m", "ok", r#""up""#, "2026-12-02T08:31:12+09:00")).unwrap();
+        let grade = |value: &serde_json::Value| {
+            fs::write(d.join("m.json"), value.to_string()).unwrap();
+            let v = load_judgments(root.path(), date, dl);
+            assert_eq!(v.len(), 1, "등급 때문에 판단이 탈락함: {value}");
+            v[0].evidence_grade
+        };
+        assert_eq!(grade(&value), None, "등급 없는 기존 파일");
+        value["evidence_grade"] = 4.into();
+        assert_eq!(grade(&value), Some(4));
+        for bad in [serde_json::json!(5), serde_json::json!(0), serde_json::json!(-1), serde_json::json!("1")] {
+            value["evidence_grade"] = bad;
+            assert_eq!(grade(&value), None);
+        }
     }
 
     #[test]

@@ -240,6 +240,7 @@ pub(crate) mod tests {
             status: JudgmentStatus::Ok,
             regime: Some(regime),
             forecast: None,
+            evidence_grade: None,
             confidence: Some(0.7),
             reasons: vec![],
             indicators: Indicators {

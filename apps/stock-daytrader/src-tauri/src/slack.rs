@@ -87,7 +87,7 @@ pub fn sell_done_text(market: Market, label: &str, pnl: f64) -> String {
 }
 
 /// 국장은 원 단위 천 단위 쉼표, 미장은 센트까지. 부호는 반올림한 값으로 정한다.
-fn money(market: Market, v: f64, signed: bool) -> String {
+pub(crate) fn money(market: Market, v: f64, signed: bool) -> String {
     let (r, body) = match market {
         Market::Kr => {
             let r = v.round();
