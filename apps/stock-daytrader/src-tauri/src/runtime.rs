@@ -730,16 +730,21 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
         return rest(RestReason::Halted);
     }
     let month = format!("{:04}-{:02}", date.year(), date.month());
-    let value = match s.market {
-        Market::Us => journal::load_all(dir).and_then(|h| {
+    // 계좌에 직접 보유분이 섞인 미장·비트코인은 기준 금액 + 이번 달 일지 손익을 평가액으로 본다.
+    let base = match s.market {
+        Market::Us => Some(("미장", s.us.monthly_base_usd)),
+        Market::Btc => Some(("비트코인", s.btc.monthly_base)),
+        Market::BtcUs => Some(("비트코인 ETF", s.btc_us.monthly_base)),
+        Market::Kr => None,
+    };
+    let value = match (s.market, base) {
+        (_, Some((label, base))) => journal::load_all(dir).and_then(|h| {
             let days: Vec<_> = h.iter().map(|r| (r.date, crate::dashboard::day_pnl_krw(r))).collect();
-            us_month_value(s.us.monthly_base_usd, &days, &month)
+            us_month_value(label, base, &days, &month)
         }).map(Some),
         // 국장 토스는 계좌에 직접 보유분이 섞여 월 손실 한도를 보지 않는다(기획 결정).
-        Market::Kr if broker.mixed_account() => Ok(None),
-        Market::Kr => broker.account_value_krw().await.map(Some),
-        // 비트코인 엔진도 계좌에 직접 보유분이 섞여 월 손실 한도를 보지 않는다(일일 손실 한도·손절은 그대로).
-        Market::Btc | Market::BtcUs => Ok(None),
+        (Market::Kr, _) if broker.mixed_account() => Ok(None),
+        (_, None) => broker.account_value_krw().await.map(Some),
     };
     let value = match value {
         Ok(v) => v,
@@ -794,10 +799,10 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     (decision, true)
 }
 
-/// 미장 월 손실 판단용 평가액: 직접 넣은 기준 금액 + 이번 달 일지 손익. 계좌에 자동매매와 무관한 보유분이 있어 계좌 평가액을 쓰지 않는다.
-pub(crate) fn us_month_value(base_usd: f64, days: &[(NaiveDate, f64)], month: &str) -> anyhow::Result<f64> {
+/// 미장·비트코인 월 손실 판단용 평가액: 직접 넣은 기준 금액 + 이번 달 일지 손익. 계좌에 자동매매와 무관한 보유분이 있어 계좌 평가액을 쓰지 않는다.
+pub(crate) fn us_month_value(label: &str, base_usd: f64, days: &[(NaiveDate, f64)], month: &str) -> anyhow::Result<f64> {
     if base_usd.is_nan() || base_usd <= 0.0 {
-        anyhow::bail!("미장 월 손실 기준 금액이 설정되지 않았습니다. 설정에서 입력하세요");
+        anyhow::bail!("{label} 월 손실 기준 금액이 설정되지 않았습니다. 설정에서 입력하세요");
     }
     Ok(base_usd + days.iter().filter(|(d, _)| d.format("%Y-%m").to_string() == month).map(|(_, pnl)| pnl).sum::<f64>())
 }
@@ -2083,8 +2088,12 @@ mod tests {
         run_btc_day_after(regime, midday, None)
     }
 
-    /// `history`가 있으면 전날 KRW-BTC 분봉(분당 그 거래대금)을 남겨 두고 돌린다. 오늘 분봉 거래대금은 분당 1이다.
     fn run_btc_day_after(regime: Regime, midday: Option<Regime>, history: Option<u64>) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        run_btc_day_with(regime, midday, history, 10_000_000.0)
+    }
+
+    /// `history`가 있으면 전날 KRW-BTC 분봉(분당 그 거래대금)을 남겨 두고 돌린다. 오늘 분봉 거래대금은 분당 1이다.
+    fn run_btc_day_with(regime: Regime, midday: Option<Regime>, history: Option<u64>, monthly_base: f64) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
         let dir = tempfile::tempdir().unwrap();
         if let Some(v) = history {
             let day = (9 * 60..=15 * 60 + 30).map(|m| (t(m / 60, m % 60), Bar { time: t(m / 60, m % 60), open: 1e8, high: 1e8, low: 1e8, close: 1e8, volume: v })).collect();
@@ -2099,6 +2108,7 @@ mod tests {
         broker.amount_units = 1.0;
         let mut settings = Settings::default();
         settings.btc.engines.live.daily_budget_krw = 1_000_000;
+        settings.btc.monthly_base = monthly_base;
         settings.mode = TradingMode::Live;
         let settings = settings.for_engine(Market::Btc, TradingMode::Live);
         let mut ticks = vec![t(8, 50)];
@@ -2141,6 +2151,17 @@ mod tests {
     }
 
     #[test]
+    fn btc_rests_without_monthly_base_and_halts_on_monthly_loss() {
+        let (dir, broker, messages) = run_btc_day_with(Regime::Up, None, None, 0.0);
+        assert!(broker.fills.lock().unwrap().is_empty());
+        let r: DayRecord = read_json(&dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap();
+        assert_eq!(r.plan.decision, Decision::Rest { reason: RestReason::DataError }, "기준 금액이 없으면 쉰다");
+        assert!(messages.iter().any(|(_, m)| m.contains("비트코인 월 손실 기준 금액")), "{messages:?}");
+        let month = format!("{:04}-{:02}", date().year(), date().month());
+        assert!(monthly_halt(1_000_000.0, us_month_value("비트코인", 1_000_000.0, &[(date(), -90_000.0)], &month).unwrap(), &Settings::default().btc.engines.live.risk), "기준 + 이번 달 손익으로 8% 넘게 줄면 정지");
+    }
+
+    #[test]
     fn btc_low_volume_holds_entry_and_records_it() {
         let (dir, broker, _) = run_btc_day_after(Regime::Up, None, Some(1_000));
         assert!(broker.fills.lock().unwrap().is_empty(), "전날보다 거래대금이 적으면 사지 않는다");
@@ -2159,6 +2180,7 @@ mod tests {
         broker.regular_end = regular_end;
         let mut settings = Settings::default();
         settings.btc_us.engines.live.daily_budget_krw = 1_000;
+        settings.btc_us.monthly_base = 10_000.0;
         settings.mode = TradingMode::Live;
         let settings = settings.for_engine(Market::BtcUs, TradingMode::Live);
         let mut ticks = vec![t(9, 10)];
@@ -3279,8 +3301,8 @@ mod tests {
     fn us_month_value_adds_this_months_pnl_to_base() {
         let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
         let days = [(d(11, 28), -9.0), (d(12, 1), -3.0), (d(12, 2), 1.5)];
-        assert_eq!(us_month_value(100.0, &days, "2026-12").unwrap(), 98.5);
-        assert!(us_month_value(0.0, &days, "2026-12").is_err(), "기준 금액이 없으면 판단하지 않는다");
+        assert_eq!(us_month_value("미장", 100.0, &days, "2026-12").unwrap(), 98.5);
+        assert!(us_month_value("미장", 0.0, &days, "2026-12").is_err(), "기준 금액이 없으면 판단하지 않는다");
     }
 
     fn save_baseline(day: &Day, value_krw: f64, mode: crate::config::TradingMode) {

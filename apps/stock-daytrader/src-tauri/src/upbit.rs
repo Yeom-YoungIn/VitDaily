@@ -429,6 +429,85 @@ fn utc(s: &str) -> anyhow::Result<DateTime<FixedOffset>> {
     Ok(NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").with_context(|| format!("시각 {s:?}"))?.and_utc().fixed_offset())
 }
 
+/// 실제 업비트 계정으로 확인하는 테스트. 평소 `cargo test`에서는 빠진다. 이 기기 키체인의 업비트 키와 업비트 허용 IP가 필요하다.
+/// ① 주문 생성 테스트(돈 안 듦): `cargo test --lib upbit::live::order_check -- --ignored --nocapture`
+/// ② 실제 소액 매수·매도(약 6,000원, 수수료 약 6원): `UPBIT_LIVE_ORDER=yes cargo test --lib upbit::live::round_trip -- --ignored --nocapture`
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    fn client(dir: &std::path::Path) -> UpbitClient {
+        // 앱을 새로 켜기 전이면 vitdaily 키를 앱 시작 때와 같이 옮겨 둔다.
+        import_vitdaily_keys(&crate::kis::Keychain, &VitdailyKeychain).expect("vitdaily 키 옮기기");
+        let creds = load_credentials(&crate::kis::Keychain).expect("키체인 읽기").expect("키체인에 업비트 키가 없습니다(설정 > API 키)");
+        UpbitClient::new(Some(creds), Market::Btc, dir.to_path_buf()).unwrap()
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+    }
+
+    #[test]
+    #[ignore = "실제 업비트 키로 주문 생성 테스트 API를 부른다"]
+    fn order_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = client(dir.path());
+        block_on(async {
+            c.check_connection().await.expect("계좌 조회(자산조회 권한·허용 IP)");
+            let chance = c.call(Method::GET, "/v1/orders/chance", &[("market", BTC_MARKET.to_string())], None).await.expect("주문 가능 정보(주문조회 권한)");
+            let (fee, krw, btc, min_total) = (num(&chance, "bid_fee").unwrap(), num(&chance["bid_account"], "balance").unwrap(), num(&chance["ask_account"], "balance").unwrap(), num(&chance["market"]["bid"], "min_total").unwrap());
+            println!("수수료 {fee}, 원화 {krw:.0}원, BTC {btc}, 최소 주문 {min_total:.0}원");
+            let price = c.ticker().await.expect("현재가");
+            let buy = [("market", BTC_MARKET.to_string()), ("ord_type", "price".to_string()), ("price", format!("{}", min_total.ceil() as u64)), ("side", "bid".to_string())];
+            // 잔고 부족(insufficient_funds_bid)은 서명·권한 검증을 통과한 뒤에 나오는 거부다.
+            match c.call(Method::POST, "/v1/orders/test", &[], Some(&buy)).await {
+                Ok(v) => println!("매수 테스트 통과: state={} uuid={}", v["state"], v["uuid"]),
+                Err(e) => println!("매수 테스트 거부: {e:#}"),
+            }
+            let volume = format!("{:.8}", (min_total * 1.02 / price * 1e8).ceil() / 1e8);
+            let sell = [("market", BTC_MARKET.to_string()), ("ord_type", "market".to_string()), ("side", "ask".to_string()), ("volume", volume.clone())];
+            match c.call(Method::POST, "/v1/orders/test", &[], Some(&sell)).await {
+                Ok(v) => println!("매도 테스트 통과({volume} BTC): state={}", v["state"]),
+                Err(e) => println!("매도 테스트 거부({volume} BTC, 계좌 BTC {btc}): {e:#}"),
+            }
+        });
+    }
+
+    async fn wait_done(c: &UpbitClient, id: &str) -> Quantity {
+        for _ in 0..20 {
+            if let Some(q) = c.terminal_fill(id).await {
+                return q;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("주문 {id}이 10초 안에 끝나지 않았습니다. 업비트 앱에서 확인하세요");
+    }
+
+    #[test]
+    #[ignore = "실제 업비트 계좌에 소액 매수·매도 주문을 낸다"]
+    fn round_trip() {
+        assert_eq!(std::env::var("UPBIT_LIVE_ORDER").as_deref(), Ok("yes"), "실제 주문을 내려면 UPBIT_LIVE_ORDER=yes 를 붙여 실행한다");
+        let dir = tempfile::tempdir().unwrap();
+        let c = client(dir.path());
+        block_on(async {
+            let buy = c.amount_buy(BTC_MARKET, 6_000, NaiveTime::MIN).await.expect("매수 주문");
+            let bought = wait_done(&c, &buy).await;
+            let fills = c.today_fills().await.expect("체결 조회");
+            println!("매수 {buy}: 체결 {bought} BTC, 장부 체결 {fills:?}");
+            assert_eq!(fills.iter().filter(|f| f.side == Side::Buy).map(|f| f.qty).fold(Quantity::default(), |a, b| a + b), bought, "장부 체결 = 주문 체결");
+            let sell = c.fractional_sell(BTC_MARKET, bought).await.expect("매도 주문");
+            let sold = wait_done(&c, &sell).await;
+            let fills = c.today_fills().await.expect("체결 조회");
+            println!("매도 {sell}: 체결 {sold} BTC, 장부 체결 {fills:?}");
+            assert_eq!(sold, bought, "산 만큼 팔았다");
+            let ledger: Ledger = crate::storage::read_json(&dir.path().join(LEDGER_FILE)).unwrap().unwrap();
+            assert!(ledger.lots.is_empty(), "장부 보유가 0이다: {:?}", ledger.lots);
+            let (buy_amt, sell_amt): (f64, f64) = (fills.iter().filter(|f| f.side == Side::Buy).map(|f| f.price * f.qty.shares()).sum(), fills.iter().filter(|f| f.side == Side::Sell).map(|f| f.price * f.qty.shares()).sum());
+            println!("매수 {buy_amt:.0}원 → 매도 {sell_amt:.0}원 (수수료 제외 차이 {:.0}원)", sell_amt - buy_amt);
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

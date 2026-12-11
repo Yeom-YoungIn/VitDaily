@@ -532,6 +532,9 @@ fn save_settings_at(dir: &Path, mut settings: Settings, kr_live_running: bool) -
         if !(b.regime_threshold_pct > 0.0 && v.lookback_days > 0 && v.window_min > 0 && v.min_ratio.is_finite() && v.min_ratio >= 0.0) {
             return Err(format!("{label} 장 유형 기준폭·거래량 조건은 0보다 커야 합니다"));
         }
+        if !(b.monthly_base.is_finite() && b.monthly_base >= 0.0) {
+            return Err(format!("{label} 월 손실 기준 금액은 0 이상이어야 합니다"));
+        }
     }
     settings.us.fractional_close().map_err(|e| e.to_string())?;
     if !(0.0..100.0).contains(&settings.us.fractional_buffer_pct) || !settings.us.fractional_min_usd.is_finite() || settings.us.fractional_min_usd <= 0.0 {
@@ -631,9 +634,16 @@ fn save_keeping_enabled(dir: &Path, mut settings: Settings, kr_live_running: boo
     if order(&cur) != order(&settings) && (cur.engines.live.enabled || kr_live_running) {
         anyhow::bail!("국장 실전 엔진을 끈 뒤 매수 주문 방식·지정가 여유를 바꾸세요");
     }
-    // 미장 월 평가액은 기준 금액 + 이번 달 손익이라, 기준 금액을 바꾸면 월 기준도 그 시점으로 다시 잡는다.
-    if cur.us.monthly_base_usd != settings.us.monthly_base_usd {
-        let edir = crate::storage::engine_dir_in(dir, Market::Us, TradingMode::Live);
+    // 미장·비트코인 월 평가액은 기준 금액 + 이번 달 손익이라, 기준 금액을 바꾸면 월 기준도 그 시점으로 다시 잡는다.
+    for (market, before, after) in [
+        (Market::Us, cur.us.monthly_base_usd, settings.us.monthly_base_usd),
+        (Market::Btc, cur.btc.monthly_base, settings.btc.monthly_base),
+        (Market::BtcUs, cur.btc_us.monthly_base, settings.btc_us.monthly_base),
+    ] {
+        if before == after {
+            continue;
+        }
+        let edir = crate::storage::engine_dir_in(dir, market, TradingMode::Live);
         let mut st = config::load_state(&edir)?;
         if st.monthly_baseline.take().is_some() {
             config::save_state(&edir, &st)?;

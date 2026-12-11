@@ -62,7 +62,7 @@ let settings: Settings = {
       judge_deadline: "08:45", plan: "08:50", entry_start: "09:05", invalidation_until: "15:15",
       force_close: "15:15", day_close: "15:30", midday_context: "12:00", midday_deadline: "12:45", midday_plan: "12:50",
     },
-    regime_threshold_pct: 1, rest_regimes: ["down", "sideways"], volume: { ...btcVolume },
+    regime_threshold_pct: 1, rest_regimes: ["down", "sideways"], volume: { ...btcVolume }, monthly_base: 3_000_000,
   },
   btc_us: {
     engines: { paper: btcEngine(false, 0, btcUsMapping), live: btcEngine(false, 0, btcUsMapping) },
@@ -70,7 +70,7 @@ let settings: Settings = {
       judge_deadline: "09:05", plan: "09:10", entry_start: "09:35", invalidation_until: "15:45",
       force_close: "15:45", day_close: "16:00", midday_context: "10:40", midday_deadline: "11:25", midday_plan: "11:30",
     },
-    regime_threshold_pct: 1, rest_regimes: ["sideways"], volume: { ...btcVolume },
+    regime_threshold_pct: 1, rest_regimes: ["sideways"], volume: { ...btcVolume }, monthly_base: 0,
   },
 };
 /** 예시 환율(브라우저 예시 화면 전용) */

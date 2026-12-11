@@ -669,6 +669,11 @@ function BtcFields({ settings, market, onChange }: { settings: Settings; market:
         onChange={(event) => setVolume({ min_ratio: Number(event.target.value) })} />
       <small>직전 {btc.volume.window_min}분 거래량이 최근 {btc.volume.lookback_days}개 기록일 같은 구간 중앙값의 이 배수보다 적으면 새로 사지 않습니다.</small>
     </label>
+    <label>{marketLabel[market]} 월 손실 기준 금액 ({currency[market]})
+      <input className="field" type="number" min="0" step="any" required value={btc.monthly_base}
+        onChange={(event) => set({ monthly_base: Number(event.target.value) })} />
+      <small>이번 달 자동매매 손익이 이 금액의 월 누적 손실 한도(%)에 닿으면 정지합니다. 0이면 거래하지 않습니다.</small>
+    </label>
     <label>거래량 비교 기록일 수
       <input className="field" type="number" min="1" step="1" required value={btc.volume.lookback_days}
         onChange={(event) => setVolume({ lookback_days: Number(event.target.value) })} />

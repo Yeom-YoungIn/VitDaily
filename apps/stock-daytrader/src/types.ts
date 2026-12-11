@@ -168,6 +168,8 @@ export interface BtcSettings {
   regime_threshold_pct: number;
   rest_regimes: Regime[];
   volume: { lookback_days: number; window_min: number; min_ratio: number };
+  /** 월 손실 한도 기준 금액(업비트 원, ETF 달러). 0이면 거래하지 않는다 */
+  monthly_base: number;
 }
 export interface Mapping { up: Instrument; down: Instrument; sideways: Instrument }
 export interface EngineSettings { enabled: boolean; rest_on_sideways?: boolean; rest_on_weak_evidence: boolean; daily_budget_krw: number; mapping: Mapping; risk: RiskSettings }

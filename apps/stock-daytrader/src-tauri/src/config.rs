@@ -165,6 +165,9 @@ pub struct BtcSettings {
     /// 이 장 유형으로 판단되면 거래하지 않는다(업비트는 인버스가 없어 하락도 쉰다).
     pub rest_regimes: Vec<crate::judgment::Regime>,
     pub volume: VolumeGate,
+    /// 월 손실 한도 기준 금액(업비트 원, ETF 달러). 계좌에 직접 보유분이 섞여 계좌 평가액 대신 이 값 + 이번 달 일지 손익을 본다. 0이면 거래하지 않는다.
+    #[serde(default)]
+    pub monthly_base: f64,
 }
 
 impl BtcSettings {
@@ -178,6 +181,7 @@ impl BtcSettings {
             regime_threshold_pct: 1.0,
             rest_regimes: vec![crate::judgment::Regime::Down, crate::judgment::Regime::Sideways],
             volume: VolumeGate { lookback_days: 20, window_min: 60, min_ratio: 0.7 },
+            monthly_base: 0.0,
         }
     }
 
@@ -191,6 +195,7 @@ impl BtcSettings {
             regime_threshold_pct: 1.0,
             rest_regimes: vec![crate::judgment::Regime::Sideways],
             volume: VolumeGate { lookback_days: 20, window_min: 60, min_ratio: 0.7 },
+            monthly_base: 0.0,
         }
     }
 }
