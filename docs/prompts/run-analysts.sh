@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 미장 애널리스트를 모델별 Orca 에이전트로 띄우고, 뒤에서 감시하다 끝나면 탭을 닫는다.
-# 사용: run-us-analysts.sh morning|midday|retro  (DRY_RUN=1 이면 명령만 출력, 감시는 하지 않음)
+# 애널리스트·회고를 모델별 Orca 에이전트로 띄우고, 뒤에서 감시하다 끝나면 탭을 닫는다.
+# 사용: run-analysts.sh kr|us morning|midday|retro  (DRY_RUN=1 이면 명령만 출력, 감시는 하지 않음)
 set -euo pipefail
 
 dir=$(cd "$(dirname "$0")" && pwd)
@@ -13,7 +13,7 @@ close_tab() { orca terminal close --terminal "$1" --tab >/dev/null 2>&1 || true;
 supervise() {
   local own=$1; shift
   local pending=("$@") next terms agents pane state h
-  local deadline=$(( $(date +%s) + ${US_ANALYST_TIMEOUT_MIN:-30} * 60 ))
+  local deadline=$(( $(date +%s) + ${ANALYST_TIMEOUT_MIN:-30} * 60 ))
   while [ ${#pending[@]} -gt 0 ] && [ "$(date +%s)" -lt "$deadline" ]; do
     sleep 15
     terms=$(orca terminal list --json 2>/dev/null) || continue
@@ -40,13 +40,25 @@ supervise() {
 
 if [ "${1:-}" = supervise ]; then shift; supervise "$@"; exit 0; fi
 
-slot=${1:?사용: run-us-analysts.sh morning|midday|retro}
+usage="사용: run-analysts.sh kr|us morning|midday|retro"
+market=${1:?$usage}
+slot=${2:?$usage}
+retro_prompt="$repo/docs/stock-daytrader/retro-agent-prompt.md"
+market_line="" extra=""
 
-# MODEL_ID  에이전트  모델  추론강도 — 모델 추가·제거는 여기서만 한다
-case $slot in
-  morning|midday)
-    prompt_file="$dir/us-$slot-analyst.md"
-    extra=""
+# MODEL_ID  에이전트  모델  추론강도 — 모델 추가·제거는 여기서만 한다. MODEL_ID는 적중률 집계 키라 바꾸지 않는다.
+case "$market/$slot" in
+  kr/morning)
+    prompt_file="$dir/morning-analyst.md"
+    models='
+Claude-Opus-5.5-High    claude  claude-opus-5-5    high
+Claude-Sonnet-5.5-High  claude  claude-sonnet-5-5  high
+Codex-Astra-6.2-High    codex   gpt-6.2-astra      high
+Codex-Sol-6.2-High      codex   gpt-6.2-sol        high
+Codex-Sol-6.2-MAX       codex   gpt-6.2-sol        max
+' ;;
+  kr/midday|us/morning|us/midday)
+    if [ "$market" = kr ]; then prompt_file="$dir/midday-analyst.md"; else prompt_file="$dir/us-$slot-analyst.md"; fi
     models='
 claude-opus-5-5-high    claude  claude-opus-5-5    high
 claude-sonnet-5-5-high  claude  claude-sonnet-5-5  high
@@ -54,27 +66,31 @@ codex-astra-6.2-high    codex   gpt-6.2-astra      high
 codex-sol-6.2-high      codex   gpt-6.2-sol        high
 codex-sol-6.2-max       codex   gpt-6.2-sol        max
 ' ;;
-  retro)
-    prompt_file="$repo/docs/stock-daytrader/retro-agent-prompt.md"
-    extra=" 문서의 MODEL_ID와 MARKET은 위 값으로 바꿔 쓴다."
+  kr/retro|us/retro)
+    prompt_file=$retro_prompt
+    if [ "$market" = kr ]; then
+      extra=" 문서의 MODEL_ID는 위 값으로 바꿔 쓴다."
+    else
+      market_line=$'\nMARKET: us'
+      extra=" 문서의 MODEL_ID와 MARKET은 위 값으로 바꿔 쓴다."
+    fi
     models='
 claude-opus-5-5-medium  claude  claude-opus-5-5    medium
 codex-sol-6.2-high      codex   gpt-6.2-sol        high
 ' ;;
-  *) echo "알 수 없는 시간대: $slot" >&2; exit 1 ;;
+  *) echo "알 수 없는 시장/시간대: $market/$slot ($usage)" >&2; exit 1 ;;
 esac
 [ -f "$prompt_file" ] || { echo "프롬프트 없음: $prompt_file" >&2; exit 1; }
 
 failed=() handles=()
 while read -r id agent model effort; do
   [ -n "$id" ] || continue
-  prompt="MODEL_ID: $id${extra:+
-MARKET: us}
+  prompt="MODEL_ID: $id$market_line
 
 $prompt_file 를 처음부터 끝까지 읽고 그 지시를 그대로 따른다.$extra"
   cmd=(orca agent launch --agent "$agent" --model "$model" --effort "$effort"
        --surface terminal --worktree "path:$repo" --prompt "$prompt" --json)
-  if [ -n "${DRY_RUN:-}" ]; then echo "${cmd[*]}"; echo "실행: $id"; continue; fi
+  if [ -n "${DRY_RUN:-}" ]; then printf '%s\n' "$prompt" "---"; echo "실행: $id"; continue; fi
   if out=$("${cmd[@]}"); then
     echo "실행: $id"
     h=$(jq -r '.result.outcome.handle // empty' <<<"$out")
@@ -86,7 +102,7 @@ $prompt_file 를 처음부터 끝까지 읽고 그 지시를 그대로 따른다
 done <<<"$models"
 
 if [ -z "${DRY_RUN:-}" ]; then
-  log="${TMPDIR:-/tmp}/run-us-analysts-$slot.log"
+  log="${TMPDIR:-/tmp}/run-analysts-$market-$slot.log"
   # 오케스트레이터 턴이 끝난 뒤에도 돌도록 분리해서 띄운다
   nohup "$0" supervise "${ORCA_TERMINAL_HANDLE:-}" ${handles[@]+"${handles[@]}"} >"$log" 2>&1 </dev/null &
   echo "감시 시작: 에이전트 ${#handles[@]}개, 로그 $log"

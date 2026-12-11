@@ -96,20 +96,21 @@ cd src-tauri && cargo test
 
 ## Orca 자동화 등록
 
-모델마다 자동화를 하나씩 만든다.
+국장·미장 모두 시간대(오전·정오·회고)마다 오케스트레이터 자동화를 하나씩만 둔다. 각 자동화는 `docs/prompts/run-analysts.sh <kr|us> <morning|midday|retro>`를 실행해 모델별 에이전트를 `orca agent launch`로 띄운다. 모델 목록과 `MODEL_ID`는 스크립트 안, 프롬프트는 `docs/prompts/`(회고는 `docs/stock-daytrader/retro-agent-prompt.md`) 한 곳에서 고친다. 띄운 에이전트는 웹 검색 권한이 필요하다.
 
-- 프롬프트: `orca/judgment-prompt.md`의 `---` 아래 본문. 첫 줄 `MODEL_ID`만 모델별로 바꾼다.
-- 일정: 평일 08:20. 판단 마감은 08:45이고, 늦게 쓴 파일은 앱이 무시한다. 앱은 08:50에 판단을 모아 계획을 알린다.
-- 워크스페이스는 새로운 실행, 세션은 새로 시작, 웹 검색 권한이 필요하다.
-- 출력은 `judgments/<오늘>/<MODEL_ID>.json`.
+- 스크립트는 띄운 뒤 뒤에서 감시한다: Codex 훅 확인 화면은 "신뢰하지 않고 계속"으로 넘기고, 끝난 에이전트 탭과 오케스트레이터 탭을 닫는다. `ANALYST_TIMEOUT_MIN`(기본 30분)이 지나면 남은 탭도 닫는다. 로그는 `$TMPDIR/run-analysts-<시장>-<시간대>.log`.
+- 자동화 프롬프트 예: "`<저장소>/docs/prompts/run-analysts.sh kr morning`을 실행하고, 출력의 실행·실패 모델 목록만 한 줄로 보고한다."
+
+국장 오전:
+
+- 프롬프트: `docs/prompts/morning-analyst.md`
+- 일정: 평일 08:00 (Sol MAX가 마감에 맞추도록 모든 모델을 이때 띄운다). 판단 마감은 08:45이고, 늦게 쓴 파일은 앱이 무시한다. 앱은 08:50에 판단을 모아 계획을 알린다.
+- 출력은 `judgments/<오늘>/<MODEL_ID>.json`. 국장 회고는 평일 16:00.
 
 ## 정오 재판단 자동화 등록
 
-오전 자동화와 별도로, 모델마다 하나씩 더 만든다.
-
-- 프롬프트: `orca/midday-prompt.md`의 `---` 아래 본문. 첫 줄 `MODEL_ID`는 오전 자동화와 같은 값으로 둔다.
-- 일정: 평일 12:20. 앱은 12:00에 `context/midday.json`을 쓰고, 12:45까지 작성된 `judgments/<오늘>/midday/<MODEL_ID>.json`만 12:50에 모아 오후 계획을 정한다. 앱 로그에 `정오 판단 수집: N개 [...]` 줄이 뜬다.
-- 워크스페이스는 새로운 실행, 세션은 새로 시작, 웹 검색 권한이 필요하다.
+- 프롬프트: `docs/prompts/midday-analyst.md`
+- 일정: 평일 12:10. 앱은 12:00에 `context/midday.json`을 쓰고, 12:45까지 작성된 `judgments/<오늘>/midday/<MODEL_ID>.json`만 12:50에 모아 오후 계획을 정한다. 앱 로그에 `정오 판단 수집: N개 [...]` 줄이 뜬다.
 - 유효한 정오 판단이 없거나 오전과 같은 장 유형이면 오전 계획을 유지한다. 사용자 중지·월 손실 정지·일일 손실 한도·늦은 시작인 날은 재계획하지 않는다.
 - 오전이 쉼이었던 날은 사유가 판단 없음(`NoJudgments`)·득표 부족(`LowShare`)일 때만 정오 재판단을 한다. 휴장(`NotTradingDay`)·투입금 미설정(`NoBudget`)·데이터 오류(`DataError`)·월 손실 정지(`Halted`)·사용자 중지(`StoppedByUser`)·늦은 시작(`StartedLate`)이면 건너뛴다.
 - 12:00에는 재계획할 수 있는 엔진이 `context/midday.json`을 쓴다. 둘 다 작성할 수 있으면 실전이 우선이다.
@@ -117,10 +118,7 @@ cd src-tauri && cargo test
 
 ## 미장 Orca 자동화 등록
 
-오전·정오·회고(16:30 ET)에 자동화를 하나씩만 둔다. 각 자동화는 `docs/prompts/run-us-analysts.sh morning|midday|retro`를 실행해 모델별 애널리스트 에이전트를 `orca agent launch`로 띄운다. 모델 목록은 스크립트 안, 프롬프트는 `docs/prompts/us-morning-analyst.md`·`us-midday-analyst.md`·`docs/stock-daytrader/retro-agent-prompt.md` 한 곳에서 고친다. 띄운 에이전트는 웹 검색 권한이 필요하다.
-
-- 스크립트는 띄운 뒤 뒤에서 감시한다: Codex 훅 확인 화면은 "신뢰하지 않고 계속"으로 넘기고, 끝난 에이전트 탭과 오케스트레이터 탭을 닫는다. `US_ANALYST_TIMEOUT_MIN`(기본 30분)이 지나면 남은 탭도 닫는다. 로그는 `$TMPDIR/run-us-analysts-<시간대>.log`.
-- 자동화 프롬프트 예: "`<저장소>/docs/prompts/run-us-analysts.sh morning`을 실행하고, 출력의 실행·실패 모델 목록만 한 줄로 보고한다."
+위 "Orca 자동화 등록"과 같은 방식으로 `run-analysts.sh us <morning|midday|retro>`를 오전·정오·회고(16:30 ET)에 실행한다.
 
 Orca 일정은 한국 시간으로 넣는다. **미국 서머타임이 바뀌는 날(3월 둘째 일요일, 11월 첫째 일요일)마다 등록 시각을 바꿔야 한다.** 앱은 미국 동부 시각으로 동작하므로 앱 설정은 바꿀 필요 없다.
 
