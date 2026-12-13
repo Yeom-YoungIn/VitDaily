@@ -54,6 +54,7 @@ case "$market/$slot" in
 Claude-Opus-5.5-High    claude  claude-opus-5-5    high
 Claude-Sonnet-5.5-High  claude  claude-sonnet-5-5  high
 Codex-Astra-6.2-High    codex   gpt-6.2-astra      high
+Codex-Astra-6.3-High    codex   gpt-6.3-astra      high
 Codex-Sol-6.2-High      codex   gpt-6.2-sol        high
 Codex-Sol-6.2-MAX       codex   gpt-6.2-sol        max
 ' ;;
@@ -63,6 +64,7 @@ Codex-Sol-6.2-MAX       codex   gpt-6.2-sol        max
 claude-opus-5-5-high    claude  claude-opus-5-5    high
 claude-sonnet-5-5-high  claude  claude-sonnet-5-5  high
 codex-astra-6.2-high    codex   gpt-6.2-astra      high
+codex-astra-6.3-high    codex   gpt-6.3-astra      high
 codex-sol-6.2-high      codex   gpt-6.2-sol        high
 codex-sol-6.2-max       codex   gpt-6.2-sol        max
 ' ;;
@@ -78,12 +80,13 @@ codex-sol-6.2-max       codex   gpt-6.2-sol        max
 claude-opus-5-5-medium  claude  claude-opus-5-5    medium
 codex-sol-6.2-high      codex   gpt-6.2-sol        high
 ' ;;
-  # 비트코인은 모델 하나로 판단한다(업비트 btc, 토스 ETF btcus).
+  # 비트코인(업비트 btc, 토스 ETF btcus)
   btc/morning|btc/midday|btcus/morning|btcus/midday)
     prompt_file="$dir/btc-$slot-analyst.md"
     market_line=$'\nMARKET: '"$market"
     extra=" 문서의 MODEL_ID와 MARKET은 위 값으로 바꿔 쓴다."
     models='
+codex-astra-6.3-high    codex   gpt-6.3-astra      high
 codex-sol-6.2-high      codex   gpt-6.2-sol        high
 ' ;;
   *) echo "알 수 없는 시장/시간대: $market/$slot ($usage)" >&2; exit 1 ;;

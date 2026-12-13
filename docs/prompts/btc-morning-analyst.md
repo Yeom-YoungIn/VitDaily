@@ -69,7 +69,7 @@
 {
   "schema_version": 1,
   "date": "2026-12-11",
-  "model_id": "codex-sol-6.2-high",
+  "model_id": "MODEL_ID",
   "status": "ok",
   "regime": "up",
   "confidence": 0.55,
