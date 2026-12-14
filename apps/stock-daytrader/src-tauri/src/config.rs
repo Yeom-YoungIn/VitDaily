@@ -51,9 +51,9 @@ pub enum OrderKind {
 impl Market {
     pub const ALL: [Market; 4] = [Market::Kr, Market::Us, Market::Btc, Market::BtcUs];
 
-    /// 그 시장에 있는 엔진인지. 모의투자는 국장(KIS)에만 있다.
+    /// 그 시장에 있는 엔진인지. 모의투자는 국장(KIS)과 업비트 비트코인(가상 체결)에만 있다.
     pub fn has_engine(self, mode: TradingMode) -> bool {
-        self == Market::Kr || mode == TradingMode::Live
+        matches!(self, Market::Kr | Market::Btc) || mode == TradingMode::Live
     }
 
     /// 시각·거래일·통화 기준(한국은 국장, 미국은 미장과 같다)
@@ -141,7 +141,14 @@ pub struct RiskSettings {
     /// 정오 재계획 뒤에도 그 시점 지수를 기준으로 판단 틀림을 계속 본다. 끄면 재계획 뒤에는 보지 않는다.
     #[serde(default)]
     pub invalidation_rebase: bool,
+    #[serde(default = "default_shadow_hold_minutes")]
+    pub shadow_hold_minutes: u32,
+    #[serde(default = "default_shadow_min_gap")]
+    pub shadow_min_gap: f64,
 }
+
+fn default_shadow_hold_minutes() -> u32 { 45 }
+fn default_shadow_min_gap() -> f64 { 0.05 }
 
 fn default_one() -> u32 {
     1
@@ -168,6 +175,20 @@ pub struct BtcSettings {
     /// 월 손실 한도 기준 금액(업비트 원, ETF 달러). 계좌에 직접 보유분이 섞여 계좌 평가액 대신 이 값 + 이번 달 일지 손익을 본다. 0이면 거래하지 않는다.
     #[serde(default)]
     pub monthly_base: f64,
+}
+
+/// 비트코인 모의 엔진의 가상 계좌. 시작 원화는 장부 파일이 없을 때만 쓴다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BtcPaper {
+    pub cash_krw: f64,
+    /// 업비트 KRW 마켓 수수료율
+    pub fee_rate: f64,
+}
+
+impl Default for BtcPaper {
+    fn default() -> Self {
+        Self { cash_krw: 1_000_000.0, fee_rate: 0.0005 }
+    }
 }
 
 impl BtcSettings {
@@ -330,9 +351,15 @@ pub struct Settings {
     /// 국장 실전 엔진 증권사. 엔진이 꺼져 있을 때만 바꿀 수 있다.
     #[serde(default)]
     pub kr_live_broker: BrokerKind,
+    /// 비트코인 모의 엔진의 가상 계좌
+    #[serde(default)]
+    pub btc_paper: BtcPaper,
     /// 국장 실전 매수 주문 방식. 엔진이 꺼져 있을 때만 바꿀 수 있다.
     #[serde(default)]
     pub kr_live_order: OrderKind,
+    /// 국내 실전 정오 재계획으로 시작한 횡보 전략의 최대 보유 시간.
+    #[serde(default = "default_kr_afternoon_hold")]
+    pub kr_afternoon_hold_minutes: std::num::NonZeroU32,
     /// 지정가 매수 여유(%). 일반 종목
     #[serde(default = "default_kr_limit_offset_pct")]
     pub kr_limit_offset_pct: f64,
@@ -534,6 +561,10 @@ fn default_kis_rate_limit_backoff_ms() -> u64 {
     1500
 }
 
+fn default_kr_afternoon_hold() -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::new(45).unwrap()
+}
+
 fn default_kr_limit_offset_pct() -> f64 {
     0.3
 }
@@ -581,6 +612,8 @@ fn default_risk() -> RiskSettings {
         buy_retry_cooldown_min: default_buy_retry_cooldown_min(),
         invalidation_confirm_bars: default_one(),
         invalidation_rebase: false,
+        shadow_hold_minutes: default_shadow_hold_minutes(),
+        shadow_min_gap: default_shadow_min_gap(),
     }
 }
 
@@ -626,7 +659,9 @@ impl Default for Settings {
             backfill_pages_per_tick: default_backfill_pages_per_tick(),
             us: UsSettings::default(),
             kr_live_broker: BrokerKind::Kis,
+            btc_paper: BtcPaper::default(),
             kr_live_order: OrderKind::Market,
+            kr_afternoon_hold_minutes: default_kr_afternoon_hold(),
             kr_limit_offset_pct: default_kr_limit_offset_pct(),
             kr_limit_offset_leverage_pct: default_kr_limit_offset_leverage_pct(),
             market: Market::Kr,
@@ -734,6 +769,12 @@ pub fn save_state(dir: &Path, s: &RuntimeState) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paper_engines_exist_for_kr_and_upbit_btc_only() {
+        assert!(Market::Btc.has_engine(TradingMode::Paper) && Market::Kr.has_engine(TradingMode::Paper));
+        assert!(!Market::BtcUs.has_engine(TradingMode::Paper) && !Market::Us.has_engine(TradingMode::Paper));
+    }
 
     #[test]
     fn kr_limit_price_rounds_up_to_tick() {

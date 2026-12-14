@@ -4,6 +4,7 @@ pub mod broker;
 pub mod quantity;
 pub mod clock;
 pub mod commands;
+pub mod comparison;
 pub mod config;
 pub mod context;
 pub mod dashboard;
@@ -15,6 +16,7 @@ pub mod kis;
 pub mod toss;
 pub mod upbit;
 pub mod migrate;
+pub mod paper_upbit;
 pub mod retro;
 pub mod risk;
 pub mod runtime;
@@ -79,6 +81,7 @@ pub fn run() {
             commands::get_trades,
             commands::get_retro,
             commands::get_accuracy,
+            commands::get_comparison,
             commands::get_holdings,
             commands::get_system_log,
             commands::stop_today,

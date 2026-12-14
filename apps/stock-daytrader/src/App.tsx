@@ -17,7 +17,7 @@ import Accuracy from "./pages/Accuracy";
 import Retro from "./pages/Retro";
 import SystemLog from "./pages/SystemLog";
 import Trades from "./pages/Trades";
-import { isBtc, isUsZone, MarketContext, marketFormat, marketLabel } from "./market";
+import { hasPaper, isBtc, isUsZone, MarketContext, marketFormat, marketLabel } from "./market";
 import type { DashboardView, EngineInfo, Market, Mode } from "./types";
 
 const modeStorageKey = "autotrade.view-mode";
@@ -73,7 +73,7 @@ export default function App() {
   const [chosenMode, setMode] = useState<Mode>(initialMode);
   const [market, setMarket] = useState<Market>(initialMarket);
   // 모의투자는 국장에만 있다.
-  const mode: Mode = market === "Kr" ? chosenMode : "Live";
+  const mode: Mode = hasPaper(market) ? chosenMode : "Live";
   const [btcMarket, setBtcMarket] = useState<Market>(() => isBtc(market) ? market : "Btc");
   const viewKey = `${market}/${mode}`;
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -189,7 +189,7 @@ export default function App() {
         <MobileHeader page={page} onPage={setPage} />
         <MarketTabs market={market} btc={btcMarket} onMarket={chooseMarket} />
         <Header
-          page={page} mode={mode} showModes={market === "Kr"}
+          page={page} mode={mode} showModes={hasPaper(market)}
           tabs={isBtc(market) ? <BtcEngineTabs market={market} onMarket={chooseMarket} /> : undefined}
           onMode={(next) => {
             if (next === mode) return;
@@ -219,7 +219,7 @@ export default function App() {
           {dashboard?.halted && <div className="notice halt-banner" role="alert">
             <span>월 손실 한도에 도달해 자동 거래가 중지됐습니다.</span><Button disabled={busy} onClick={() => begin("unhalt")}>정지 해제</Button>
           </div>}
-          <Dashboard key={viewKey} market={market} dashboard={dashboard} error={view?.error ?? null} refreshAction={
+          <Dashboard key={viewKey} market={market} mode={mode} dashboard={dashboard} error={view?.error ?? null} refreshAction={
             <RefreshControl seconds={refreshSeconds} onSeconds={setRefreshSeconds} loading={dashboardLoading}
               onRefresh={() => setDashboardTick((value) => value + 1)} />
           } />

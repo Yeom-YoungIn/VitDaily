@@ -102,6 +102,7 @@ export interface TradeRow {
   price: number;
   amount: number;
   realized_pnl: number | null;
+  exit_reason?: string | null;
   status: string;
 }
 
@@ -160,6 +161,8 @@ export interface RiskSettings {
   invalidation_confirm_bars: number;
   /** 정오 재계획 뒤 그 시점 지수를 기준으로 판단 틀림을 계속 본다 */
   invalidation_rebase: boolean;
+  shadow_hold_minutes: number;
+  shadow_min_gap: number;
 }
 /** 비트코인 엔진 설정(업비트·ETF 같은 형식) */
 export interface BtcSettings {
@@ -185,7 +188,9 @@ export interface Settings {
   /** 국장 실전 증권사. 엔진이 꺼져 있을 때만 바꿀 수 있다 */
   kr_live_broker: "Kis" | "Toss";
   /** 국장 실전 매수 주문 방식(매도는 항상 시장가). 엔진이 꺼져 있을 때만 바꿀 수 있다 */
+  btc_paper: { cash_krw: number; fee_rate: number };
   kr_live_order: "Market" | "Limit";
+  kr_afternoon_hold_minutes: number;
   /** 지정가 매수 여유(%). 일반 종목 */
   kr_limit_offset_pct: number;
   /** 지정가 매수 여유(%). 이름에 "레버리지"·"2X"가 들어간 종목 */
@@ -225,7 +230,17 @@ export interface ActualTrade {
   return_pct: number | null; exit_reason: string | null; pnl_krw: number;
 }
 export interface RuleResult { label: string; pnl_krw: number; exit_reason: string | null }
+export interface ShadowComparison {
+  score_index: number | null; execution_index: number | null; execution_return_pct: number | null; close_time: string;
+  afternoon: boolean; regime: Regime | null; vote_share: number | null; forecasts: number;
+  probability: number | null; gap: number | null; min_gap: number;
+  baseline: number | null; filtered_pnl: number | null; rest_pnl: number | null;
+  single_pnl: number | null; timed_pnl: number | null; hold_minutes: number;
+  one_x_pnl: number | null; two_x_pnl: number | null;
+  models: { model: string; pnl: number | null; contribution: number | null }[];
+}
 export interface Retro {
+  shadow?: ShadowComparison[];
   date: string; code: string | null; name: string; regime: Regime | null;
   bars: ChartView["bars"]; fills: ChartView["fills"];
   best: BestTrade | null; actual: ActualTrade | null; missed_pct: number | null; rules: RuleResult[];
@@ -254,3 +269,17 @@ export interface ModeSummary {
   realized_pnl_krw: number; order_failures: number; top_failure: string | null; exit: string | null;
 }
 export interface RetroView { retro: Retro; notes: RetroNote[]; modes: ModeSummary[] }
+
+export interface ComparisonOutcome { pnl: number; trades: number; wins: number }
+
+export interface ComparisonDay {
+  date: string;
+  results: [ComparisonOutcome, ComparisonOutcome, ComparisonOutcome, ComparisonOutcome] | null;
+  reason: string | null;
+  backfilled: boolean;
+  budget: number;
+}
+
+export interface ComparisonTotal { pnl: number; trades: number; wins: number; worst_day: number | null; max_drawdown: number }
+
+export interface ComparisonReport { days: ComparisonDay[]; totals: ComparisonTotal[] }

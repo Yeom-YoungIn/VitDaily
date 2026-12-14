@@ -1,5 +1,5 @@
 import { kstDate, kstTime, marketDate, marketTime, shiftDate, shiftHm } from "../clock";
-import type { AccuracyReport, ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Market, Mode, PlanStep, RetroView, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
+import type { AccuracyReport, ComparisonReport, ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Market, Mode, PlanStep, RetroView, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
 
 let autostart = false;
 let slackSet = false;
@@ -17,7 +17,7 @@ const defaultRisk = {
   per_trade_stop_pct: 1.5, daily_loss_pct: 2, invalidation_move_pct: 0.7,
   sideways_invalidation_pct: 1, monthly_loss_pct: 8, max_entries_per_day: 3,
   trailing_start_pct: 2, trailing_pct: 1, buy_retry_cooldown_min: 5,
-  invalidation_confirm_bars: 1, invalidation_rebase: false,
+  invalidation_confirm_bars: 1, invalidation_rebase: false, shadow_hold_minutes: 45, shadow_min_gap: 0.05,
 };
 const btcRisk = { ...defaultRisk, invalidation_move_pct: 1, invalidation_confirm_bars: 3, invalidation_rebase: true };
 const btcInstrument = { code: "KRW-BTC", name: "비트코인", strategy: { kind: "OpenEntry" } } as const;
@@ -42,7 +42,9 @@ let settings: Settings = {
   },
   vote: { window_days: 20, top_k: 3, min_share: 0.6, use_confidence: false },
   kr_live_broker: "Kis",
+  btc_paper: { cash_krw: 1_000_000, fee_rate: 0.0005 },
   kr_live_order: "Market",
+  kr_afternoon_hold_minutes: 45,
   kr_limit_offset_pct: 0.3,
   kr_limit_offset_leverage_pct: 0.5,
   us: {
@@ -441,6 +443,22 @@ export const mockApi = {
     const today = marketDate(market);
     return [today, shiftDate(today, -1), shiftDate(today, -2)]
       .filter((date) => from <= date && date <= to).flatMap((date) => market === "Us" ? usTrades(mode, date) : trades(mode, date));
+  },
+  async getComparison(_mode: Mode): Promise<ComparisonReport> {
+    const o = (pnl: number, trades: number, wins: number) => ({ pnl, trades, wins });
+    return {
+      days: [
+        { date: "2026-12-11", results: [o(1420, 1, 1), o(710, 1, 1), o(1427, 1, 1), o(713, 1, 1)], reason: null, backfilled: true, budget: 160_000 },
+        { date: "2026-12-14", results: [o(-738, 1, 0), o(-738, 1, 0), o(718, 1, 1), o(718, 1, 1)], reason: null, backfilled: false, budget: 160_000 },
+        { date: "2026-12-15", results: null, reason: "정오 Opus 5.5 High 판단 없음", backfilled: false, budget: 160_000 },
+      ],
+      totals: [
+        { pnl: 682, trades: 2, wins: 1, worst_day: -738, max_drawdown: 738 },
+        { pnl: -28, trades: 2, wins: 1, worst_day: -738, max_drawdown: 738 },
+        { pnl: 2145, trades: 2, wins: 2, worst_day: 718, max_drawdown: 0 },
+        { pnl: 1431, trades: 2, wins: 2, worst_day: 713, max_drawdown: 0 },
+      ],
+    };
   },
   async getAccuracy(market: Market, _mode: Mode): Promise<AccuracyReport> {
     const today = marketDate(market);

@@ -10,7 +10,7 @@ import "./screens.css";
 
 const PAGE_SIZE = 20;
 const REFRESH_MS = 30_000;
-const columns = ["체결 시간", "종목", "구분", "수량", "체결가", "체결 금액", "실현 손익", "상태"];
+const columns = ["체결 시간", "종목", "구분", "수량", "체결가", "체결 금액", "실현 손익", "상태", "청산 사유"];
 
 function csvCell(value: number | string | null) {
   if (typeof value === "number") return String(value);
@@ -23,7 +23,7 @@ function exportTrades(rows: TradeRow[], from: string, to: string) {
   const heading = [...columns.slice(0, 2), "종목코드", ...columns.slice(2)];
   const lines = rows.map((row) => [
     formatAt(row.at, true, true), row.name, row.code, row.side === "Buy" ? "매수" : "매도", row.qty,
-    row.price, row.amount, row.realized_pnl, row.status,
+    row.price, row.amount, row.realized_pnl, row.status, row.exit_reason ?? "",
   ].map(csvCell).join(","));
   downloadText(`거래내역_${from}_${to}.csv`, "text/csv;charset=utf-8", `\uFEFF${[heading.join(","), ...lines].join("\r\n")}`);
 }
@@ -101,6 +101,7 @@ export default function Trades({ market, mode }: { market: Market; mode: Mode })
                   <td className="screen-numeric"><strong>{won(row.amount)}</strong></td>
                   <td className={`screen-numeric ${row.realized_pnl === null ? "screen-dim" : `screen-${tone(row.realized_pnl)}`}`}>{row.realized_pnl === null ? "—" : signedWon(row.realized_pnl)}</td>
                   <td><span className="screen-pill screen-pill-success">{row.status}</span></td>
+                  <td>{row.exit_reason ?? "—"}</td>
                 </tr>
               ))}
             </tbody>

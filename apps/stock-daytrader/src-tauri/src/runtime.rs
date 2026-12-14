@@ -562,6 +562,9 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         judgments,
         carryover: carry.is_some(),
         carry_fill_costs: BTreeMap::new(),
+        exit_reasons: BTreeMap::new(),
+        buy_failures: vec![],
+        replan_index: restored.and_then(|r| r.replan_index),
         sell_pnl: BTreeMap::new(),
         prior_record: prior.unwrap_or_else(|| journal::load_day(dir, date)),
         journal_read_error_reported: false,
@@ -740,10 +743,11 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
         return rest(RestReason::Halted);
     }
     let month = format!("{:04}-{:02}", date.year(), date.month());
-    // 계좌에 직접 보유분이 섞인 미장·비트코인은 기준 금액 + 이번 달 일지 손익을 평가액으로 본다.
+    // 계좌에 직접 보유분이 섞인 미장·비트코인은 기준 금액 + 이번 달 일지 손익을 평가액으로 본다. 비트코인 모의는 가상 계좌 평가액을 본다.
     let base = match s.market {
         Market::Us => Some(("미장", s.us.monthly_base_usd)),
-        Market::Btc => Some(("비트코인", s.btc.monthly_base)),
+        Market::Btc if s.mode == TradingMode::Live => Some(("비트코인", s.btc.monthly_base)),
+        Market::Btc => None,
         Market::BtcUs => Some(("비트코인 ETF", s.btc_us.monthly_base)),
         Market::Kr => None,
     };
@@ -833,7 +837,7 @@ fn external_reject(why: &str) -> Option<&'static str> {
     EXTERNAL_REJECTS.iter().find(|(code, _)| why.contains(code)).map(|(_, cause)| *cause)
 }
 
-fn plan_for(settings: &Settings, date: NaiveDate, decision: Decision) -> DayPlan {
+pub(crate) fn plan_for(settings: &Settings, date: NaiveDate, decision: Decision) -> DayPlan {
     let decision = match decision {
         Decision::Trade { regime: Regime::Sideways, share, voters } if settings.rest_on_sideways() => {
             Decision::Rest { reason: RestReason::SidewaysVote { share, voters, instrument: settings.mapping.sideways.clone() } }
@@ -912,6 +916,9 @@ struct DayRun<'a, B, N> {
     judgments: Vec<Judgment>,
     carryover: bool,
     carry_fill_costs: BTreeMap<usize, f64>,
+    exit_reasons: BTreeMap<usize, Option<ExitReason>>,
+    buy_failures: Vec<journal::BuyFailure>,
+    replan_index: Option<f64>,
     /// 종목별 이번 보유분 매도 실현 손익 누적. 매도 완료 알림 뒤 지운다.
     sell_pnl: BTreeMap<String, f64>,
     /// 시작할 때 읽은 오늘 일지. 못 읽었으면 장중에도 덮어쓰지 않는다.
@@ -992,10 +999,11 @@ fn save_bars(day_dir: &Path, name: &str, bars: &BTreeMap<NaiveTime, Bar>) -> any
     storage::write_json_atomic(&path, &v)
 }
 
-/// 전략 비교용으로 모으는 상승·하락·횡보 종목
+/// 전략 비교용으로 모으는 상승·하락·횡보 종목. 국장은 가상 4조합의 상승 종목도 모은다.
 fn comparison_codes(settings: &Settings) -> BTreeSet<String> {
     let m = &settings.mapping;
-    [&m.up, &m.down, &m.sideways].into_iter().map(|i| i.code.clone()).collect()
+    let fixed = if settings.market == Market::Kr { &crate::comparison::UP_CODES[..] } else { &[] };
+    [&m.up, &m.down, &m.sideways].into_iter().map(|i| i.code.clone()).chain(fixed.iter().map(|c| c.to_string())).collect()
 }
 
 /// 오늘 앞 실행이 저장해 둔 비교용 분봉(지수와 비교 종목)
@@ -1153,6 +1161,13 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             let index = self.session.fills().len();
             record_event(self.dir, Level::Info, "Order Worker", "주문 체결", Some(format!("{fill:?}")));
             if self.session.on_fill(&fill) {
+                if fill.side == Side::Sell {
+                    if let Some(Action::Sell { code, reason, .. }) = self.pending.as_ref().map(|p| &p.action) {
+                        if *code == fill.code {
+                            self.exit_reasons.insert(index, *reason);
+                        }
+                    }
+                }
                 if let Some(cost) = carry_cost {
                     self.carry_fill_costs.insert(index, cost);
                 }
@@ -1232,11 +1247,13 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                 (self.notify)("매수 주문 취소에 실패해 오늘은 더 진입하지 않습니다");
             } // 번호 없는(결과 불명) 매수는 order_unknown에서 이미 알렸다
         }
-        self.order_failed(&p.action, why);
+        self.session.finish_pending(&p.action);
+        self.report_failure(&p.action, why);
     }
 
     /// 전송 오류·타임아웃 등으로 접수 여부를 모른다. 대기로 두고 체결 조회로 맞춘다.
     fn order_unknown(&mut self, a: Action, why: &str) {
+        self.record_buy_failure(&a, why, true);
         self.error("Order Worker", format!("주문 결과 불명 {a:?}: {why}"));
         if matches!(a, Action::Buy { .. } | Action::BuyAmount { .. }) {
             self.session.block_entries();
@@ -1246,8 +1263,22 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     }
 
     fn order_failed(&mut self, a: &Action, why: &str) {
-        self.error("Order Worker", format!("주문 실패 {a:?}: {why}"));
         self.session.on_order_failed(a);
+        self.record_buy_failure(a, why, false);
+        self.report_failure(a, why);
+    }
+
+    fn record_buy_failure(&mut self, a: &Action, why: &str, uncertain: bool) {
+        if matches!(a, Action::Buy { .. } | Action::BuyAmount { .. }) {
+            self.buy_failures.push(journal::BuyFailure {
+                signal_time: self.session.last_buy_at(), action: a.clone(), reason: why.into(), uncertain,
+            });
+            self.save_journal(false);
+        }
+    }
+
+    fn report_failure(&mut self, a: &Action, why: &str) {
+        self.error("Order Worker", format!("주문 실패 {a:?}: {why}"));
         match a {
             Action::BuyAmount { code, .. } => { self.session.pause_buys(); (self.notify)(&format!("금액 매수 실패 {code}: {why}")); }
             Action::Buy { code, qty } => match external_reject(why) {
@@ -1287,7 +1318,28 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     }
 
     async fn execute(&mut self, actions: Vec<Action>, now: NaiveTime, buy_limit: Option<&anyhow::Result<u64>>) {
-        for a in actions {
+        for mut a in actions {
+            if let Action::Buy { code, qty } = &a {
+                if self.settings.market == Market::Kr && !matches!(buy_limit, Some(Err(_))) {
+                    let price = buy_limit.and_then(|p| p.as_ref().ok()).copied();
+                    match self.broker.kr_cash_qty(code, price).await {
+                        Ok(Some(0)) => {
+                            self.order_failed(&a, "insufficient-buying-power: 미수 없는 매수가능수량 0주");
+                            continue;
+                        }
+                        Ok(Some(cap)) if cap < *qty => {
+                            record_event(self.dir, Level::Info, "Order Worker", "매수 수량 조정", Some(format!("{code} {qty}주 → {cap}주")));
+                            self.session.cap_pending_buy(&mut a, cap);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.order_failed(&a, &format!("매수가능수량 조회 실패: {e:#}"));
+                            self.session.pause_buys();
+                            continue;
+                        }
+                    }
+                }
+            }
             let res = match &a {
                 Action::BuyAmount { code, budget } if self.settings.market == Market::Btc => self.broker.amount_buy(code, budget.floor() as u64, self.times.force_close).await,
                 Action::Sell { code, qty, .. } if self.settings.market == Market::Btc => self.broker.fractional_sell(code, *qty).await,
@@ -1368,6 +1420,12 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
         self.reconcile().await;
         self.check_pending().await;
+        let timed_exit = self.session.timed_exit(now);
+        if !timed_exit.is_empty() {
+            self.execute(timed_exit, now, None).await;
+            self.update_view(now);
+            return;
+        }
 
         let fractional = fractional_plan(self.settings, self.session.plan());
         if self.settings.market.zone() == config::Zone::Us && now >= config::fractional_deadline() && !self.fractional_carry_notified {
@@ -1611,6 +1669,21 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.midday_check()
     }
 
+    fn published_kr_index(&self) -> Option<f64> {
+        let path = self.shared_dir.join("context/midday.json");
+        match storage::read_json::<context::MiddayContext>(&path) {
+            Ok(Some(c)) if c.date == self.date
+                && c.generated_at >= self.settings.market.at(self.date, self.midday_context)
+                && c.generated_at <= self.midday_deadline =>
+                c.market_now.index.filter(|v| v.is_finite() && *v > 0.0),
+            Ok(_) => None,
+            Err(e) => {
+                self.error("Storage", format!("정오 채점 기준 읽기 실패: {e:#}"));
+                None
+            }
+        }
+    }
+
     /// 정오 모델이 읽을 상황 파일. 실패해도 12:50 단계는 그대로 간다.
     fn write_midday_context(&self, now: NaiveTime) {
         let path = self.shared_dir.join("context").join("midday.json");
@@ -1627,6 +1700,10 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             return;
         }
         if !(self.may_write)(ContextWrite::Midday) {
+            return;
+        }
+        // 이미 모델이 읽었을 수 있는 오늘의 기준값은 재시작해도 유지한다.
+        if self.settings.market == Market::Kr && self.published_kr_index().is_some() {
             return;
         }
         let pct = |v: Option<f64>, base: Option<f64>| v.zip(base.filter(|b| *b > 0.0)).map(|(v, b)| (v / b - 1.0) * 100.0);
@@ -1662,8 +1739,13 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
     }
 
     async fn run_midday_plan(&mut self, now: NaiveTime) {
-        // 정오 채점 기준. 모의는 지수 일봉 오늘 행의 현재가, 실전은 마지막 분봉 종가다.
-        self.midday_index = self.index.values().next_back().map(|b| b.close).filter(|v| v.is_finite() && *v > 0.0);
+        // 재계획 시세. 모의는 지수 일봉 오늘 행의 현재가, 실전은 마지막 분봉 종가다.
+        self.replan_index = self.index.values().next_back().map(|b| b.close).filter(|v| v.is_finite() && *v > 0.0);
+        self.midday_index = if self.settings.market == Market::Kr {
+            self.published_kr_index()
+        } else {
+            self.replan_index
+        };
         let outcome = self.midday_decide(now).await;
         let label = afternoon_label(&outcome, self.session.plan());
         record_event(self.dir, Level::Info, "Strategy Engine", "정오 재판단", Some(label.clone()));
@@ -1721,6 +1803,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         let close = self.close_cut.map_or(close, |cut| close.min(cut));
         let amount = amount_orders(self.settings, &plan);
         let actions = self.session.replan(plan, now)?;
+        if self.settings.market == Market::Kr && self.settings.mode == TradingMode::Live && now >= self.midday_plan {
+            self.session.limit_afternoon_range(self.settings.kr_afternoon_hold_minutes);
+        }
         self.times.force_close = close;
         self.session.configure_orders(amount, close);
         // 새 전략의 기준가는 replan 뒤 첫 분봉이다. 그 전 분봉(오전 쉼이라 안 넣었거나 조회 실패로 밀린 것)은 넣지 않는다.
@@ -1889,6 +1974,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             actual_regime: index_open.zip(index_close).map(|(o, c)| actual_regime(o, c, self.settings.scoring.regime_threshold_pct)),
             carryover: self.carryover,
             carry_fill_costs: self.carry_fill_costs.clone(),
+            exit_reasons: self.exit_reasons.clone(),
+            buy_failures: self.buy_failures.clone(),
+            replan_index: self.replan_index,
             mode: self.settings.mode,
             midday_judgments: self.midday_judgments.clone(),
             midday_outcome: self.midday_outcome.clone(),
@@ -1944,6 +2032,8 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             let merged = journal::merge_same_day(previous.clone(), current.clone());
             current.fills = merged.fills;
             current.carry_fill_costs = merged.carry_fill_costs;
+            current.exit_reasons = merged.exit_reasons;
+            current.buy_failures = merged.buy_failures;
             current.plan = merged.plan;
             current.midday_outcome = merged.midday_outcome;
             current.realized_pnl_krw = merged.realized_pnl_krw;
@@ -1962,7 +2052,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
         let index_bars = read_bars(index_bars_name(s.market))?;
         let events = events::query(self.dir, s.market, record.date, record.date, None, None, None);
-        let retro = crate::retro::compute(record, &day_bars, &index_bars, &events, &s.mapping, &s.risk, &s.times, s.fee_rate, s.backtest_slippage_pct);
+        let retro = crate::retro::compute(s.market, record, &day_bars, &index_bars, &events, &s.mapping, &s.risk, &s.times, s.fee_rate, s.backtest_slippage_pct);
         let c = context::RetroContext { mode: s.mode, retro, index_bars, judgments: record.judgments.clone(), midday_judgments: record.midday_judgments.clone(), actual_regime: record.actual_regime, midday_actual_regime: record.midday_actual_regime, written_at: now };
         context::write_retro(self.shared_dir, &c)
     }
@@ -1993,6 +2083,12 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
         let Some(record) = self.save_journal(true) else { return };
         record_event(self.dir, Level::Info, "Storage", "일지 저장", Some(self.date.to_string()));
+        if self.collects() {
+            let day = crate::comparison::settle(self.dir, self.settings, &record, false);
+            if let Err(e) = crate::comparison::save(self.dir, &day) {
+                record_event(self.dir, Level::Warn, "Storage", "가상 4조합 비교 저장 실패", Some(format!("{e:#}")));
+            }
+        }
         if (self.may_write)(ContextWrite::Latest) {
             let written = journal::load_all(self.dir).and_then(|h| {
                 context::write_latest(self.shared_dir, &context::build(&h, &self.settings.context, self.settings.vote.window_days, now))
@@ -2153,6 +2249,10 @@ mod tests {
 
     /// `history`가 있으면 전날 KRW-BTC 분봉(분당 그 거래대금)을 남겨 두고 돌린다. 오늘 분봉 거래대금은 분당 1이다.
     fn run_btc_day_with(regime: Regime, midday: Option<Regime>, history: Option<u64>, monthly_base: f64) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        run_btc_engine_day(regime, midday, history, monthly_base, TradingMode::Live)
+    }
+
+    fn run_btc_engine_day(regime: Regime, midday: Option<Regime>, history: Option<u64>, monthly_base: f64, mode: TradingMode) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
         let dir = tempfile::tempdir().unwrap();
         if let Some(v) = history {
             let day = (9 * 60..=15 * 60 + 30).map(|m| (t(m / 60, m % 60), Bar { time: t(m / 60, m % 60), open: 1e8, high: 1e8, low: 1e8, close: 1e8, volume: v })).collect();
@@ -2166,10 +2266,10 @@ mod tests {
         let mut broker = FakeBroker::new(bars.clone(), bars, 10_000_000.0);
         broker.amount_units = 1.0;
         let mut settings = Settings::default();
-        settings.btc.engines.live.daily_budget_krw = 1_000_000;
+        settings.btc.engines.get_mut(mode).daily_budget_krw = 1_000_000;
         settings.btc.monthly_base = monthly_base;
-        settings.mode = TradingMode::Live;
-        let settings = settings.for_engine(Market::Btc, TradingMode::Live);
+        settings.mode = mode;
+        let settings = settings.for_engine(Market::Btc, mode);
         let mut ticks = vec![t(8, 50)];
         ticks.extend((9 * 60..=15 * 60 + 30).map(|m| t(m / 60, m % 60)));
         let ticks = ticks.into_iter().inspect(|n| *broker.now.lock().unwrap() = Some(*n));
@@ -2218,6 +2318,12 @@ mod tests {
         assert!(messages.iter().any(|(_, m)| m.contains("비트코인 월 손실 기준 금액")), "{messages:?}");
         let month = format!("{:04}-{:02}", date().year(), date().month());
         assert!(monthly_halt(1_000_000.0, us_month_value("비트코인", 1_000_000.0, &[(date(), -90_000.0)], &month).unwrap(), &Settings::default().btc.engines.live.risk), "기준 + 이번 달 손익으로 8% 넘게 줄면 정지");
+    }
+
+    #[test]
+    fn btc_paper_judges_monthly_loss_on_virtual_account_without_live_base() {
+        let (_, broker, _) = run_btc_engine_day(Regime::Up, None, None, 0.0, TradingMode::Paper);
+        assert_eq!(broker.fills.lock().unwrap().len(), 2, "실전 월 기준 금액이 없어도 모의는 가상 계좌 평가액으로 거래한다");
     }
 
     #[test]
@@ -2447,6 +2553,20 @@ mod tests {
         let bars_dir = day.dir.path().join(format!("bars/{}", date()));
         for name in ["kospi200", "122630", "252670", "069500", "gaps"] {
             assert!(bars_dir.join(format!("{name}.json")).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn kr_close_persists_comparison_and_collects_fixed_etfs_with_custom_mapping() {
+        let mut day = Day::new();
+        day.settings.mapping.up.code = "123456".into();
+        day.settings.mapping.sideways.code = "234567".into();
+        let path = day.dir.path().join(format!("comparison/{}.json", date()));
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        day.run_on(&mut rx, |_| assert!(!path.exists(), "장중에는 비교 원장에 쓰지 않는다"));
+        assert!(path.exists(), "마감 후 비교 원장에 쓴다");
+        for code in ["122630", "069500"] {
+            assert!(day.bars_dir().join(format!("{code}.json")).exists(), "{code}");
         }
     }
 
@@ -2870,6 +2990,77 @@ mod tests {
     }
 
     #[test]
+    fn kr_cash_cap_applies_to_order_and_pending() {
+        let day = Day::new();
+        *day.broker.buy_cap.lock().unwrap() = Some(2);
+        day.run();
+        let r = day.record();
+        assert_eq!(r.fills.len(), 2);
+        assert!(r.fills.iter().all(|f| f.qty == 2));
+        assert!(!day.calls().iter().any(|c| c.starts_with("cancel")));
+    }
+
+    #[test]
+    fn kr_lookup_failure_skips_order_and_records_signal() {
+        let mut day = Day::new();
+        day.broker.cap_error = true;
+        day.run();
+        assert!(day.record().fills.is_empty());
+        let failure = day.record().buy_failures.remove(0);
+        assert!(!failure.uncertain && failure.signal_time.is_some());
+        assert!(failure.reason.contains("lookup failure"));
+    }
+
+    #[test]
+    fn kr_zero_buying_power_never_submits() {
+        let day = Day::new();
+        *day.broker.buy_cap.lock().unwrap() = Some(0);
+        day.run();
+        assert!(!day.calls().iter().any(|c| c.starts_with("buy:")));
+        assert!(serde_json::to_value(day.record()).unwrap()["buy_failures"][0]["reason"].is_string());
+    }
+
+    #[test]
+    fn kr_published_reference_is_stable_on_restart() {
+        let day = experiment_day();
+        day.write_judgments("", &["a", "b"], Regime::Sideways);
+        day.run();
+        let path = day.dir.path().join("context/midday.json");
+        let original = std::fs::read(&path).unwrap();
+        let mut morning = day.record();
+        morning.midday_outcome = None;
+        morning.midday_index = None;
+        journal::save_day(day.dir.path(), &morning).unwrap();
+        day.run_from(t(12, 30));
+        assert!(std::fs::read(path).unwrap() == original);
+    }
+
+    #[test]
+    fn kr_score_uses_published_index_and_keeps_execution_index() {
+        let day = Day::new();
+        day.write_judgments("midday/", &["a", "b"], Regime::Down);
+        for bar in day.broker.index_bars.lock().unwrap().iter_mut() {
+            if bar.time >= t(12, 30) { bar.close = 1010.0; }
+        }
+        day.run();
+        let r = day.record();
+        assert_eq!(r.midday_index, Some(1000.0));
+        assert_eq!(r.midday_actual_regime, Some(Regime::Up));
+        assert_eq!(serde_json::to_value(r).unwrap()["replan_index"], 1010.0);
+    }
+
+    #[test]
+    fn journal_keeps_each_exit_cause() {
+        let day = Day::new();
+        day.write_judgments("midday/", &["a", "b"], Regime::Down);
+        day.run();
+        let r = day.record();
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["exit_reasons"]["1"], "Replan");
+        assert_eq!(v["exit_reasons"]["3"], "ForceClose");
+    }
+
+    #[test]
     fn journal_saved_after_fill_midday() {
         let day = Day::new();
         let (_tx, mut rx) = mpsc::unbounded_channel();
@@ -3092,7 +3283,7 @@ mod tests {
         assert_eq!((report.ensemble.hits, report.ensemble.total), (1,1));
         let mut mapping = day.settings.mapping.clone();
         mapping.sideways.code = "changed".into();
-        let retro = crate::retro::compute(&record, &BTreeMap::new(), &[], &[], &mapping, &day.settings.risk, &day.settings.times, 0., 0.);
+        let retro = crate::retro::compute(Market::Kr, &record, &BTreeMap::new(), &[], &[], &mapping, &day.settings.risk, &day.settings.times, 0., 0.);
         assert_eq!(retro.instruments[2].code, "069500");
         assert!(retro.code.is_none());
     }
@@ -3249,6 +3440,37 @@ mod tests {
         // 가짜 체결 시각은 마지막으로 보인 분봉(12:50)이다. 매도는 15:15 강제 정리에서 나간다.
         assert_eq!(day.fills(), [fill(Side::Buy, "122630", t(9, 6)), fill(Side::Sell, "122630", t(12, 50))]);
         assert_eq!(day.record().exit_reason, Some(ExitReason::ForceClose));
+    }
+
+    fn afternoon_range_day(mode: TradingMode) -> Day {
+        let mut day = Day::new();
+        day.settings.mode = mode;
+        std::fs::remove_dir_all(day.dir.path().join("judgments")).unwrap();
+        day.write_judgments("midday/", &["a", "b"], Regime::Sideways);
+        let mut bars = flat(9950.0);
+        bars[231].open = 10_000.0; // 재계획 다음 완성 봉인 12:51에 신호
+        day.broker = FakeBroker::new(bars, flat(1000.0), 10_000_000.0);
+        day
+    }
+
+    #[test]
+    fn afternoon_range_times_out_only_in_kr_live() {
+        let paper = afternoon_range_day(TradingMode::Paper);
+        paper.run();
+        assert_eq!(paper.fills(), [fill(Side::Buy, "069500", t(12, 52)), fill(Side::Sell, "069500", t(15, 15))]);
+        let live = afternoon_range_day(TradingMode::Live);
+        live.run();
+        assert_eq!(live.fills(), [fill(Side::Buy, "069500", t(12, 52)), fill(Side::Sell, "069500", t(13, 37))]);
+        assert_eq!(live.record().exit_label(1), Some("보유 시간 만료"));
+    }
+
+    #[test]
+    fn afternoon_range_early_recovery_does_not_reenter() {
+        let day = afternoon_range_day(TradingMode::Live);
+        day.broker.bars.lock().unwrap()[240].close = 10_010.0;
+        day.run();
+        assert_eq!(day.fills(), [fill(Side::Buy, "069500", t(12, 52)), fill(Side::Sell, "069500", t(13, 1))]);
+        assert_eq!(day.record().exit_label(1), Some("전략 매도"));
     }
 
     #[test]

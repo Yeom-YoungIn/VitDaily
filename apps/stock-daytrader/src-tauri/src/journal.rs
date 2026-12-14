@@ -33,7 +33,21 @@ pub enum MiddayOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuyFailure {
+    pub signal_time: Option<NaiveTime>,
+    pub action: crate::session::Action,
+    pub reason: String,
+    pub uncertain: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DayRecord {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exit_reasons: BTreeMap<usize, Option<ExitReason>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buy_failures: Vec<BuyFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replan_index: Option<f64>,
     pub date: NaiveDate,
     pub judgments: Vec<Judgment>,
     pub plan: DayPlan,
@@ -57,7 +71,7 @@ pub struct DayRecord {
     pub midday_judgments: Vec<Judgment>,
     #[serde(default)]
     pub midday_outcome: Option<MiddayOutcome>,
-    /// 12:50 KOSPI200. 없거나 0 이하면 None(정오 채점 생략).
+    /// 국내는 모델에 공개한 시점, 기존 일지와 해외는 재계획 시점의 지수.
     #[serde(default)]
     pub midday_index: Option<f64>,
     #[serde(default)]
@@ -77,6 +91,7 @@ pub struct TradeRow {
     pub amount: f64,
     pub realized_pnl: Option<f64>,
     pub status: &'static str,
+    pub exit_reason: Option<&'static str>,
 }
 
 /// `live`는 엔진 메모리의 오늘 기록이다. 일지는 장 마감에 저장되므로 그 전에는 이것으로 오늘 체결을 보인다.
@@ -103,6 +118,12 @@ pub fn trades(dir: &Path, from: NaiveDate, to: NaiveDate, fee_rate: f64, live: O
     }
     rows.sort_by_key(|row| Reverse(row.at));
     Ok(rows)
+}
+
+impl DayRecord {
+    pub fn exit_label(&self, index: usize) -> Option<&'static str> {
+        self.exit_reasons.get(&index).map(|r| r.map_or("전략 매도", crate::risk::exit_ko))
+    }
 }
 
 pub fn trades_for_day(day: &DayRecord, fee_rate: f64) -> Vec<TradeRow> {
@@ -150,6 +171,7 @@ pub fn trades_for_day(day: &DayRecord, fee_rate: f64) -> Vec<TradeRow> {
                     amount - cost - fee_rate * (amount + cost)
                 }),
                 status: "체결",
+                exit_reason: day.exit_label(index),
             }
         })
         .collect()
@@ -171,11 +193,18 @@ pub fn merge_same_day(prev: DayRecord, next: DayRecord) -> DayRecord {
     fills.extend(next.fills);
     let mut carry_fill_costs = prev.carry_fill_costs;
     carry_fill_costs.extend(next.carry_fill_costs.into_iter().map(|(i, price)| (i + fill_offset, price)));
+    let mut exit_reasons = prev.exit_reasons;
+    exit_reasons.extend(next.exit_reasons.into_iter().map(|(i, r)| (i + fill_offset, r)));
+    let mut buy_failures = prev.buy_failures;
+    buy_failures.extend(next.buy_failures);
     let mut manual_resumes = prev.manual_resumes;
     manual_resumes.extend(next.manual_resumes);
     DayRecord {
         fills,
         carry_fill_costs,
+        exit_reasons,
+        buy_failures,
+        replan_index: prev.replan_index.or(next.replan_index),
         manual_resumes,
         exit_reason: prev.exit_reason.or(next.exit_reason),
         realized_pnl_krw: prev.realized_pnl_krw + next.realized_pnl_krw,
@@ -272,6 +301,9 @@ pub(crate) mod tests {
             },
             fills: vec![],
             carry_fill_costs: BTreeMap::new(),
+            exit_reasons: BTreeMap::new(),
+            buy_failures: vec![],
+            replan_index: None,
             exit_reason: None,
             realized_pnl_krw: 10_000.0,
             carryover_pnl_krw: 0.0,

@@ -286,7 +286,7 @@ pub fn get_retro(market: Market, mode: TradingMode, date: NaiveDate, engines: St
     }
     let index = read_bars(crate::runtime::index_bars_name(market))?;
     let events = crate::events::query(&dir, market, date, date, None, None, None);
-    let retro = crate::retro::compute(&record, &day_bars, &index, &events, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate, settings.backtest_slippage_pct);
+    let retro = crate::retro::compute(market, &record, &day_bars, &index, &events, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate, settings.backtest_slippage_pct);
     let other_mode = match mode {
         TradingMode::Paper => TradingMode::Live,
         TradingMode::Live => TradingMode::Paper,
@@ -313,6 +313,14 @@ pub fn get_accuracy(market: Market, mode: TradingMode) -> Result<crate::accuracy
     let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_market(market);
     let records = journal::load_all(&engine_dir(market, mode)).map_err(|e| format!("{e:#}"))?;
     Ok(crate::accuracy::report(&records, settings.vote.window_days))
+}
+
+/// 국장 가상 4조합(앙상블·Opus 단독 × 2배·1배) 누적 비교
+#[tauri::command]
+pub fn get_comparison(mode: TradingMode) -> Result<crate::comparison::ComparisonReport, String> {
+    // runtime처럼 엔진 모드를 넣어야 쉼·보유 시간 규칙을 그 엔진 것으로 읽는다.
+    let settings = Settings { mode, ..config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_engine(Market::Kr, mode) };
+    crate::comparison::report(&engine_dir(Market::Kr, mode), &settings).map_err(|e| format!("{e:#}"))
 }
 
 #[derive(Default, Serialize)]
@@ -461,7 +469,8 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
                 let toss = || crate::toss::load_credentials(&Keychain).ok().flatten().is_some();
                 match (market, mode) {
                     (Market::Us | Market::BtcUs, _) => toss(),
-                    (Market::Btc, _) => crate::upbit::load_credentials(&Keychain).ok().flatten().is_some(),
+                    (Market::Btc, TradingMode::Paper) => true,
+                    (Market::Btc, TradingMode::Live) => crate::upbit::load_credentials(&Keychain).ok().flatten().is_some(),
                     // 국장 토스도 KOSPI200 분봉은 KIS 실전 키로 받는다.
                     (Market::Kr, TradingMode::Live) if s.kr_live_broker == config::BrokerKind::Toss => toss() && kis(TradingMode::Live),
                     (Market::Kr, _) => kis(mode),
@@ -566,6 +575,9 @@ fn validate_risk(settings: &Settings) -> Result<(), String> {
         ("비트코인", "실전 투자", &btc.live.risk),
         ("비트코인 ETF", "실전 투자", &btc_us.live.risk),
     ] {
+        if market == "국장" && (!(0.0..=1.0).contains(&r.shadow_min_gap) || r.shadow_hold_minutes == 0) {
+            return Err(format!("국장 {mode} 회고 보유 시간은 1분 이상, 확률 차이는 0~1이어야 합니다."));
+        }
         let pcts = [r.per_trade_stop_pct, r.daily_loss_pct, r.invalidation_move_pct, r.sideways_invalidation_pct, r.monthly_loss_pct];
         if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 || r.buy_retry_cooldown_min == 0 || r.invalidation_confirm_bars == 0 {
             return Err(format!("{market} {mode} 위험 한도는 0보다 커야 합니다. {market} 화면의 설정에서 ‘{mode}’ 탭을 확인하세요."));
@@ -943,6 +955,16 @@ mod tests {
         let mut s = Settings::default();
         s.engines.paper.risk.daily_loss_pct = 0.0;
         assert!(validate_risk(&s).is_err(), "국장 모의 엔진의 위험 한도도 검증한다");
+    }
+
+    #[test]
+    fn rejects_invalid_shadow_settings() {
+        let mut s = Settings::default();
+        s.engines.live.risk.shadow_min_gap = 1.1;
+        assert!(validate_risk(&s).is_err());
+        s.engines.live.risk.shadow_min_gap = 0.0;
+        s.engines.live.risk.shadow_hold_minutes = 0;
+        assert!(validate_risk(&s).is_err());
     }
 
     #[test]

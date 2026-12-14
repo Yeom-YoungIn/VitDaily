@@ -7,13 +7,13 @@ import { RecentTrades } from "../components/dashboard/RecentTrades";
 import { TodayTrades } from "../components/dashboard/TodayTrades";
 import { TradingPlan } from "../components/dashboard/TradingPlan";
 import type { ReactNode } from "react";
-import type { DashboardView, Market } from "../types";
+import type { DashboardView, Market, Mode } from "../types";
 import { isBtc, MarketContext, marketFormat } from "../market";
 import { BtcExposure } from "../components/dashboard/BtcExposure";
 import "./dashboard.css";
 
-export default function Dashboard({ dashboard, error, market, refreshAction }: {
-  dashboard: DashboardView | null; error: string | null; market: Market; refreshAction?: ReactNode;
+export default function Dashboard({ dashboard, error, market, mode, refreshAction }: {
+  dashboard: DashboardView | null; error: string | null; market: Market; mode: Mode; refreshAction?: ReactNode;
 }) {
   if (!dashboard) {
     return (
@@ -36,7 +36,7 @@ export default function Dashboard({ dashboard, error, market, refreshAction }: {
     <MarketContext.Provider value={format}>
     <div className="dashboard-grid">
       {detail && <p className="notice notice-error dashboard-error" role="alert">{detail}</p>}
-      {isBtc(market) && <BtcExposure market={market} dashboard={dashboard} />}
+      {isBtc(market) && mode === "Live" && <BtcExposure market={market} dashboard={dashboard} />}
       <MetricCards metrics={dashboard.metrics} running={dashboard.running_mode !== null} />
       <div className="dashboard-panels">
         <MinuteChart chart={dashboard.chart} action={refreshAction} money={format.money} {...usChart} />

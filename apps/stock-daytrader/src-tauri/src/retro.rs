@@ -1,5 +1,6 @@
 //! 하루 회고 계산: 그날 분봉으로 최선 거래·실제 거래·규칙별 손익을 비교한다.
 
+mod shadow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -114,6 +115,7 @@ pub struct Retro {
     pub midday: Option<MiddayReview>,
     pub issues: Vec<OpsIssue>,
     pub scoring: Scoring,
+    pub shadow: Vec<shadow::Comparison>,
 }
 
 /// 외부 AI가 `retros/<date>/`에 쓴 회고 설명.
@@ -273,7 +275,7 @@ pub fn retro_codes(record: &DayRecord, mapping: &Mapping, times: &Times) -> std:
 
 /// `day_bars`는 종목 코드별 그날 분봉, `events`는 그 엔진의 그날 이벤트다.
 #[allow(clippy::too_many_arguments)]
-pub fn compute(record: &DayRecord, day_bars: &BTreeMap<String, Vec<Bar>>, index: &[Bar], events: &[Event], mapping: &Mapping, risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Retro {
+pub fn compute(market: crate::config::Market, record: &DayRecord, day_bars: &BTreeMap<String, Vec<Bar>>, index: &[Bar], events: &[Event], mapping: &Mapping, risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Retro {
     let (instrument, regime) = retro_plan(record, mapping, times);
     let instrument = instrument.as_ref();
     let bars: &[Bar] = instrument.and_then(|i| day_bars.get(&i.code)).map_or(&[], Vec::as_slice);
@@ -311,6 +313,9 @@ pub fn compute(record: &DayRecord, day_bars: &BTreeMap<String, Vec<Bar>>, index:
         midday: midday_review(record, day_bars, index, mapping, risk, times, fee_rate, slippage_pct),
         issues: ops_issues(events),
         scoring: scoring(record),
+        shadow: shadow::Replay {
+            market, record, bars: day_bars, index, mapping, risk, times, fee: fee_rate, slip: slippage_pct,
+        }.compare(),
     }
 }
 
@@ -442,16 +447,17 @@ fn best_trade(bars: &[Bar]) -> Option<BestTrade> {
 }
 
 fn actual_trade(record: &DayRecord, code: &str) -> Option<ActualTrade> {
-    let mut mine = record.fills.iter().filter(|f| f.code == code);
+    let mine = record.fills.iter().filter(|f| f.code == code);
     let entry = mine.clone().find(|f| f.side == Side::Buy)?;
-    let exit = mine.rfind(|f| f.side == Side::Sell && f.time >= entry.time);
+    let exit_index = record.fills.iter().rposition(|f| f.code == code && f.side == Side::Sell && f.time >= entry.time);
+    let exit = exit_index.map(|i| &record.fills[i]);
     Some(ActualTrade {
         entry_time: entry.time,
         entry_price: entry.price,
         exit_time: exit.map(|f| f.time),
         exit_price: exit.map(|f| f.price),
         return_pct: exit.map(|f| (f.price / entry.price - 1.0) * 100.0),
-        exit_reason: record.exit_reason.map(|e| exit_ko(e).to_string()),
+        exit_reason: exit_index.and_then(|i| record.exit_label(i)).map(str::to_owned),
         pnl_krw: record.realized_pnl_krw,
     })
 }
@@ -530,6 +536,9 @@ mod tests {
             plan: DayPlan { date, decision, instrument, budget_krw: 1_000_000, fractional: false },
             fills,
             carry_fill_costs: BTreeMap::new(),
+            exit_reasons: BTreeMap::new(),
+            buy_failures: vec![],
+            replan_index: None,
             exit_reason: None,
             realized_pnl_krw: 200.0,
             carryover_pnl_krw: 0.0,
@@ -557,7 +566,7 @@ mod tests {
     fn run(rec: &DayRecord, bars: &[Bar]) -> Retro {
         let s = Settings::default();
         let day_bars = ["122630", "069500", "252670"].into_iter().map(|c| (c.to_string(), bars.to_vec())).collect();
-        compute(rec, &day_bars, bars, &[], &s.mapping, &s.risk, &s.times, 0.001, 0.0)
+        compute(crate::config::Market::Kr, rec, &day_bars, bars, &[], &s.mapping, &s.risk, &s.times, 0.001, 0.0)
     }
 
     /// 09:00 10,000원에서 1분마다 1원씩 오른다.
@@ -583,7 +592,7 @@ mod tests {
     fn instrument_without_bars_has_no_result() {
         let s = Settings::default();
         let day_bars = BTreeMap::from([("122630".to_string(), rising())]);
-        let r = compute(&record(trade(), Some(inst()), vec![]), &day_bars, &rising(), &[], &s.mapping, &s.risk, &s.times, 0.001, 0.0);
+        let r = compute(crate::config::Market::Kr, &record(trade(), Some(inst()), vec![]), &day_bars, &rising(), &[], &s.mapping, &s.risk, &s.times, 0.001, 0.0);
         let down = r.instruments.iter().find(|o| o.regime == Regime::Down).expect("분봉이 없어도 종목은 나온다");
         assert_eq!((down.strategy_pnl_krw, down.hold_pnl_krw), (None, None));
     }
@@ -614,6 +623,62 @@ mod tests {
         let mut rec = record(trade(), Some(inst()), vec![]);
         rec.midday_outcome = Some(MiddayOutcome::KeptMorning { reason: "같은 장 유형".into(), vote: None });
         assert_eq!(run(&rec, &rising()).midday, None);
+    }
+
+    #[test]
+    fn shadow_compares_entry_to_liquidation_separately_from_score() {
+        let mut rec = record(trade(), Some(inst()), vec![]);
+        rec.midday_index = Some(9900.0);
+        rec.replan_index = Some(10000.0);
+        rec.midday_outcome = Some(applied_sideways());
+        let v = serde_json::to_value(run(&rec, &rising())).unwrap();
+        assert_eq!(v["shadow"][1]["execution_return_pct"], 3.75);
+        assert_eq!(v["shadow"][1]["score_index"], 9900.0);
+        let v = serde_json::to_value(run(&rec, &[])).unwrap();
+        assert!(v["shadow"][1]["execution_return_pct"].is_null());
+    }
+
+    #[test]
+    fn shadow_separates_vote_probability_and_model_pnl() {
+        let mut rec = record(trade(), Some(inst()), vec![]);
+        for model in ["a", "b"] {
+            let mut j = crate::journal::tests::judgment(rec.date, model, Regime::Up);
+            j.forecast = Some(crate::judgment::Forecast {
+                model_version: model.into(), prompt_version: "test".into(), inputs: vec![],
+                p_up: 0.40, p_down: 0.39, p_sideways: 0.21,
+            });
+            rec.judgments.push(j);
+        }
+        let v = serde_json::to_value(run(&rec, &rising())).unwrap();
+        let am = &v["shadow"][0];
+        assert_eq!(am["vote_share"], 1.0);
+        assert_eq!(am["probability"], 0.4);
+        assert_eq!(am["filtered_pnl"], 0.0);
+        assert!(am["models"][0]["pnl"].as_f64().is_some_and(|x| x > 0.0));
+        assert_eq!(am["models"][0]["contribution"], 0.0);
+        assert!(am["one_x_pnl"].is_number());
+        assert_eq!(am["two_x_pnl"], am["baseline"]);
+    }
+
+    #[test]
+    fn shadow_afternoon_compares_rest_single_and_timed_exit_without_morning_trades() {
+        let mut rec = record(trade(), Some(inst()), vec![]);
+        rec.midday_outcome = Some(applied_sideways());
+        let mut bars = rising();
+        for (i, b) in bars.iter_mut().enumerate() {
+            let p = if i <= 230 { 10000.0 } else if i < 310 { 9950.0 } else { 10030.0 };
+            b.open = p;
+            b.close = p;
+        }
+        let v = serde_json::to_value(run(&rec, &bars)).unwrap();
+        let pm = &v["shadow"][1];
+        assert_eq!(pm["rest_pnl"], 0.0);
+        assert!(pm["single_pnl"].as_f64().is_some_and(|v| v > 0.0));
+        assert!(pm["timed_pnl"].as_f64().is_some_and(|v| v < 0.0));
+        assert!(pm["probability"].is_null());
+        bars.remove(250);
+        let v = serde_json::to_value(run(&rec, &bars)).unwrap();
+        assert!(v["shadow"][1]["single_pnl"].is_null());
     }
 
     #[test]
@@ -683,7 +748,7 @@ mod tests {
             event("10:00", Level::Warn, "분봉 조회 실패"),
         ];
         let s = Settings::default();
-        let r = compute(&record(trade(), Some(inst()), vec![]), &BTreeMap::new(), &[], &events, &s.mapping, &s.risk, &s.times, 0.001, 0.0);
+        let r = compute(crate::config::Market::Kr, &record(trade(), Some(inst()), vec![]), &BTreeMap::new(), &[], &events, &s.mapping, &s.risk, &s.times, 0.001, 0.0);
         assert_eq!(
             r.issues.iter().map(|i| (i.message.as_str(), i.count, i.first, i.last)).collect::<Vec<_>>(),
             [("분봉 조회 실패", 1, t("10:00"), t("10:00")), ("주문 실패", 3, t("12:52"), t("12:54"))],
@@ -785,7 +850,7 @@ mod tests {
         let s = Settings::default();
         let times = crate::config::Times { force_close: "15:00".into(), ..s.times.clone() };
         let day_bars = BTreeMap::from([("122630".to_string(), rising())]);
-        let r = compute(&record(trade(), Some(inst()), vec![]), &day_bars, &rising(), &[], &s.mapping, &s.risk, &times, 0.001, 0.0);
+        let r = compute(crate::config::Market::Kr, &record(trade(), Some(inst()), vec![]), &day_bars, &rising(), &[], &s.mapping, &s.risk, &times, 0.001, 0.0);
         assert_eq!(r.rules[1].label, "15:00까지 보유");
     }
 

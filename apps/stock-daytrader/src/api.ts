@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { mockApi } from "./mocks";
-import type { AccuracyReport, DashboardView, EngineInfo, EventLevel, HoldingsView, Market, Mode, RetroView, Settings, SystemLogView, TradeRow } from "./types";
+import type { AccuracyReport, ComparisonReport, DashboardView, EngineInfo, EventLevel, HoldingsView, Market, Mode, RetroView, Settings, SystemLogView, TradeRow } from "./types";
 
 export const isMock = !("__TAURI_INTERNALS__" in window);
 
@@ -32,6 +32,7 @@ export const api = {
     ? mockApi.getTrades(market, mode, from, to)
     : invoke<TradeRow[]>("get_trades", { market, mode, from, to }),
   getAccuracy: (market: Market, mode: Mode) => isMock ? mockApi.getAccuracy(market, mode) : invoke<AccuracyReport>("get_accuracy", { market, mode }),
+  getComparison: (mode: Mode) => isMock ? mockApi.getComparison(mode) : invoke<ComparisonReport>("get_comparison", { mode }),
   getRetro: (market: Market, mode: Mode, date: string) => isMock ? mockApi.getRetro(market, mode, date) : invoke<RetroView | null>("get_retro", { market, mode, date }),
   getHoldings: (market: Market, mode: Mode) => isMock ? mockApi.getHoldings(market, mode) : invoke<HoldingsView>("get_holdings", { market, mode }),
   getSystemLog: (market: Market, mode: Mode, from: string, to: string, level?: EventLevel, service?: string, text?: string) => isMock
