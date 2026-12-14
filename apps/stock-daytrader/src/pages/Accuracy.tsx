@@ -3,7 +3,7 @@ import { Card } from "../components/common/Card";
 import { StatCard } from "../components/common/StatCard";
 import { regimes } from "../components/dashboard/TradingPlan";
 import type { Market, Mode, ModelScore, Regime } from "../types";
-import { number, TableMessage, useScreenData } from "./screenControls";
+import { number, signedWon, TableMessage, tone, useScreenData, won } from "./screenControls";
 import "./screens.css";
 
 const REFRESH_MS = 60_000;
@@ -46,6 +46,57 @@ function ScoreTable({ title, all, recent, window }: { title: string; all: ModelS
   );
 }
 
+const COMBOS = ["A · 앙상블 + 레버리지(122630)", "B · 앙상블 + KODEX 200(069500)", "C · Opus 단독 + 레버리지(122630)", "D · Opus 단독 + KODEX 200(069500)"];
+
+function Pnl({ value }: { value: number }) {
+  return <span className={`screen-${tone(value)}`}>{signedWon(value)}</span>;
+}
+
+/** 국장 가상 4조합 누적 비교. 실제 주문과 무관한 분봉 재생 결과다. */
+function ComparisonPanel({ mode }: { mode: Mode }) {
+  const { data, error } = useScreenData(`comparison/${mode}`, () => api.getComparison(mode), REFRESH_MS);
+  if (!data) return <Card className="screen-panel"><h2>가상 4조합 누적 비교</h2><p role={error ? "alert" : "status"}>{error ?? "계산 중입니다."}</p></Card>;
+  const counted = data.days.filter((day) => day.results).length;
+  return (
+    <Card className="screen-panel">
+      <h2>가상 4조합 누적 비교</h2>
+      <p className="screen-dim">실제 주문 없이 그날 분봉으로 재생 · 수수료·슬리피지 반영 · 하락·횡보 종목은 공통 · 집계 {number(counted)}일 / 마감 {number(data.days.length)}일</p>
+      <div className="screen-table-scroll" tabIndex={0} role="region" aria-label="가상 4조합 누적 표">
+        <table className="screen-table">
+          <thead><tr>{["조합", "누적 손익", "거래", "승률", "최악의 날", "최대 낙폭"].map((column, index) => <th key={column} scope="col" className={index ? "screen-numeric" : undefined}>{column}</th>)}</tr></thead>
+          <tbody>
+            {data.totals.map((total, index) => (
+              <tr key={COMBOS[index]}>
+                <td><strong>{COMBOS[index]}</strong></td>
+                <td className="screen-numeric"><strong><Pnl value={total.pnl} /></strong></td>
+                <td className="screen-numeric">{number(total.trades)}</td>
+                <td className="screen-numeric">{pct(total.wins, total.trades)}</td>
+                <td className="screen-numeric">{total.worst_day === null ? "—" : <Pnl value={total.worst_day} />}</td>
+                <td className="screen-numeric">{total.max_drawdown ? `-${won(total.max_drawdown)}` : "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="screen-table-scroll" tabIndex={0} role="region" aria-label="가상 4조합 일별 표">
+        <table className="screen-table">
+          <thead><tr>{["날짜", "A", "B", "C", "D", "비고"].map((column, index) => <th key={column} scope="col" className={index && index < 5 ? "screen-numeric" : undefined}>{column}</th>)}</tr></thead>
+          <tbody>
+            {!data.days.length && <TableMessage columns={6}>마감한 날이 없습니다.</TableMessage>}
+            {data.days.map((day) => (
+              <tr key={day.date}>
+                <td className="screen-dim">{day.date.replace(/-/g, ".")}</td>
+                {[0, 1, 2, 3].map((index) => <td key={index} className="screen-numeric">{day.results ? <Pnl value={day.results[index].pnl} /> : <span className="screen-dim">—</span>}</td>)}
+                <td className="screen-dim">{[day.reason && `제외: ${day.reason}`, day.backfilled && "기록으로 재계산"].filter(Boolean).join(" · ")}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  );
+}
+
 export default function Accuracy({ market, mode }: { market: Market; mode: Mode }) {
   const { data, error } = useScreenData(`${market}/${mode}`, () => api.getAccuracy(market, mode), REFRESH_MS);
 
@@ -77,6 +128,7 @@ export default function Accuracy({ market, mode }: { market: Market; mode: Mode 
         <StatCard label="최고 모델(오전 전체)" value={best ? pct(best.hits, best.total) : "—"}
           detail={best ? `${best.model_id}${ties > 1 ? ` 외 동률 ${ties - 1}개` : ""}` : "채점된 판단 없음"} />
       </div>
+      {market === "Kr" && <ComparisonPanel mode={mode} />}
       <ScoreTable title="모델별 적중률 · 오전 판단" all={data.morning} recent={data.morning_recent} window={data.window} />
       <ScoreTable title="모델별 적중률 · 정오 판단" all={data.midday} recent={data.midday_recent} window={data.window} />
       <Card className="screen-panel">

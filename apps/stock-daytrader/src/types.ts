@@ -268,3 +268,17 @@ export interface ModeSummary {
   realized_pnl_krw: number; order_failures: number; top_failure: string | null; exit: string | null;
 }
 export interface RetroView { retro: Retro; notes: RetroNote[]; modes: ModeSummary[] }
+
+export interface ComparisonOutcome { pnl: number; trades: number; wins: number }
+
+export interface ComparisonDay {
+  date: string;
+  results: [ComparisonOutcome, ComparisonOutcome, ComparisonOutcome, ComparisonOutcome] | null;
+  reason: string | null;
+  backfilled: boolean;
+  budget: number;
+}
+
+export interface ComparisonTotal { pnl: number; trades: number; wins: number; worst_day: number | null; max_drawdown: number }
+
+export interface ComparisonReport { days: ComparisonDay[]; totals: ComparisonTotal[] }

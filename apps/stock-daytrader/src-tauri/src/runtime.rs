@@ -836,7 +836,7 @@ fn external_reject(why: &str) -> Option<&'static str> {
     EXTERNAL_REJECTS.iter().find(|(code, _)| why.contains(code)).map(|(_, cause)| *cause)
 }
 
-fn plan_for(settings: &Settings, date: NaiveDate, decision: Decision) -> DayPlan {
+pub(crate) fn plan_for(settings: &Settings, date: NaiveDate, decision: Decision) -> DayPlan {
     let decision = match decision {
         Decision::Trade { regime: Regime::Sideways, share, voters } if settings.rest_on_sideways() => {
             Decision::Rest { reason: RestReason::SidewaysVote { share, voters, instrument: settings.mapping.sideways.clone() } }
@@ -998,10 +998,11 @@ fn save_bars(day_dir: &Path, name: &str, bars: &BTreeMap<NaiveTime, Bar>) -> any
     storage::write_json_atomic(&path, &v)
 }
 
-/// 전략 비교용으로 모으는 상승·하락·횡보 종목
+/// 전략 비교용으로 모으는 상승·하락·횡보 종목. 국장은 가상 4조합의 상승 종목도 모은다.
 fn comparison_codes(settings: &Settings) -> BTreeSet<String> {
     let m = &settings.mapping;
-    [&m.up, &m.down, &m.sideways].into_iter().map(|i| i.code.clone()).collect()
+    let fixed = if settings.market == Market::Kr { &crate::comparison::UP_CODES[..] } else { &[] };
+    [&m.up, &m.down, &m.sideways].into_iter().map(|i| i.code.clone()).chain(fixed.iter().map(|c| c.to_string())).collect()
 }
 
 /// 오늘 앞 실행이 저장해 둔 비교용 분봉(지수와 비교 종목)
@@ -2081,6 +2082,12 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
         let Some(record) = self.save_journal(true) else { return };
         record_event(self.dir, Level::Info, "Storage", "일지 저장", Some(self.date.to_string()));
+        if self.collects() {
+            let day = crate::comparison::settle(self.dir, self.settings, &record, false);
+            if let Err(e) = crate::comparison::save(self.dir, &day) {
+                record_event(self.dir, Level::Warn, "Storage", "가상 4조합 비교 저장 실패", Some(format!("{e:#}")));
+            }
+        }
         if (self.may_write)(ContextWrite::Latest) {
             let written = journal::load_all(self.dir).and_then(|h| {
                 context::write_latest(self.shared_dir, &context::build(&h, &self.settings.context, self.settings.vote.window_days, now))
@@ -2535,6 +2542,20 @@ mod tests {
         let bars_dir = day.dir.path().join(format!("bars/{}", date()));
         for name in ["kospi200", "122630", "252670", "069500", "gaps"] {
             assert!(bars_dir.join(format!("{name}.json")).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn kr_close_persists_comparison_and_collects_fixed_etfs_with_custom_mapping() {
+        let mut day = Day::new();
+        day.settings.mapping.up.code = "123456".into();
+        day.settings.mapping.sideways.code = "234567".into();
+        let path = day.dir.path().join(format!("comparison/{}.json", date()));
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        day.run_on(&mut rx, |_| assert!(!path.exists(), "장중에는 비교 원장에 쓰지 않는다"));
+        assert!(path.exists(), "마감 후 비교 원장에 쓴다");
+        for code in ["122630", "069500"] {
+            assert!(day.bars_dir().join(format!("{code}.json")).exists(), "{code}");
         }
     }
 

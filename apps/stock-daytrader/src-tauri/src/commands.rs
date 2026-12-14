@@ -315,6 +315,14 @@ pub fn get_accuracy(market: Market, mode: TradingMode) -> Result<crate::accuracy
     Ok(crate::accuracy::report(&records, settings.vote.window_days))
 }
 
+/// 국장 가상 4조합(앙상블·Opus 단독 × 2배·1배) 누적 비교
+#[tauri::command]
+pub fn get_comparison(mode: TradingMode) -> Result<crate::comparison::ComparisonReport, String> {
+    // runtime처럼 엔진 모드를 넣어야 쉼·보유 시간 규칙을 그 엔진 것으로 읽는다.
+    let settings = Settings { mode, ..config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_engine(Market::Kr, mode) };
+    crate::comparison::report(&engine_dir(Market::Kr, mode), &settings).map_err(|e| format!("{e:#}"))
+}
+
 #[derive(Default, Serialize)]
 struct EventCounts {
     info: usize,
