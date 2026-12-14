@@ -51,9 +51,9 @@ pub enum OrderKind {
 impl Market {
     pub const ALL: [Market; 4] = [Market::Kr, Market::Us, Market::Btc, Market::BtcUs];
 
-    /// 그 시장에 있는 엔진인지. 모의투자는 국장(KIS)에만 있다.
+    /// 그 시장에 있는 엔진인지. 모의투자는 국장(KIS)과 업비트 비트코인(가상 체결)에만 있다.
     pub fn has_engine(self, mode: TradingMode) -> bool {
-        self == Market::Kr || mode == TradingMode::Live
+        matches!(self, Market::Kr | Market::Btc) || mode == TradingMode::Live
     }
 
     /// 시각·거래일·통화 기준(한국은 국장, 미국은 미장과 같다)
@@ -175,6 +175,20 @@ pub struct BtcSettings {
     /// 월 손실 한도 기준 금액(업비트 원, ETF 달러). 계좌에 직접 보유분이 섞여 계좌 평가액 대신 이 값 + 이번 달 일지 손익을 본다. 0이면 거래하지 않는다.
     #[serde(default)]
     pub monthly_base: f64,
+}
+
+/// 비트코인 모의 엔진의 가상 계좌. 시작 원화는 장부 파일이 없을 때만 쓴다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BtcPaper {
+    pub cash_krw: f64,
+    /// 업비트 KRW 마켓 수수료율
+    pub fee_rate: f64,
+}
+
+impl Default for BtcPaper {
+    fn default() -> Self {
+        Self { cash_krw: 1_000_000.0, fee_rate: 0.0005 }
+    }
 }
 
 impl BtcSettings {
@@ -337,6 +351,9 @@ pub struct Settings {
     /// 국장 실전 엔진 증권사. 엔진이 꺼져 있을 때만 바꿀 수 있다.
     #[serde(default)]
     pub kr_live_broker: BrokerKind,
+    /// 비트코인 모의 엔진의 가상 계좌
+    #[serde(default)]
+    pub btc_paper: BtcPaper,
     /// 국장 실전 매수 주문 방식. 엔진이 꺼져 있을 때만 바꿀 수 있다.
     #[serde(default)]
     pub kr_live_order: OrderKind,
@@ -642,6 +659,7 @@ impl Default for Settings {
             backfill_pages_per_tick: default_backfill_pages_per_tick(),
             us: UsSettings::default(),
             kr_live_broker: BrokerKind::Kis,
+            btc_paper: BtcPaper::default(),
             kr_live_order: OrderKind::Market,
             kr_afternoon_hold_minutes: default_kr_afternoon_hold(),
             kr_limit_offset_pct: default_kr_limit_offset_pct(),
@@ -751,6 +769,12 @@ pub fn save_state(dir: &Path, s: &RuntimeState) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paper_engines_exist_for_kr_and_upbit_btc_only() {
+        assert!(Market::Btc.has_engine(TradingMode::Paper) && Market::Kr.has_engine(TradingMode::Paper));
+        assert!(!Market::BtcUs.has_engine(TradingMode::Paper) && !Market::Us.has_engine(TradingMode::Paper));
+    }
 
     #[test]
     fn kr_limit_price_rounds_up_to_tick() {

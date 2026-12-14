@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState, type FormEvent } from "react";
 import { api, errorText, isMock } from "../../api";
 import { marketDate, marketTime } from "../../clock";
-import { isBtc, isUsZone, marketFormat, marketLabel, qtyUnit } from "../../market";
+import { hasPaper, isBtc, isUsZone, marketFormat, marketLabel, qtyUnit } from "../../market";
 import { loadTheme, saveTheme, type ThemePref } from "../../theme";
 import type { EngineInfo, Market, Mode, Settings } from "../../types";
 import { Badge } from "../common/Badge";
@@ -18,7 +18,7 @@ const blankCredentials = { key: "", secret: "", account: "" };
 const blankToss = { id: "", secret: "", account: "" };
 const blankUpbit = { access: "", secret: "" };
 /** 모의투자는 국장에만 있다. */
-const engineModes = (market: Market) => market === "Kr" ? modes : (["Live"] as const);
+const engineModes = (market: Market) => hasPaper(market) ? modes : (["Live"] as const);
 const tabs = [["basic", "기본 설정"], ["slack", "Slack"], ["keys", "API 키"]] as const;
 const brokerLabel = { Kis: "한국투자증권", Toss: "토스증권", Upbit: "업비트" };
 const orderLabel = { Market: "시장가", Limit: "지정가" };
@@ -496,7 +496,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                 <div className="engine-row" key={`${targetMarket}/${target}`}>
                   <div className="engine-name">
                     <b>{marketLabel[targetMarket]} {modeLabel[target]}</b>
-                    {engine && <Badge tone={engine.has_keys ? "success" : "muted"}>{engine.has_keys ? "키 등록됨" : "키 미등록"}</Badge>}
+                    {engine && (targetMarket === "Btc" && target === "Paper" ? <Badge tone="muted">키 불필요(시세만)</Badge> : <Badge tone={engine.has_keys ? "success" : "muted"}>{engine.has_keys ? "키 등록됨" : "키 미등록"}</Badge>)}
                   </div>
                   {switchable && settings ? (
                     <select className="field" aria-label="국장 실전 증권사" value={settings.kr_live_broker} disabled={busy || krLiveLocked(engine)}
@@ -681,10 +681,22 @@ function BtcFields({ settings, market, onChange }: { settings: Settings; market:
         onChange={(event) => setVolume({ min_ratio: Number(event.target.value) })} />
       <small>직전 {btc.volume.window_min}분 거래량이 최근 {btc.volume.lookback_days}개 기록일 같은 구간 중앙값의 이 배수보다 적으면 새로 사지 않습니다.</small>
     </label>
+    {market === "Btc" && <>
+      <label>비트코인 모의 시작 원화 (원)
+        <input className="field" type="number" min="0" step="1" required value={settings.btc_paper.cash_krw}
+          onChange={(event) => onChange({ ...settings, btc_paper: { ...settings.btc_paper, cash_krw: Number(event.target.value) } })} />
+        <small>모의 엔진 폴더에 가상 장부가 없을 때만 씁니다. 이미 거래한 가상 잔고는 바꾸지 않습니다.</small>
+      </label>
+      <label>비트코인 모의 수수료율
+        <input className="field" type="number" min="0" step="any" required value={settings.btc_paper.fee_rate}
+          onChange={(event) => onChange({ ...settings, btc_paper: { ...settings.btc_paper, fee_rate: Number(event.target.value) } })} />
+        <small>가상 체결 금액에 매수·매도마다 곱합니다. 업비트 원화 마켓은 0.0005입니다.</small>
+      </label>
+    </>}
     <label>{marketLabel[market]} 월 손실 기준 금액 ({currency[market]})
       <input className="field" type="number" min="0" step="any" required value={btc.monthly_base}
         onChange={(event) => set({ monthly_base: Number(event.target.value) })} />
-      <small>이번 달 자동매매 손익이 이 금액의 월 누적 손실 한도(%)에 닿으면 정지합니다. 0이면 거래하지 않습니다.</small>
+      <small>이번 달 자동매매 손익이 이 금액의 월 누적 손실 한도(%)에 닿으면 정지합니다. 0이면 거래하지 않습니다.{market === "Btc" && " 실전 엔진만 씁니다. 모의는 가상 계좌 평가액으로 봅니다."}</small>
     </label>
     <label>거래량 비교 기록일 수
       <input className="field" type="number" min="1" step="1" required value={btc.volume.lookback_days}

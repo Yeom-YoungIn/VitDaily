@@ -743,10 +743,11 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
         return rest(RestReason::Halted);
     }
     let month = format!("{:04}-{:02}", date.year(), date.month());
-    // 계좌에 직접 보유분이 섞인 미장·비트코인은 기준 금액 + 이번 달 일지 손익을 평가액으로 본다.
+    // 계좌에 직접 보유분이 섞인 미장·비트코인은 기준 금액 + 이번 달 일지 손익을 평가액으로 본다. 비트코인 모의는 가상 계좌 평가액을 본다.
     let base = match s.market {
         Market::Us => Some(("미장", s.us.monthly_base_usd)),
-        Market::Btc => Some(("비트코인", s.btc.monthly_base)),
+        Market::Btc if s.mode == TradingMode::Live => Some(("비트코인", s.btc.monthly_base)),
+        Market::Btc => None,
         Market::BtcUs => Some(("비트코인 ETF", s.btc_us.monthly_base)),
         Market::Kr => None,
     };
@@ -2248,6 +2249,10 @@ mod tests {
 
     /// `history`가 있으면 전날 KRW-BTC 분봉(분당 그 거래대금)을 남겨 두고 돌린다. 오늘 분봉 거래대금은 분당 1이다.
     fn run_btc_day_with(regime: Regime, midday: Option<Regime>, history: Option<u64>, monthly_base: f64) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        run_btc_engine_day(regime, midday, history, monthly_base, TradingMode::Live)
+    }
+
+    fn run_btc_engine_day(regime: Regime, midday: Option<Regime>, history: Option<u64>, monthly_base: f64, mode: TradingMode) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
         let dir = tempfile::tempdir().unwrap();
         if let Some(v) = history {
             let day = (9 * 60..=15 * 60 + 30).map(|m| (t(m / 60, m % 60), Bar { time: t(m / 60, m % 60), open: 1e8, high: 1e8, low: 1e8, close: 1e8, volume: v })).collect();
@@ -2261,10 +2266,10 @@ mod tests {
         let mut broker = FakeBroker::new(bars.clone(), bars, 10_000_000.0);
         broker.amount_units = 1.0;
         let mut settings = Settings::default();
-        settings.btc.engines.live.daily_budget_krw = 1_000_000;
+        settings.btc.engines.get_mut(mode).daily_budget_krw = 1_000_000;
         settings.btc.monthly_base = monthly_base;
-        settings.mode = TradingMode::Live;
-        let settings = settings.for_engine(Market::Btc, TradingMode::Live);
+        settings.mode = mode;
+        let settings = settings.for_engine(Market::Btc, mode);
         let mut ticks = vec![t(8, 50)];
         ticks.extend((9 * 60..=15 * 60 + 30).map(|m| t(m / 60, m % 60)));
         let ticks = ticks.into_iter().inspect(|n| *broker.now.lock().unwrap() = Some(*n));
@@ -2313,6 +2318,12 @@ mod tests {
         assert!(messages.iter().any(|(_, m)| m.contains("비트코인 월 손실 기준 금액")), "{messages:?}");
         let month = format!("{:04}-{:02}", date().year(), date().month());
         assert!(monthly_halt(1_000_000.0, us_month_value("비트코인", 1_000_000.0, &[(date(), -90_000.0)], &month).unwrap(), &Settings::default().btc.engines.live.risk), "기준 + 이번 달 손익으로 8% 넘게 줄면 정지");
+    }
+
+    #[test]
+    fn btc_paper_judges_monthly_loss_on_virtual_account_without_live_base() {
+        let (_, broker, _) = run_btc_engine_day(Regime::Up, None, None, 0.0, TradingMode::Paper);
+        assert_eq!(broker.fills.lock().unwrap().len(), 2, "실전 월 기준 금액이 없어도 모의는 가상 계좌 평가액으로 거래한다");
     }
 
     #[test]

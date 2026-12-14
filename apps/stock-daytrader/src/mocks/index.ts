@@ -42,6 +42,7 @@ let settings: Settings = {
   },
   vote: { window_days: 20, top_k: 3, min_share: 0.6, use_confidence: false },
   kr_live_broker: "Kis",
+  btc_paper: { cash_krw: 1_000_000, fee_rate: 0.0005 },
   kr_live_order: "Market",
   kr_afternoon_hold_minutes: 45,
   kr_limit_offset_pct: 0.3,

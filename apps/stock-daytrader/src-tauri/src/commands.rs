@@ -469,7 +469,8 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
                 let toss = || crate::toss::load_credentials(&Keychain).ok().flatten().is_some();
                 match (market, mode) {
                     (Market::Us | Market::BtcUs, _) => toss(),
-                    (Market::Btc, _) => crate::upbit::load_credentials(&Keychain).ok().flatten().is_some(),
+                    (Market::Btc, TradingMode::Paper) => true,
+                    (Market::Btc, TradingMode::Live) => crate::upbit::load_credentials(&Keychain).ok().flatten().is_some(),
                     // 국장 토스도 KOSPI200 분봉은 KIS 실전 키로 받는다.
                     (Market::Kr, TradingMode::Live) if s.kr_live_broker == config::BrokerKind::Toss => toss() && kis(TradingMode::Live),
                     (Market::Kr, _) => kis(mode),

@@ -188,6 +188,7 @@ export interface Settings {
   /** 국장 실전 증권사. 엔진이 꺼져 있을 때만 바꿀 수 있다 */
   kr_live_broker: "Kis" | "Toss";
   /** 국장 실전 매수 주문 방식(매도는 항상 시장가). 엔진이 꺼져 있을 때만 바꿀 수 있다 */
+  btc_paper: { cash_krw: number; fee_rate: number };
   kr_live_order: "Market" | "Limit";
   kr_afternoon_hold_minutes: number;
   /** 지정가 매수 여유(%). 일반 종목 */

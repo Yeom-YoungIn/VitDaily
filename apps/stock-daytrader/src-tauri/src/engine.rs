@@ -31,7 +31,8 @@ pub fn prefix((market, mode): EngineKey) -> &'static str {
         (Market::Kr, TradingMode::Live) => "[실전]",
         (Market::Us, TradingMode::Paper) => "[미장 모의]",
         (Market::Us, TradingMode::Live) => "[미장 실전]",
-        (Market::Btc, _) => "[비트코인]",
+        (Market::Btc, TradingMode::Paper) => "[비트코인 모의]",
+        (Market::Btc, TradingMode::Live) => "[비트코인]",
         (Market::BtcUs, _) => "[비트코인 ETF]",
     }
 }
@@ -285,7 +286,7 @@ pub async fn launch(
         notify(&app, key, &format!("자동매매가 시작되지 않았습니다(설정 또는 {name} 자격증명 확인): {e:#}"));
     };
     if !market.has_engine(mode) {
-        let e = anyhow::anyhow!("모의투자는 국장에만 있습니다");
+        let e = anyhow::anyhow!("모의투자는 국장과 비트코인에만 있습니다");
         fail("증권사", &e);
         return Err(e);
     }
@@ -295,6 +296,13 @@ pub async fn launch(
         use std::time::Duration;
         KisClient::from_keyring(mode, &engine_dir(Market::Kr, mode), Duration::from_millis(settings.kis_min_interval_ms), settings.kis_rate_limit_retries, Duration::from_millis(settings.kis_rate_limit_backoff_ms))
     };
+    if key == (Market::Btc, TradingMode::Paper) {
+        // 모의는 업비트 키를 읽지 않는다. 키 없는 클라이언트는 시세만 받고 주문은 가상 장부가 맡는다.
+        let quotes = crate::upbit::UpbitClient::new(None, market, edir.clone()).inspect_err(|e| fail("업비트 시세", e))?;
+        ENGINE.scope(prefix(key), quotes.check_connection()).await.inspect_err(|e| fail("업비트 시세", e))?;
+        let broker = crate::paper_upbit::PaperUpbit::new(quotes, edir.clone(), &settings.btc_paper).inspect_err(|e| fail("가상 장부", e))?;
+        return Ok(engine_run(app, shared, key, broker, view, rx, "업비트 시세·가상 체결"));
+    }
     if market == Market::Btc {
         let creds = crate::upbit::load_credentials(&Keychain)
             .and_then(|c| c.ok_or_else(|| anyhow::anyhow!("키체인 {}/{} 없음", crate::kis::KEYRING_SERVICE, crate::upbit::UPBIT_ACCOUNT)))
