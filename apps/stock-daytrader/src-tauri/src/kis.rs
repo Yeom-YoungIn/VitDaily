@@ -371,6 +371,20 @@ impl KisClient {
 }
 
 impl Broker for KisClient {
+    async fn kr_cash_qty(&self, code: &str, price: Option<u64>) -> anyhow::Result<Option<u64>> {
+        let (cano, product) = self.account();
+        // KIS는 미수 없는 전량 매수 가능 수량을 시장가 구분으로 조회하도록 한다.
+        let query = [
+            ("CANO", cano), ("ACNT_PRDT_CD", product), ("PDNO", code.to_owned()),
+            ("ORD_UNPR", price.unwrap_or(0).to_string()), ("ORD_DVSN", "01".into()),
+            ("CMA_EVLU_AMT_ICLD_YN", "N".into()), ("OVRS_ICLD_YN", "N".into()),
+        ];
+        let (v, _) = self.get(&self.events_dir, self.base(),
+            "/uapi/domestic-stock/v1/trading/inquire-psbl-order",
+            self.tr("TTTC8908R", "VTTC8908R"), &query, "").await?;
+        Ok(Some(qty(&v["output"], "nrcvb_buy_qty")?))
+    }
+
     async fn is_trading_day(&self, date: NaiveDate) -> anyhow::Result<bool> {
         if self.mode == TradingMode::Paper {
             // 국내휴장일조회는 모의투자 미지원이고 실전 키가 따로 필요하다.

@@ -181,6 +181,45 @@ function Pnl({ value }: { value: number | null }) {
   return value == null ? <span className="screen-dim">—</span> : <span className={`tone-${tone(value)}`}>{signedMoney(value)}</span>;
 }
 
+function Shadow({ retro }: { retro: RetroData }) {
+  if (!retro.shadow?.length) return null;
+  const percent = (v: number | null) => v == null ? "—" : (100 * v).toFixed(1) + "%";
+  return (
+    <Card className="screen-panel">
+      <h2>국내 전략 모의 비교</h2>
+      <p className="screen-dim">각 구간 시작부터 청산까지 미보유 상태로 따로 계산합니다. 수수료와 슬리피지를 반영하며 분봉이 부족하면 —로 표시합니다.</p>
+      {retro.shadow.map((s) => {
+        const rows: [string, number | null][] = [
+          ["선택 장세의 현재 전략", s.baseline],
+          [`확률 차이 ${(100 * s.min_gap).toFixed(1)}%p 미만 관망`, s.filtered_pnl],
+        ];
+        if (s.rest_pnl != null) rows.push(["오후 횡보 관망", s.rest_pnl], ["첫 진입만", s.single_pnl],
+          [`첫 진입 후 최대 ${s.hold_minutes}분 보유`, s.timed_pnl]);
+        if (s.one_x_pnl != null || s.two_x_pnl != null) rows.push(["상승 전략 · KODEX 200", s.one_x_pnl], ["상승 전략 · KODEX 레버리지", s.two_x_pnl]);
+        return (
+          <section key={String(s.afternoon)} className="retro-picks">
+            <h3>{s.afternoon ? "재계획부터" : "개장부터"} · {regimeLabel(s.regime)}</h3>
+            <p>채점 기준 지수 {s.score_index?.toFixed(2) ?? "—"} · 구간 시작 지수 {s.execution_index?.toFixed(2) ?? "—"} · {s.close_time}까지 지수 등락률 {s.execution_return_pct == null ? "—" : signedPct(s.execution_return_pct)}</p>
+            <p>득표율 {percent(s.vote_share)} · 평균 예측 확률 {percent(s.probability)} ({s.forecasts}개) · 다른 방향 최고 확률과의 차이 {s.gap == null ? "—" : (100 * s.gap).toFixed(1) + "%p"}</p>
+            <table className="screen-table">
+              <thead><tr><th>비교 조건</th><th className="screen-numeric">모의 손익</th></tr></thead>
+              <tbody>{rows.map(([label, value]) => <tr key={label}><td>{label}</td><td className="screen-numeric"><Pnl value={value} /></td></tr>)}</tbody>
+            </table>
+            {s.models.length > 0 && <details>
+              <summary>모델별 모의 손익과 기여도</summary>
+              <p className="screen-dim">기여도는 전체 단순 과반수 전략 손익에서 해당 모델을 뺀 과반수 전략 손익을 뺀 값입니다. 과반 미달은 관망으로 계산합니다.</p>
+              <div className="screen-table-scroll"><table className="screen-table">
+                <thead><tr><th>모델</th><th className="screen-numeric">단독 손익</th><th className="screen-numeric">기여도</th></tr></thead>
+                <tbody>{s.models.map((m) => <tr key={m.model}><td>{m.model}</td><td className="screen-numeric"><Pnl value={m.pnl} /></td><td className="screen-numeric"><Pnl value={m.contribution} /></td></tr>)}</tbody>
+              </table></div>
+            </details>}
+          </section>
+        );
+      })}
+    </Card>
+  );
+}
+
 function Instruments({ retro }: { retro: RetroData }) {
   return (
     <Card className="screen-panel">
@@ -255,6 +294,7 @@ export default function Retro({ market, mode }: { market: Market; mode: Mode }) 
   const afterword = (
     <>
       <Scoring retro={retro} />
+      <Shadow retro={retro} />
       <Instruments retro={retro} />
       <Issues retro={retro} />
       <NotesSection notes={notes} />

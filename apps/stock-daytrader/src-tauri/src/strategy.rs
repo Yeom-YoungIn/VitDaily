@@ -35,6 +35,7 @@ pub enum Signal {
 
 /// 하루에 한 인스턴스를 쓴다. 손절·강제 정리는 DaySession 몫이라 여기서 판단하지 않는다.
 pub trait Strategy: Send {
+    fn rejected_entry(&mut self) {}
     fn on_bar(&mut self, bar: &Bar, ctx: &BarContext) -> Signal;
 }
 
@@ -82,6 +83,10 @@ struct OpeningRangeBreakout {
 }
 
 impl Strategy for OpeningRangeBreakout {
+    fn rejected_entry(&mut self) {
+        self.entered = false;
+    }
+
     fn on_bar(&mut self, bar: &Bar, ctx: &BarContext) -> Signal {
         let (start, high) = self.range.get_or_insert((bar.time, bar.high));
         if bar.time < *start + chrono::Duration::minutes(self.minutes as i64) {

@@ -31,6 +31,10 @@ const btcRiskFields = [
   ["invalidation_move_pct", "판단 틀림 기준 (%)", false],
   ["invalidation_confirm_bars", "판단 틀림 확인 분봉 수", true],
 ] as const;
+const shadowFields = [
+  ["shadow_hold_minutes", "회고 전용 · 보유 시간 (분)", true],
+  ["shadow_min_gap", "회고 전용 · 최소 확률 차이 (0~1)", false],
+] as const;
 const riskFields = [
   ["per_trade_stop_pct", "거래별 손절 (%)", false],
   ["trailing_start_pct", "트레일링 익절 시작 (%)", false],
@@ -413,7 +417,14 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                     <small>{budgetText(targetMarket, current[key].daily_budget_krw)}</small>
                   </label>;
                 }))}
-                {[...riskFields, ...(isBtc(market) ? btcRiskFields : [])].map(([key, label, integer]) => {
+                {market === "Kr" && editMode === "Live" && (
+                  <label>실전 · 오후 횡보 최대 보유 시간 (분)
+                    <input className="field" type="number" min="1" step="1" required value={settings.kr_afternoon_hold_minutes}
+                      onChange={(event) => setSettings({ ...settings, kr_afternoon_hold_minutes: Number(event.target.value) })} />
+                    <small>정오 재계획 후 첫 체결부터 계산합니다. 청산 후에는 오후 횡보에 다시 진입하지 않습니다.</small>
+                  </label>
+                )}
+                {[...riskFields, ...(market === "Kr" ? shadowFields : []), ...(isBtc(market) ? btcRiskFields : [])].map(([key, label, integer]) => {
                   const engineKey = modeKey[editMode];
                   const current = engineSettings(settings, market);
                   const update = (value: number) => {
@@ -421,7 +432,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                     setSettings(withEngines(settings, market, next));
                   };
                   return <label key={key}>{label}
-                    <input className="field" type="number" min={integer ? 1 : 0} step={integer ? 1 : "any"} required value={current[engineKey].risk[key]}
+                    <input className="field" type="number" min={integer ? 1 : 0} max={key === "shadow_min_gap" ? 1 : undefined} step={integer ? 1 : "any"} required value={current[engineKey].risk[key]}
                       onChange={(event) => update(Number(event.target.value))} />
                   </label>;
                 })}

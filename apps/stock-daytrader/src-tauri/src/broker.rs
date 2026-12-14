@@ -83,6 +83,9 @@ pub trait Broker: Send + Sync {
     fn comparison_index_bars(&self) -> impl Future<Output = Option<anyhow::Result<Vec<Bar>>>> + Send {
         async { None }
     }
+    fn kr_cash_qty(&self, _code: &str, _price: Option<u64>) -> impl Future<Output = anyhow::Result<Option<u64>>> + Send {
+        async { Ok(None) }
+    }
     /// 즉시 체결을 노리는 주문(국장 시장가, 미장은 시장가가 없어 현재가에 여유를 둔 지정가). 주문번호를 돌려준다
     fn market_buy(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
     fn market_sell(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send;
@@ -146,6 +149,9 @@ impl<B: Broker> Broker for std::sync::Arc<B> {
     fn minute_bars_at(&self, code: &str, end: NaiveTime) -> impl Future<Output = anyhow::Result<MinuteBars>> + Send {
         (**self).minute_bars_at(code, end)
     }
+    fn kr_cash_qty(&self, code: &str, price: Option<u64>) -> impl Future<Output = anyhow::Result<Option<u64>>> + Send {
+        (**self).kr_cash_qty(code, price)
+    }
     fn market_buy(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send {
         (**self).market_buy(code, qty)
     }
@@ -200,6 +206,8 @@ pub(crate) mod fake {
         pub bars: Mutex<Vec<Bar>>,
         pub index_bars: Mutex<Vec<Bar>>,
         pub cash: Mutex<f64>,
+        pub buy_cap: Mutex<Option<u64>>,
+        pub cap_error: bool,
         pub positions: Mutex<Vec<Position>>,
         pub fills: Mutex<Vec<Fill>>,
         pub fail_next_sells: AtomicU32,
@@ -236,6 +244,8 @@ pub(crate) mod fake {
                 bars: Mutex::new(bars),
                 index_bars: Mutex::new(index_bars),
                 cash: Mutex::new(cash),
+                buy_cap: Mutex::new(None),
+                cap_error: false,
                 positions: Mutex::new(Vec::new()),
                 fills: Mutex::new(Vec::new()),
                 fail_next_sells: AtomicU32::new(0),
@@ -306,6 +316,10 @@ pub(crate) mod fake {
     }
 
     impl Broker for FakeBroker {
+        async fn kr_cash_qty(&self, _: &str, _: Option<u64>) -> anyhow::Result<Option<u64>> {
+            anyhow::ensure!(!self.cap_error, "injected lookup failure");
+            Ok(*self.buy_cap.lock().unwrap())
+        }
         async fn is_trading_day(&self, _date: NaiveDate) -> anyhow::Result<bool> {
             Ok(self.trading_day)
         }

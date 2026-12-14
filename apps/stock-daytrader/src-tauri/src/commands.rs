@@ -286,7 +286,7 @@ pub fn get_retro(market: Market, mode: TradingMode, date: NaiveDate, engines: St
     }
     let index = read_bars(crate::runtime::index_bars_name(market))?;
     let events = crate::events::query(&dir, market, date, date, None, None, None);
-    let retro = crate::retro::compute(&record, &day_bars, &index, &events, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate, settings.backtest_slippage_pct);
+    let retro = crate::retro::compute(market, &record, &day_bars, &index, &events, &settings.mapping, &settings.risk, &settings.times, settings.fee_rate, settings.backtest_slippage_pct);
     let other_mode = match mode {
         TradingMode::Paper => TradingMode::Live,
         TradingMode::Live => TradingMode::Paper,
@@ -566,6 +566,9 @@ fn validate_risk(settings: &Settings) -> Result<(), String> {
         ("비트코인", "실전 투자", &btc.live.risk),
         ("비트코인 ETF", "실전 투자", &btc_us.live.risk),
     ] {
+        if market == "국장" && (!(0.0..=1.0).contains(&r.shadow_min_gap) || r.shadow_hold_minutes == 0) {
+            return Err(format!("국장 {mode} 회고 보유 시간은 1분 이상, 확률 차이는 0~1이어야 합니다."));
+        }
         let pcts = [r.per_trade_stop_pct, r.daily_loss_pct, r.invalidation_move_pct, r.sideways_invalidation_pct, r.monthly_loss_pct];
         if pcts.iter().any(|p| !(*p > 0.0)) || r.max_entries_per_day == 0 || r.buy_retry_cooldown_min == 0 || r.invalidation_confirm_bars == 0 {
             return Err(format!("{market} {mode} 위험 한도는 0보다 커야 합니다. {market} 화면의 설정에서 ‘{mode}’ 탭을 확인하세요."));
@@ -943,6 +946,16 @@ mod tests {
         let mut s = Settings::default();
         s.engines.paper.risk.daily_loss_pct = 0.0;
         assert!(validate_risk(&s).is_err(), "국장 모의 엔진의 위험 한도도 검증한다");
+    }
+
+    #[test]
+    fn rejects_invalid_shadow_settings() {
+        let mut s = Settings::default();
+        s.engines.live.risk.shadow_min_gap = 1.1;
+        assert!(validate_risk(&s).is_err());
+        s.engines.live.risk.shadow_min_gap = 0.0;
+        s.engines.live.risk.shadow_hold_minutes = 0;
+        assert!(validate_risk(&s).is_err());
     }
 
     #[test]

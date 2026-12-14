@@ -55,6 +55,8 @@ pub struct DaySession {
     entries: u32,
     /// 결과를 모르는 매수가 있으면 이중 진입을 막으려고 그날 신규 진입을 끊는다.
     entries_blocked: bool,
+    afternoon_range_limit: Option<chrono::Duration>,
+    afternoon_range_fill: Option<NaiveTime>,
     /// 마지막으로 매수를 낸 분봉 시각
     last_buy_at: Option<NaiveTime>,
     /// 외부 요인 매수 거절 뒤 다시 매수할 수 있는 분봉 시각
@@ -104,6 +106,8 @@ impl DaySession {
             ended: None,
             entries: 0,
             entries_blocked: false,
+            afternoon_range_limit: None,
+            afternoon_range_fill: None,
             last_buy_at: None,
             buy_retry_at: None,
             realized: 0.0,
@@ -123,6 +127,26 @@ impl DaySession {
     pub fn configure_orders(&mut self, fractional: bool, force_close: NaiveTime) {
         self.fractional = fractional;
         self.times.force_close = force_close;
+    }
+
+    pub(crate) fn limit_afternoon_range(&mut self, minutes: std::num::NonZeroU32) {
+        if matches!(self.strategy, Some((Regime::Sideways, _)))
+            && self.plan.instrument.as_ref().is_some_and(|i| matches!(i.strategy, StrategyKind::RangeRevert { .. }))
+        {
+            self.afternoon_range_limit = Some(chrono::Duration::minutes(minutes.get().into()));
+        }
+    }
+
+    pub(crate) fn timed_exit(&mut self, now: NaiveTime) -> Vec<Action> {
+        let (Some(start), Some(limit)) = (self.afternoon_range_fill, self.afternoon_range_limit) else {
+            return vec![];
+        };
+        if self.pending.is_some() || self.holding.is_none() || self.carry.is_some()
+            || self.ended.is_some() || now >= self.times.force_close || now - start < limit
+        {
+            return vec![];
+        }
+        self.sell(self.exiting.unwrap_or(Some(ExitReason::HoldingTimeout)))
     }
 
     pub fn on_bar(&mut self, bar: &Bar, index_open: f64, index_last: f64) -> Vec<Action> {
@@ -208,6 +232,7 @@ impl DaySession {
         if self.ended.is_some()
             || self.exit_only
             || self.entries_blocked
+            || (self.afternoon_range_limit.is_some() && self.afternoon_range_fill.is_some())
             || !self.volume_ok
             || self.wrong_bars > 0
             || self.buy_retry_at.is_some_and(|at| bar.time < at)
@@ -303,6 +328,14 @@ impl DaySession {
             log::warn!("ignore fill matching neither pending order nor holding: {fill:?}");
             return false;
         }
+        if fill.side == Side::Buy && pending_match && self.afternoon_range_limit.is_some()
+            && self.last_buy_at.is_some_and(|t| t >= self.times.entry_start)
+            && self.plan.instrument.as_ref().is_some_and(|i| i.code == fill.code)
+        {
+            // 엔진 틱과 같은 분 단위로 비교하고, 부분 체결은 첫 체결 시각을 유지한다.
+            use chrono::Timelike;
+            self.afternoon_range_fill.get_or_insert(NaiveTime::from_hms_opt(fill.time.hour(), fill.time.minute(), 0).unwrap());
+        }
         self.fills.push(fill.clone());
         if pending_match {
             if let Some((Action::BuyAmount { .. }, filled)) = &mut self.pending {
@@ -323,7 +356,26 @@ impl DaySession {
         self.buy_retry_at = self.last_buy_at.map(|t| t + minutes);
     }
 
+    pub(crate) fn last_buy_at(&self) -> Option<NaiveTime> {
+        self.last_buy_at
+    }
+
+    pub(crate) fn cap_pending_buy(&mut self, action: &mut Action, limit: u64) {
+        if let Action::Buy { qty, .. } = action {
+            *qty = (*qty).min(limit);
+            let remaining = (*qty).into();
+            self.pending = Some((action.clone(), remaining));
+        }
+    }
+
     pub fn on_order_failed(&mut self, action: &Action) {
+        if let Some((pending @ Action::Buy { qty, .. }, left)) = &self.pending {
+            if pending == action && *left == *qty && self.holding.is_none() {
+                if let Some((_, strategy)) = &mut self.strategy {
+                    strategy.rejected_entry();
+                }
+            }
+        }
         self.finish_pending(action);
     }
 
@@ -364,6 +416,7 @@ impl DaySession {
         if same_regime && self.ended.is_none() {
             return Err(ReplanRefusal::SameRegime);
         }
+        self.afternoon_range_limit = None;
         self.strategy = strategy_for(&plan);
         if let Some(i) = self.plan.instrument.take() {
             self.replaced_codes.push(i.code);
@@ -543,6 +596,18 @@ mod tests {
         assert_eq!(s.ended(), Some(ExitReason::DailyLossLimit));
         assert_eq!(step(&mut s, t(9, 8), 9_700.0), vec![]);
         assert_eq!(s.fills().len(), 2);
+    }
+
+    #[test]
+    fn rejected_breakout_rechecks_high_after_cooldown() {
+        let mut s = session(StrategyKind::OpeningRangeBreakout { minutes: 1 }, false);
+        step(&mut s, t(9, 5), 10_000.0);
+        let a = step(&mut s, t(9, 6), 10_010.0);
+        s.on_order_failed(&a[0]);
+        s.pause_buys();
+        assert!(step(&mut s, t(9, 10), 10_010.0).is_empty());
+        assert!(step(&mut s, t(9, 11), 9_990.0).is_empty());
+        assert_eq!(step(&mut s, t(9, 12), 10_020.0).len(), 1);
     }
 
     #[test]

@@ -141,7 +141,14 @@ pub struct RiskSettings {
     /// 정오 재계획 뒤에도 그 시점 지수를 기준으로 판단 틀림을 계속 본다. 끄면 재계획 뒤에는 보지 않는다.
     #[serde(default)]
     pub invalidation_rebase: bool,
+    #[serde(default = "default_shadow_hold_minutes")]
+    pub shadow_hold_minutes: u32,
+    #[serde(default = "default_shadow_min_gap")]
+    pub shadow_min_gap: f64,
 }
+
+fn default_shadow_hold_minutes() -> u32 { 45 }
+fn default_shadow_min_gap() -> f64 { 0.05 }
 
 fn default_one() -> u32 {
     1
@@ -333,6 +340,9 @@ pub struct Settings {
     /// 국장 실전 매수 주문 방식. 엔진이 꺼져 있을 때만 바꿀 수 있다.
     #[serde(default)]
     pub kr_live_order: OrderKind,
+    /// 국내 실전 정오 재계획으로 시작한 횡보 전략의 최대 보유 시간.
+    #[serde(default = "default_kr_afternoon_hold")]
+    pub kr_afternoon_hold_minutes: std::num::NonZeroU32,
     /// 지정가 매수 여유(%). 일반 종목
     #[serde(default = "default_kr_limit_offset_pct")]
     pub kr_limit_offset_pct: f64,
@@ -534,6 +544,10 @@ fn default_kis_rate_limit_backoff_ms() -> u64 {
     1500
 }
 
+fn default_kr_afternoon_hold() -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::new(45).unwrap()
+}
+
 fn default_kr_limit_offset_pct() -> f64 {
     0.3
 }
@@ -581,6 +595,8 @@ fn default_risk() -> RiskSettings {
         buy_retry_cooldown_min: default_buy_retry_cooldown_min(),
         invalidation_confirm_bars: default_one(),
         invalidation_rebase: false,
+        shadow_hold_minutes: default_shadow_hold_minutes(),
+        shadow_min_gap: default_shadow_min_gap(),
     }
 }
 
@@ -627,6 +643,7 @@ impl Default for Settings {
             us: UsSettings::default(),
             kr_live_broker: BrokerKind::Kis,
             kr_live_order: OrderKind::Market,
+            kr_afternoon_hold_minutes: default_kr_afternoon_hold(),
             kr_limit_offset_pct: default_kr_limit_offset_pct(),
             kr_limit_offset_leverage_pct: default_kr_limit_offset_leverage_pct(),
             market: Market::Kr,

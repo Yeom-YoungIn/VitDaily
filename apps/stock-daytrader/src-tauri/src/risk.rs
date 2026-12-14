@@ -57,6 +57,7 @@ pub enum ExitReason {
     Replan,
     /// 이익 구간에서 최고 종가 대비 되돌림
     TrailingStop,
+    HoldingTimeout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -118,6 +119,7 @@ pub fn exit_ko(e: ExitReason) -> &'static str {
         ExitReason::Carryover => "이월 정리",
         ExitReason::Replan => "갈아타기",
         ExitReason::TrailingStop => "익절(트레일링)",
+        ExitReason::HoldingTimeout => "보유 시간 만료",
     }
 }
 
