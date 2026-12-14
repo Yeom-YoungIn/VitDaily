@@ -126,6 +126,10 @@ impl DaySession {
     }
 
     pub fn on_bar(&mut self, bar: &Bar, index_open: f64, index_last: f64) -> Vec<Action> {
+        self.on_bar_with_buy_limit(bar, index_open, index_last, None)
+    }
+
+    pub(crate) fn on_bar_with_buy_limit(&mut self, bar: &Bar, index_open: f64, index_last: f64, buy_limit: Option<u64>) -> Vec<Action> {
         if !(bar.close.is_finite() && bar.close > 0.0) {
             log::warn!("skip bar with invalid close {} at {}", bar.close, bar.time);
             return vec![];
@@ -200,7 +204,7 @@ impl DaySession {
 
         // OpenEntry는 Enter를 내는 순간 소진되므로 실제로 진입할 수 있을 때만 전략을 부른다.
         let budget = self.plan.budget_krw as f64 + self.realized.min(0.0);
-        let qty = (budget / bar.close).floor();
+        let qty = (budget / buy_limit.map_or(bar.close, |price| price as f64)).floor();
         if self.ended.is_some()
             || self.exit_only
             || self.entries_blocked
