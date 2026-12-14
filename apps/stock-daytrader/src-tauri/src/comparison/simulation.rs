@@ -219,8 +219,7 @@ mod tests {
     }
 
     fn fixture() -> (Settings, BTreeMap<String, Vec<Bar>>, Vec<Bar>) {
-        let mut s = Settings::default();
-        s.mode = TradingMode::Live;
+        let mut s = Settings { mode: TradingMode::Live, ..Default::default() };
         s.mapping.up.strategy = StrategyKind::OpenEntry;
         s.mapping.down.strategy = StrategyKind::OpenEntry;
         s.mapping.sideways.code = "sideways".into();
