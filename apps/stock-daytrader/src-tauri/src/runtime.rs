@@ -1276,7 +1276,17 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         self.bars.values().next_back().filter(|_| self.feed_code.as_deref() == Some(code)).map(|b| b.close)
     }
 
-    async fn execute(&mut self, actions: Vec<Action>, now: NaiveTime) {
+    async fn buy_limit_price(&mut self) -> Option<anyhow::Result<u64>> {
+        let code = &self.session.plan().instrument.as_ref()?.code;
+        let offset = self.settings.buy_limit_offset(code)?;
+        let last = match self.cached_close(code) {
+            Some(close) => Ok(close),
+            None => self.broker.last_price(code).await,
+        };
+        Some(last.and_then(|p| config::kr_limit_price(p, offset)))
+    }
+
+    async fn execute(&mut self, actions: Vec<Action>, now: NaiveTime, buy_limit: Option<&anyhow::Result<u64>>) {
         for a in actions {
             let res = match &a {
                 Action::BuyAmount { code, budget } if self.settings.market == Market::Btc => self.broker.amount_buy(code, budget.floor() as u64, self.times.force_close).await,
@@ -1297,17 +1307,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
                     }
                     self.broker.fractional_sell(code, *qty).await
                 }
-                Action::Buy { code, qty } => match self.settings.buy_limit_offset(code) {
-                    Some(offset) => {
-                        let last = match self.cached_close(code) {
-                            Some(close) => Ok(close),
-                            None => self.broker.last_price(code).await,
-                        };
-                        match last.and_then(|p| config::kr_limit_price(p, offset)) {
-                            Ok(price) => self.broker.limit_buy(code, *qty, price).await,
-                            Err(e) => Err(Rejected(format!("지정가를 정하지 못해 주문하지 않음: {e:#}")).into()),
-                        }
-                    }
+                Action::Buy { code, qty } => match buy_limit {
+                    Some(Ok(price)) => self.broker.limit_buy(code, *qty, *price).await,
+                    Some(Err(e)) => Err(Rejected(format!("지정가를 정하지 못해 주문하지 않음: {e:#}")).into()),
                     None => self.broker.market_buy(code, *qty).await,
                 },
                 Action::Sell { code, qty, .. } => match qty.whole() { Some(q) => self.broker.market_sell(code, q).await, None => Err(Rejected("소수점 매도 미지원".into()).into()) },
@@ -1377,7 +1379,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
         if fractional && now >= self.times.force_close {
             let actions = self.session.end_day(ExitReason::ForceClose);
-            self.execute(actions, now).await;
+            self.execute(actions, now, None).await;
         }
 
         let mut market_data_ok = match self.broker.index_minute_bars().await {
@@ -1411,6 +1413,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         let to = if now >= self.times.force_close { Bound::Included(now) } else { Bound::Excluded(now) };
         // 재계획으로 fed_until이 now까지 왔으면 범위가 비고, 양끝 제외 범위는 BTreeMap이 패닉한다.
         let mut new: Vec<Bar> = if self.fed_until.is_some_and(|f| f >= now) { vec![] } else { self.bars.range((from, to)).map(|(_, b)| b.clone()).collect() };
+        // 밀린 완성 봉으로 진입해도 수량과 주문에는 같은 최신 지정가를 쓴다.
+        let buy_limit = if new.is_empty() { None } else { self.buy_limit_price().await };
+        let price = buy_limit.as_ref().and_then(|p| p.as_ref().ok()).copied();
         // 동시호가나 조회 실패로 새 봉이 없어도 강제 정리·매도 재시도는 매 틱 돌아야 한다.
         if new.is_empty() && now >= self.times.force_close {
             if let Some(c) = self.bars.values().next_back().map(|b| b.close).or(self.prev_close) {
@@ -1424,7 +1429,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             self.fed_until = Some(bar.time);
             let (ended, base) = (self.session.ended(), self.session.day_open());
             if fractional && now >= self.times.force_close { continue; }
-            let actions = self.session.on_bar(&bar, index_open, index_last);
+            let actions = self.session.on_bar_with_buy_limit(&bar, index_open, index_last, price);
             if ended.is_none() && self.session.ended() == Some(ExitReason::Invalidated) {
                 let base = self.session.invalidation_base(index_open);
                 let label = if base == index_open { "지수 시가" } else { "재계획 기준 지수" };
@@ -1438,7 +1443,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             if base.is_none() {
                 self.log_base();
             }
-            self.execute(actions, now).await;
+            self.execute(actions, now, buy_limit.as_ref()).await;
         }
         if !self.midday_context_done && now >= self.midday_context {
             self.midday_context_done = true;
@@ -1731,7 +1736,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             self.feed_code = code;
             self.feed_name.clear();
         }
-        self.execute(actions, now).await;
+        self.execute(actions, now, None).await;
         Ok(())
     }
 
@@ -1742,7 +1747,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             self.cancel_and_fail(p, "오늘 중지로 취소").await;
         }
         let actions = self.session.user_stop();
-        self.execute(actions, now).await;
+        self.execute(actions, now, None).await;
         self.update_view(now);
     }
 
@@ -2704,6 +2709,27 @@ mod tests {
         market.run();
         let bars = |d: &Day| d.calls().iter().filter(|c| c.starts_with("bars:")).count();
         assert_eq!(bars(&day), bars(&market), "지정가는 이미 받은 분봉 종가로 정해 시세를 더 조회하지 않는다");
+    }
+
+    #[test]
+    fn kr_live_limit_qty_uses_latest_rounded_order_price() {
+        let mut day = Day::new();
+        (day.settings.mode, day.settings.kr_live_order) = (TradingMode::Live, config::OrderKind::Limit);
+        // 09:05 종가로는 100주, 09:06 여유 적용가로는 99주, 호가 올림 후에는 98주다.
+        day.settings.daily_budget_krw = 1_001_000;
+        day.broker.bars.lock().unwrap()[6].close = 10_060.0;
+        day.run();
+        assert!(day.calls().iter().any(|c| c == "limit:122630@10120"));
+        assert_eq!(day.broker.fills.lock().unwrap()[0].qty.whole(), Some(98));
+    }
+
+    #[test]
+    fn kr_live_limit_qty_skips_unaffordable_share() {
+        let mut day = Day::new();
+        (day.settings.mode, day.settings.kr_live_order) = (TradingMode::Live, config::OrderKind::Limit);
+        day.settings.daily_budget_krw = 10_000;
+        day.run();
+        assert!(!day.calls().iter().any(|c| c.starts_with("limit:") || c.starts_with("buy:")));
     }
 
     #[test]
