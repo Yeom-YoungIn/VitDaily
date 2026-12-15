@@ -743,11 +743,11 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
         return rest(RestReason::Halted);
     }
     let month = format!("{:04}-{:02}", date.year(), date.month());
-    // 계좌에 직접 보유분이 섞인 미장·비트코인은 기준 금액 + 이번 달 일지 손익을 평가액으로 본다. 비트코인 모의는 가상 계좌 평가액을 본다.
+    // 계좌에 직접 보유분이 섞인 미장·비트코인은 기준 금액 + 이번 달 일지 손익을 평가액으로 본다. 모의는 가상 계좌 평가액을 본다.
     let base = match s.market {
+        _ if s.mode == TradingMode::Paper => None,
         Market::Us => Some(("미장", s.us.monthly_base_usd)),
-        Market::Btc if s.mode == TradingMode::Live => Some(("비트코인", s.btc.monthly_base)),
-        Market::Btc => None,
+        Market::Btc => Some(("비트코인", s.btc.monthly_base)),
         Market::BtcUs => Some(("비트코인 ETF", s.btc_us.monthly_base)),
         Market::Kr => None,
     };
@@ -833,7 +833,7 @@ const EXTERNAL_REJECTS: [(&str, &str); 6] = [
     ("investor-exchange-not-integrated", "토스 투자자지시 거래소 설정이 통합(SOR)이 아님"),
 ];
 
-fn external_reject(why: &str) -> Option<&'static str> {
+pub(crate) fn external_reject(why: &str) -> Option<&'static str> {
     EXTERNAL_REJECTS.iter().find(|(code, _)| why.contains(code)).map(|(_, cause)| *cause)
 }
 
@@ -1081,7 +1081,7 @@ async fn with_fraction<B: Broker>(broker: &B, s: &Settings, mut plan: DayPlan) -
 }
 
 fn fractional_plan(s: &Settings, plan: &DayPlan) -> bool {
-    plan.fractional || s.market == Market::Us && s.mode == TradingMode::Live
+    plan.fractional || s.market == Market::Us
         && matches!(plan.decision, Decision::Trade { regime: crate::judgment::Regime::Sideways, .. })
         && plan.instrument.as_ref().is_some_and(|i| i.code == s.mapping.sideways.code)
 }
@@ -2203,6 +2203,10 @@ mod tests {
 
     /// 판단 파일의 근거 등급을 정해 미장 하루를 돌린다(미장은 근거 약함 쉼이 기본으로 켜져 있다).
     fn run_us_day_graded(grade: Option<u8>, budget_usd: u64, regime: Regime, midday: Option<Regime>, sell_failures: u32) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        run_us_day_graded_mode(TradingMode::Live, grade, budget_usd, regime, midday, sell_failures)
+    }
+
+    fn run_us_day_graded_mode(mode: TradingMode, grade: Option<u8>, budget_usd: u64, regime: Regime, midday: Option<Regime>, sell_failures: u32) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
         let dir = tempfile::tempdir().unwrap();
         let judgment = |m, regime| Judgment { evidence_grade: grade, ..judgment(date(), m, regime) };
         for m in ["a", "b"] {
@@ -2222,10 +2226,10 @@ mod tests {
         let broker = FakeBroker::new(instrument_bars, bars(500.0), 100_000.0);
         broker.fail_next_sells.store(sell_failures, std::sync::atomic::Ordering::SeqCst);
         let mut settings = Settings::default();
-        settings.us.engines.live.daily_budget_krw = budget_usd;
-        settings.mode = TradingMode::Live;
-        settings.us.monthly_base_usd = 1_000.0;
-        let settings = settings.for_engine(Market::Us, TradingMode::Live);
+        settings.us.engines.get_mut(mode).daily_budget_krw = budget_usd;
+        settings.mode = mode;
+        if mode == TradingMode::Live { settings.us.monthly_base_usd = 1_000.0; }
+        let settings = settings.for_engine(Market::Us, mode);
         let mut ticks = vec![t(9, 10)];
         ticks.extend((9 * 60 + 30..=16 * 60).map(|m| t(m / 60, m % 60)));
         let ticks = ticks.into_iter().inspect(|n| *broker.now.lock().unwrap() = Some(*n));
@@ -2342,16 +2346,20 @@ mod tests {
     }
 
     fn run_btc_us_day_with(regime: Regime, regular_end: Result<Option<NaiveTime>, String>, budget_usd: u64) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        run_btc_us_day_with_mode(TradingMode::Live, regime, regular_end, budget_usd)
+    }
+
+    fn run_btc_us_day_with_mode(mode: TradingMode, regime: Regime, regular_end: Result<Option<NaiveTime>, String>, budget_usd: u64) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
         let dir = tempfile::tempdir().unwrap();
         write_json_atomic(&dir.path().join(format!("judgments/{}/sol.json", date())), &judgment(date(), "sol", regime)).unwrap();
         let bars = |close: f64| (9 * 60..=16 * 60).map(|m| Bar { time: t(m / 60, m % 60), open: close, high: close, low: close, close, volume: 1 }).collect::<Vec<_>>();
         let mut broker = FakeBroker::new(bars(20.0), bars(1e8), 10_000.0);
         broker.regular_end = regular_end;
         let mut settings = Settings::default();
-        settings.btc_us.engines.live.daily_budget_krw = budget_usd;
-        settings.btc_us.monthly_base = 10_000.0;
-        settings.mode = TradingMode::Live;
-        let settings = settings.for_engine(Market::BtcUs, TradingMode::Live);
+        settings.btc_us.engines.get_mut(mode).daily_budget_krw = budget_usd;
+        if mode == TradingMode::Live { settings.btc_us.monthly_base = 10_000.0; }
+        settings.mode = mode;
+        let settings = settings.for_engine(Market::BtcUs, mode);
         let mut ticks = vec![t(9, 10)];
         ticks.extend((9 * 60 + 30..=16 * 60).map(|m| t(m / 60, m % 60)));
         let ticks = ticks.into_iter().inspect(|n| *broker.now.lock().unwrap() = Some(*n));
@@ -2362,6 +2370,23 @@ mod tests {
         let notify = |msg: &str| messages.lock().unwrap().push((*broker.now.lock().unwrap(), msg.to_owned()));
         rt.block_on(run_day(&broker, &settings, dir.path(), dir.path(), date(), ticks, false, &mut rx, &view, &notify, &|msg, _| notify(msg), &|_: &str| {}, &|_| true)).unwrap();
         (dir, broker, messages.into_inner().unwrap())
+    }
+
+    #[test]
+    fn us_paper_uses_virtual_equity_and_fractional_close() {
+        for ((dir, broker, _), code, equity) in [
+            (run_us_day_graded_mode(TradingMode::Paper, Some(3), 1_000, Regime::Up, None, 0), "TQQQ", 100_000.0),
+            (run_btc_us_day_with_mode(TradingMode::Paper, Regime::Up, Ok(None), 10), "BITX", 10_000.0),
+        ] {
+            let fills = broker.fills.lock().unwrap();
+            assert_eq!(fills.len(), 2);
+            assert_eq!(fills[0].code, code);
+            if code == "BITX" {
+                assert_eq!(fills[1].time, t(14, 50));
+                assert!(fills[0].qty.is_fractional());
+            }
+            assert_eq!(config::load_state(dir.path()).unwrap().monthly_baseline.unwrap().value_krw, equity);
+        }
     }
 
     #[test]

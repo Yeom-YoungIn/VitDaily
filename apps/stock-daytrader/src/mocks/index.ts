@@ -42,6 +42,8 @@ let settings: Settings = {
   },
   vote: { window_days: 20, top_k: 3, min_share: 0.6, use_confidence: false },
   kr_live_broker: "Kis",
+  us_paper: { cash_usd: 1000, fee_rate: 0.001 },
+  btc_us_paper: { cash_usd: 1000, fee_rate: 0.001 },
   btc_paper: { cash_krw: 1_000_000, fee_rate: 0.0005 },
   kr_live_order: "Market",
   kr_afternoon_hold_minutes: 45,
@@ -56,7 +58,7 @@ let settings: Settings = {
       judge_deadline: "09:05", plan: "09:10", entry_start: "09:35", invalidation_until: "10:30",
       force_close: "15:45", fractional_close: "14:50", day_close: "16:00", midday_context: "10:40", midday_deadline: "11:25", midday_plan: "11:30",
     },
-    index_code: "QQQ", fractional_buffer_pct: 0.5, fractional_min_usd: 1, limit_offset_pct: 0.3, monthly_base_usd: 1_000, toss_rate_limit_retries: 3, toss_rate_limit_backoff_ms: 1000,
+    paper_index_code: "QQQ", index_code: "QQQ", fractional_buffer_pct: 0.5, fractional_min_usd: 1, limit_offset_pct: 0.3, monthly_base_usd: 1_000, toss_rate_limit_retries: 3, toss_rate_limit_backoff_ms: 1000,
   },
   btc: {
     engines: { paper: btcEngine(false, 0, { up: btcInstrument, down: btcInstrument, sideways: btcInstrument }), live: btcEngine(true, 1_000_000, { up: btcInstrument, down: btcInstrument, sideways: btcInstrument }) },
@@ -483,7 +485,7 @@ export const mockApi = {
   async getHoldings(market: Market, mode: Mode) {
     if (!getConfig(mode, market).enabled) throw new Error("엔진 꺼짐");
     const view = market === "Us" || market === "BtcUs" ? usHoldings(mode) : holdings(mode);
-    return { ...view, engine_only: market !== "Kr" || (mode === "Live" && settings.kr_live_broker === "Toss") };
+    return { ...view, engine_only: mode === "Live" && (market !== "Kr" || settings.kr_live_broker === "Toss") };
   },
   async getSystemLog(market: Market, mode: Mode, from: string, to: string, level?: EventLevel, service?: string, search?: string): Promise<SystemLogView> {
     const today = market === "Us" || market === "BtcUs" ? usEvents(mode) : events(mode);
@@ -505,7 +507,7 @@ export const mockApi = {
     };
   },
   async getEngines(): Promise<EngineInfo[]> {
-    return markets.flatMap((market) => modes.filter((mode) => market === "Kr" || mode === "Live").map((mode) => {
+    return markets.flatMap((market) => modes.map((mode) => {
       const { enabled } = getConfig(mode, market);
       const toss = market === "Us" || market === "BtcUs" || (market === "Kr" && mode === "Live" && settings.kr_live_broker === "Toss");
       const has_keys = market === "Btc" ? hasUpbitKeys : toss ? hasTossKeys && (market !== "Kr" || hasKeys.Live) : hasKeys[mode];

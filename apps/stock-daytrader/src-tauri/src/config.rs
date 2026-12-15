@@ -51,11 +51,6 @@ pub enum OrderKind {
 impl Market {
     pub const ALL: [Market; 4] = [Market::Kr, Market::Us, Market::Btc, Market::BtcUs];
 
-    /// 그 시장에 있는 엔진인지. 모의투자는 국장(KIS)과 업비트 비트코인(가상 체결)에만 있다.
-    pub fn has_engine(self, mode: TradingMode) -> bool {
-        matches!(self, Market::Kr | Market::Btc) || mode == TradingMode::Live
-    }
-
     /// 시각·거래일·통화 기준(한국은 국장, 미국은 미장과 같다)
     pub fn zone(self) -> Zone {
         match self {
@@ -175,6 +170,18 @@ pub struct BtcSettings {
     /// 월 손실 한도 기준 금액(업비트 원, ETF 달러). 계좌에 직접 보유분이 섞여 계좌 평가액 대신 이 값 + 이번 달 일지 손익을 본다. 0이면 거래하지 않는다.
     #[serde(default)]
     pub monthly_base: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DollarPaper {
+    pub cash_usd: f64,
+    pub fee_rate: f64,
+}
+
+impl Default for DollarPaper {
+    fn default() -> Self {
+        Self { cash_usd: 1_000.0, fee_rate: 0.001 }
+    }
 }
 
 /// 비트코인 모의 엔진의 가상 계좌. 시작 원화는 장부 파일이 없을 때만 쓴다.
@@ -354,6 +361,10 @@ pub struct Settings {
     /// 비트코인 모의 엔진의 가상 계좌
     #[serde(default)]
     pub btc_paper: BtcPaper,
+    #[serde(default)]
+    pub us_paper: DollarPaper,
+    #[serde(default)]
+    pub btc_us_paper: DollarPaper,
     /// 국장 실전 매수 주문 방식. 엔진이 꺼져 있을 때만 바꿀 수 있다.
     #[serde(default)]
     pub kr_live_order: OrderKind,
@@ -389,6 +400,7 @@ pub struct UsSettings {
     pub times: Times,
     /// 장 유형 판단에 쓰는 지수 대용 종목(KOSPI200 지수 역할)
     pub index_code: String,
+    pub paper_index_code: String,
     /// 즉시 체결용 지정가 여유(%). 매수는 현재가보다 높게, 매도는 낮게 낸다.
     pub limit_offset_pct: f64,
     /// 월 손실 한도 기준 금액(달러). 토스 계좌에 자동매매와 무관한 보유분이 있어 계좌 평가액 대신 쓴다. 0이면 거래하지 않는다.
@@ -423,6 +435,7 @@ impl Default for UsSettings {
                 early_close_lead_min: None,
             },
             index_code: s("QQQ"),
+            paper_index_code: s("QQQ"),
             limit_offset_pct: 0.3,
             monthly_base_usd: 0.0,
             fractional_buffer_pct: 0.5,
@@ -660,6 +673,8 @@ impl Default for Settings {
             us: UsSettings::default(),
             kr_live_broker: BrokerKind::Kis,
             btc_paper: BtcPaper::default(),
+            us_paper: DollarPaper::default(),
+            btc_us_paper: DollarPaper::default(),
             kr_live_order: OrderKind::Market,
             kr_afternoon_hold_minutes: default_kr_afternoon_hold(),
             kr_limit_offset_pct: default_kr_limit_offset_pct(),
@@ -713,6 +728,14 @@ pub fn kr_limit_price(last: f64, offset_pct: f64) -> anyhow::Result<u64> {
 pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
     let Some(mut v) = storage::read_json::<serde_json::Value>(&dir.join("settings.json"))? else { return Ok(Settings::default()) };
     if let Some(o) = v.as_object_mut() {
+        // 가상 계좌가 없던 버전의 숨은 모의 스위치가 자동 시작을 일으키지 않게 한다.
+        for (market, account) in [("us", "us_paper"), ("btc_us", "btc_us_paper")] {
+            if !o.contains_key(account) {
+                if let Some(paper) = o.get_mut(market).and_then(|m| m.pointer_mut("/engines/paper")).and_then(|e| e.as_object_mut()) {
+                    paper.insert("enabled".into(), json!(false));
+                }
+            }
+        }
         // 단일 엔진 시절 파일: 최상위 mode·daily_budget_krw를 engines로 옮긴다.
         if !o.contains_key("engines") {
             let budget = o.get("daily_budget_krw").and_then(|b| b.as_u64()).unwrap_or(0);
@@ -771,9 +794,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn paper_engines_exist_for_kr_and_upbit_btc_only() {
-        assert!(Market::Btc.has_engine(TradingMode::Paper) && Market::Kr.has_engine(TradingMode::Paper));
-        assert!(!Market::BtcUs.has_engine(TradingMode::Paper) && !Market::Us.has_engine(TradingMode::Paper));
+    fn us_paper_engines_available() {
+        let mut s = Settings::default();
+        for market in [Market::Us, Market::BtcUs] {
+            s.engines_mut(market).paper.mapping.up.code = "TEST".into();
+            assert_eq!(s.for_engine(market, TradingMode::Paper).mapping.up.code, "TEST");
+            assert_ne!(s.for_engine(market, TradingMode::Live).mapping.up.code, "TEST");
+        }
     }
 
     #[test]
@@ -1032,5 +1059,23 @@ mod tests {
         };
         save_state(dir.path(), &st).unwrap();
         assert_eq!(load_state(dir.path()).unwrap(), st);
+    }
+
+    #[test]
+    fn us_paper_legacy_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v["us"].as_object_mut().unwrap().remove("paper_index_code");
+        for market in ["us", "btc_us"] { v[market]["engines"]["paper"]["enabled"] = json!(true); }
+        for k in ["us_paper", "btc_us_paper"] { v.as_object_mut().unwrap().remove(k); }
+        storage::write_json_atomic(&dir.path().join("settings.json"), &v).unwrap();
+        let s = load_settings(dir.path()).unwrap();
+        assert!(!s.us.engines.paper.enabled && !s.btc_us.engines.paper.enabled);
+        assert_eq!(s.us.paper_index_code, "QQQ");
+        let result = serde_json::to_value(s).unwrap();
+        for k in ["us_paper", "btc_us_paper"] {
+            assert_eq!(result[k]["cash_usd"], 1000.0);
+            assert_eq!(result[k]["fee_rate"], 0.001);
+        }
     }
 }
