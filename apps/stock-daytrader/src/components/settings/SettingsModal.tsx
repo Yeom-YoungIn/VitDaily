@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState, type FormEvent } from "react";
 import { api, errorText, isMock } from "../../api";
 import { marketDate, marketTime } from "../../clock";
-import { hasPaper, isBtc, isUsZone, marketFormat, marketLabel, qtyUnit } from "../../market";
+import { isBtc, isUsZone, marketFormat, marketLabel, qtyUnit } from "../../market";
 import { loadTheme, saveTheme, type ThemePref } from "../../theme";
 import type { EngineInfo, Market, Mode, Settings } from "../../types";
 import { Badge } from "../common/Badge";
@@ -17,8 +17,6 @@ const modeKey = { Paper: "paper", Live: "live" } as const;
 const blankCredentials = { key: "", secret: "", account: "" };
 const blankToss = { id: "", secret: "", account: "" };
 const blankUpbit = { access: "", secret: "" };
-/** 모의투자는 국장에만 있다. */
-const engineModes = (market: Market) => hasPaper(market) ? modes : (["Live"] as const);
 const tabs = [["basic", "기본 설정"], ["slack", "Slack"], ["keys", "API 키"]] as const;
 const brokerLabel = { Kis: "한국투자증권", Toss: "토스증권", Upbit: "업비트" };
 const orderLabel = { Market: "시장가", Limit: "지정가" };
@@ -100,8 +98,8 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [credMode, setCredMode] = useState(mode);
-  const [chosenEditMode, setEditMode] = useState(mode);
-  const editMode: Mode = market === "Kr" ? chosenEditMode : "Live";
+  const [editMode, setEditMode] = useState(mode);
+  const accountKey = market === "Us" ? "us_paper" : "btc_us_paper";
   const [credentials, setCredentials] = useState(blankCredentials);
   const [toss, setToss] = useState(blankToss);
   const [upbit, setUpbit] = useState(blankUpbit);
@@ -350,7 +348,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
           <section aria-label="엔진 설정" className="settings-section">
             <h3>거래 엔진</h3>
             <p>엔진 켜기·끄기는 즉시 적용됩니다. 장중에 끄면 보유분을 정리한 뒤 종료합니다.</p>
-            {markets.flatMap((targetMarket) => engineModes(targetMarket).map((target) => {
+            {markets.flatMap((targetMarket) => modes.map((target) => {
               const engine = engines.find((item) => item.market === targetMarket && item.mode === target);
               const waiting = engine?.status === "Starting" || engine?.status === "Stopping";
               const on = engine?.enabled || engine?.status === "Running";
@@ -380,7 +378,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
               <h3>투입금과 위험 한도</h3>
               <p>다음 거래일부터 적용됩니다. 하루 투입금이 0원이면 신규 주문을 내지 않습니다.</p>
               <div className="mode-tabs" role="group" aria-label="편집할 엔진">
-                {engineModes(market).map((target) => (
+                {modes.map((target) => (
                   <button key={target} type="button" aria-pressed={editMode === target} onClick={() => setEditMode(target)}>{modeLabel[target]}</button>
                 ))}
               </div>
@@ -404,7 +402,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                     }} />
                   근거 약하면 쉼 ({marketLabel[market]} {modeLabel[editMode]})
                 </label>
-                {markets.flatMap((targetMarket) => engineModes(targetMarket).map((target) => {
+                {markets.flatMap((targetMarket) => modes.map((target) => {
                   const key = modeKey[target];
                   const current = engineSettings(settings, targetMarket);
                   const update = (value: number) => {
@@ -450,12 +448,28 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                       onChange={(event) => setSettings({ ...settings, us: { ...settings.us, fractional_min_usd: Number(event.target.value) } })} />
                   </label>
                 </>}
-                {market === "Us" && <label>미장 월 손실 기준 금액 (달러)
+                {isUsZone(market) && editMode === "Paper" && <>
+                  <label>시작 가상 달러 (USD)
+                    <input className="field" type="number" min="0" step="any" required value={settings[accountKey].cash_usd}
+                      onChange={(event) => setSettings({ ...settings, [accountKey]: { ...settings[accountKey], cash_usd: Number(event.target.value) } })} />
+                    <small>장부가 없을 때만 적용됩니다. 월 손실 한도는 가상 현금과 보유 종목 평가액의 합으로 계산합니다.</small>
+                  </label>
+                  <label>가상 체결 수수료율
+                    <input className="field" type="number" min="0" step="any" required value={settings[accountKey].fee_rate}
+                      onChange={(event) => setSettings({ ...settings, [accountKey]: { ...settings[accountKey], fee_rate: Number(event.target.value) } })} />
+                    <small>매수·매도마다 적용합니다. 0.001은 0.1%입니다.</small>
+                  </label>
+                  {market === "Us" && <label>모의 지수 대용 종목 코드
+                    <input className="field" required value={settings.us.paper_index_code}
+                      onChange={(event) => setSettings({ ...settings, us: { ...settings.us, paper_index_code: event.target.value } })} />
+                  </label>}
+                </>}
+                {market === "Us" && editMode === "Live" && <label>미장 월 손실 기준 금액 (달러)
                   <input className="field" type="number" min="0" step="any" required value={settings.us.monthly_base_usd}
                     onChange={(event) => setSettings({ ...settings, us: { ...settings.us, monthly_base_usd: Number(event.target.value) } })} />
                   <small>이번 달 자동매매 손익이 이 금액의 월 누적 손실 한도(%)에 닿으면 정지합니다. 0이면 거래하지 않습니다.</small>
                 </label>}
-                {isBtc(market) && <BtcFields settings={settings} market={market} onChange={setSettings} />}
+                {isBtc(market) && <BtcFields mode={editMode} settings={settings} market={market} onChange={setSettings} />}
                 <label>최소 득표율 (0~1)
                   <input className="field" type="number" min="0" max="1" step="any" required value={settings.vote.min_share}
                     onChange={(event) => setSettings({ ...settings, vote: { ...settings.vote, min_share: Number(event.target.value) } })} />
@@ -488,7 +502,7 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
           <section aria-label="사용 중인 증권사" className="settings-section">
             <h3>사용 중인 증권사</h3>
             <p>국장 모의는 한국투자증권, 미장·비트코인 ETF는 토스증권, 비트코인은 업비트만 지원합니다. 국장 실전 증권사는 국장 실전 엔진이 꺼져 있을 때만 바꿀 수 있고, 바꾸기 전 증권사에 남은 보유분은 직접 정리해야 합니다. 토스로 돌려도 KOSPI200 분봉은 한국투자증권 실전 키로 받습니다.</p>
-            {markets.flatMap((targetMarket) => engineModes(targetMarket).map((target) => {
+            {markets.flatMap((targetMarket) => modes.map((target) => {
               const engine = engines.find((item) => item.market === targetMarket && item.mode === target);
               const switchable = targetMarket === "Kr" && target === "Live";
               const broker = targetMarket === "Btc" ? "Upbit" : targetMarket !== "Kr" ? "Toss" : target === "Paper" ? "Kis" : settings?.kr_live_broker;
@@ -665,7 +679,7 @@ function OrderChangeDetail({ order, settings }: { order: Settings["kr_live_order
 }
 
 /** 비트코인 엔진의 장 유형 기준폭과 거래량 진입 조건 */
-function BtcFields({ settings, market, onChange }: { settings: Settings; market: Market; onChange: (next: Settings) => void }) {
+function BtcFields({ mode, settings, market, onChange }: { mode: Mode; settings: Settings; market: Market; onChange: (next: Settings) => void }) {
   const key = btcSettingsKey(market);
   const btc = settings[key];
   const set = (patch: Partial<Settings["btc"]>) => onChange({ ...settings, [key]: { ...btc, ...patch } });
@@ -693,11 +707,11 @@ function BtcFields({ settings, market, onChange }: { settings: Settings; market:
         <small>가상 체결 금액에 매수·매도마다 곱합니다. 업비트 원화 마켓은 0.0005입니다.</small>
       </label>
     </>}
-    <label>{marketLabel[market]} 월 손실 기준 금액 ({currency[market]})
+    {mode === "Live" && <label>{marketLabel[market]} 월 손실 기준 금액 ({currency[market]})
       <input className="field" type="number" min="0" step="any" required value={btc.monthly_base}
         onChange={(event) => set({ monthly_base: Number(event.target.value) })} />
       <small>이번 달 자동매매 손익이 이 금액의 월 누적 손실 한도(%)에 닿으면 정지합니다. 0이면 거래하지 않습니다.{market === "Btc" && " 실전 엔진만 씁니다. 모의는 가상 계좌 평가액으로 봅니다."}</small>
-    </label>
+    </label>}
     <label>거래량 비교 기록일 수
       <input className="field" type="number" min="1" step="1" required value={btc.volume.lookback_days}
         onChange={(event) => setVolume({ lookback_days: Number(event.target.value) })} />

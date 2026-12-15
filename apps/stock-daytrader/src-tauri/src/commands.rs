@@ -453,7 +453,6 @@ pub fn get_engines(engines: State<Shared>) -> Result<Vec<EngineInfo>, String> {
                 let e = s.for_market(market).engines;
                 [(TradingMode::Paper, e.paper.enabled), (TradingMode::Live, e.live.enabled)].map(|(mode, on)| (market, mode, on, m.status((market, mode))))
             })
-            .filter(|(market, mode, ..)| market.has_engine(*mode))
             .collect()
     };
     // 국장 키는 모드별 KIS 묶음, 미장·비트코인 ETF 키는 토스 묶음, 비트코인은 업비트 묶음이다.
@@ -527,6 +526,15 @@ pub fn save_settings(settings: Settings, engines: State<Shared>) -> Result<(), S
 /// `kr_live_running`: 국장 실전 엔진이 켜지는 중·실행 중·정리 중이면 true
 fn save_settings_at(dir: &Path, mut settings: Settings, kr_live_running: bool) -> Result<(), String> {
     validate_risk(&settings)?;
+    settings.us.paper_index_code = settings.us.paper_index_code.trim().to_owned();
+    if settings.us.paper_index_code.is_empty() {
+        return Err("미장 모의 지수 종목 코드를 입력하세요".into());
+    }
+    for paper in [&settings.us_paper, &settings.btc_us_paper] {
+        if !paper.cash_usd.is_finite() || paper.cash_usd < 0.0 || !(0.0..1.0).contains(&paper.fee_rate) {
+            return Err("가상 달러는 0 이상, 수수료율은 0 이상 1 미만이어야 합니다".into());
+        }
+    }
     if settings.bars_save_interval_min == 0 {
         return Err("분봉 저장 간격은 1분 이상이어야 합니다".into());
     }
@@ -573,6 +581,7 @@ fn validate_risk(settings: &Settings) -> Result<(), String> {
         ("미장", "모의 투자", &us.paper.risk),
         ("미장", "실전 투자", &us.live.risk),
         ("비트코인", "실전 투자", &btc.live.risk),
+        ("비트코인 ETF", "모의 투자", &btc_us.paper.risk),
         ("비트코인 ETF", "실전 투자", &btc_us.live.risk),
     ] {
         if market == "국장" && (!(0.0..=1.0).contains(&r.shadow_min_gap) || r.shadow_hold_minutes == 0) {

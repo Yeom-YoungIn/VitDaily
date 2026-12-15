@@ -564,12 +564,7 @@ impl TossClient {
 
     async fn price(&self, code: &str) -> anyhow::Result<f64> {
         let v = self.call(Method::GET, "/api/v1/prices", &[("symbols", code.to_string())], None, false).await?;
-        let row = v["result"].as_array().and_then(|r| r.iter().find(|r| r["symbol"].as_str() == Some(code))).ok_or_else(|| anyhow!("{code} 현재가 없음"))?;
-        let last = dec(row, "lastPrice")?;
-        if last.is_nan() || last <= 0.0 {
-            bail!("{code} 현재가 없음: {last}");
-        }
-        Ok(last)
+        parse_price(&v, code)
     }
 
     /// 보내기 전에 장부에 적어 두고, 결과를 모르면 같은 멱등키로 한 번 다시 보내 앞 주문의 번호를 받는다.
@@ -1132,5 +1127,94 @@ mod tests {
         let at = DateTime::parse_from_rfc3339("2026-12-08T09:05:30+09:00").unwrap();
         l.apply("k1", &OrderSnapshot { filled: 10.into(), amount: 200_000.0, filled_at: Some(at), done: true }, Market::Kr);
         assert_eq!(l.fills(d(2026, 12, 8))[0].time, NaiveTime::from_hms_opt(9, 5, 30).unwrap());
+    }
+
+    #[test]
+    fn us_paper_only_allows_quote_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = TossCredentials { client_id: String::new(), client_secret: String::new(), account_no: String::new() };
+        let auth = std::sync::Arc::new(TossAuth::new(creds, token_path(dir.path())).unwrap());
+        let quotes = TossQuotes::new(auth.clone(), &crate::config::UsSettings::default());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        // 차단 검사가 빠져도 인증·외부 요청까지 진행하지 않게 잠근다.
+        let _guard = auth.token.try_lock().unwrap();
+        for path in ["/api/v1/orders", "/api/v1/orders/123", "/api/v1/accounts", "/api/v1/holdings", "/api/v1/buying-power"] {
+            let error = rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), quotes.get(path, &[])).await.unwrap().unwrap_err()
+            });
+            assert!(error.to_string().contains("시세 전용"));
+        }
+    }
+
+}
+
+const PAPER_PATHS: &[&str] = &["/api/v1/prices", "/api/v1/candles", "/api/v1/market-calendar/US"];
+
+
+fn parse_price(v: &Value, code: &str) -> anyhow::Result<f64> {
+    let row = v["result"].as_array().and_then(|r| r.iter().find(|r| r["symbol"].as_str() == Some(code))).ok_or_else(|| anyhow!("{code} 현재가 없음"))?;
+    let last = dec(row, "lastPrice")?;
+    if last.is_nan() || last <= 0.0 {
+        bail!("{code} 현재가 없음: {last}");
+    }
+    Ok(last)
+}
+
+/// 모의는 인증만 공유한다. 계좌 헤더·주문 메서드가 없다.
+pub struct TossQuotes {
+    auth: std::sync::Arc<TossAuth>,
+    retries: u32,
+    backoff: Duration,
+}
+
+impl TossQuotes {
+    pub fn new(auth: std::sync::Arc<TossAuth>, us: &crate::config::UsSettings) -> Self {
+        Self { auth, retries: us.toss_rate_limit_retries, backoff: Duration::from_millis(us.toss_rate_limit_backoff_ms) }
+    }
+
+    pub async fn authenticate(&self) -> anyhow::Result<()> {
+        self.auth.token().await.map(drop)
+    }
+
+    async fn get(&self, path: &str, query: &[(&str, String)]) -> anyhow::Result<Value> {
+        anyhow::ensure!(PAPER_PATHS.contains(&path), "시세 전용 경로가 아닙니다");
+        let (mut attempt, mut reissued) = (0, false);
+        loop {
+            let token = self.auth.token().await?;
+            let res = self.auth.http.get(format!("{BASE_URL}{path}")).bearer_auth(&token).query(query)
+                .send().await.map_err(reqwest::Error::without_url)?;
+            let status = res.status().as_u16();
+            if status == 429 && attempt < self.retries {
+                attempt += 1;
+                let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse().ok())
+                    .map_or(self.backoff, Duration::from_secs);
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            // 401이면 그 토큰은 실전에도 이미 무효라 한 번 버리고 다시 받는다(`call_until`과 같은 규칙).
+            if status == 401 && !reissued {
+                reissued = true;
+                self.auth.drop_token(&token).await;
+                continue;
+            }
+            return parse_body(status, &res.text().await.map_err(reqwest::Error::without_url)?);
+        }
+    }
+
+    pub async fn price(&self, code: &str) -> anyhow::Result<f64> {
+        parse_price(&self.get("/api/v1/prices", &[("symbols", code.into())]).await?, code)
+    }
+
+    pub async fn calendar(&self, date: NaiveDate) -> anyhow::Result<Value> {
+        self.get("/api/v1/market-calendar/US", &[("date", date.to_string())]).await
+    }
+
+    pub async fn bars(&self, market: Market, code: &str, end: Option<NaiveTime>) -> anyhow::Result<Vec<Bar>> {
+        let today = market.now().date_naive();
+        let mut q = vec![("symbol", code.to_string()), ("interval", "1m".into()), ("count", "200".into())];
+        if let Some(end) = end {
+            q.push(("before", (market.at(today, end) + chrono::Duration::minutes(1)).to_rfc3339()));
+        }
+        parse_candles(&self.get("/api/v1/candles", &q).await?, today, market)
     }
 }

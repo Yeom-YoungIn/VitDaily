@@ -16,6 +16,7 @@ pub mod kis;
 pub mod toss;
 pub mod upbit;
 pub mod migrate;
+mod paper_toss;
 pub mod paper_upbit;
 pub mod retro;
 pub mod risk;

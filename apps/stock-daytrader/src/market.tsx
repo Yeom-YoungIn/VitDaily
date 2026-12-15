@@ -17,9 +17,6 @@ export interface MarketFormat {
 /** 미국 동부 시간·달러로 도는 시장 */
 export const isUsZone = (market: Market) => market === "Us" || market === "BtcUs";
 export const isBtc = (market: Market) => market === "Btc" || market === "BtcUs";
-/** 모의 엔진이 있는 시장(국장 KIS, 업비트 가상 체결) */
-export const hasPaper = (market: Market) => market === "Kr" || market === "Btc";
-
 export function marketFormat(market: Market, fxKrw?: number | null): MarketFormat {
   const money = isUsZone(market) ? usdText : wonText;
   const unit = isUsZone(market) ? 0.005 : 0.5;

@@ -179,7 +179,7 @@ export interface EngineSettings { enabled: boolean; rest_on_sideways?: boolean; 
 export interface Settings {
   engines: { paper: EngineSettings; live: EngineSettings };
   /** 미장 설정. 시각은 미국 동부, 투입금은 달러 */
-  us: { engines: { paper: EngineSettings; live: EngineSettings }; times: Record<string, string>; monthly_base_usd: number; fractional_buffer_pct: number; fractional_min_usd: number; [key: string]: unknown };
+  us: { paper_index_code: string; engines: { paper: EngineSettings; live: EngineSettings }; times: Record<string, string>; monthly_base_usd: number; fractional_buffer_pct: number; fractional_min_usd: number; [key: string]: unknown };
   times: { day_close: string; [key: string]: string };
   /** 업비트 KRW-BTC. 시각은 한국 시간, 투입금은 원 */
   btc: BtcSettings;
@@ -187,8 +187,10 @@ export interface Settings {
   btc_us: BtcSettings;
   /** 국장 실전 증권사. 엔진이 꺼져 있을 때만 바꿀 수 있다 */
   kr_live_broker: "Kis" | "Toss";
-  /** 국장 실전 매수 주문 방식(매도는 항상 시장가). 엔진이 꺼져 있을 때만 바꿀 수 있다 */
+  us_paper: { cash_usd: number; fee_rate: number };
+  btc_us_paper: { cash_usd: number; fee_rate: number };
   btc_paper: { cash_krw: number; fee_rate: number };
+  /** 국장 실전 매수 주문 방식(매도는 항상 시장가). 엔진이 꺼져 있을 때만 바꿀 수 있다 */
   kr_live_order: "Market" | "Limit";
   kr_afternoon_hold_minutes: number;
   /** 지정가 매수 여유(%). 일반 종목 */

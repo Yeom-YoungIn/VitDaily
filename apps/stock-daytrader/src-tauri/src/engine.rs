@@ -33,7 +33,8 @@ pub fn prefix((market, mode): EngineKey) -> &'static str {
         (Market::Us, TradingMode::Live) => "[미장 실전]",
         (Market::Btc, TradingMode::Paper) => "[비트코인 모의]",
         (Market::Btc, TradingMode::Live) => "[비트코인]",
-        (Market::BtcUs, _) => "[비트코인 ETF]",
+        (Market::BtcUs, TradingMode::Paper) => "[비트코인 ETF 모의]",
+        (Market::BtcUs, TradingMode::Live) => "[비트코인 ETF]",
     }
 }
 
@@ -270,7 +271,7 @@ fn shared_client(shared: &Shared, mode: TradingMode, build: impl FnOnce() -> any
 
 type EngineRun = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-/// 실제 런타임. 국장은 KIS(실전은 설정으로 토스 선택), 미장은 토스(실전만)다. 키가 없거나 설정을 못 읽거나 인증에 실패하면 알리고 Err.
+/// 실제 런타임. 국장은 KIS(실전은 설정으로 토스 선택), 미장은 토스다. 키가 없거나 설정을 못 읽거나 인증에 실패하면 알리고 Err.
 pub async fn launch(
     app: AppHandle,
     shared: Shared,
@@ -285,11 +286,6 @@ pub async fn launch(
         runtime::record_event(&edir, Level::Error, "Broker API", &format!("{name} 초기 연결 실패"), Some(format!("{e:#}")));
         notify(&app, key, &format!("자동매매가 시작되지 않았습니다(설정 또는 {name} 자격증명 확인): {e:#}"));
     };
-    if !market.has_engine(mode) {
-        let e = anyhow::anyhow!("모의투자는 국장과 비트코인에만 있습니다");
-        fail("증권사", &e);
-        return Err(e);
-    }
     let settings = config::load_settings(&dir).inspect_err(|e| fail("증권사", e))?;
     // 토큰 파일은 모드별 한 곳(국장 엔진 폴더의 kis_token.json)에 둔다.
     let build = |mode| {
@@ -311,7 +307,16 @@ pub async fn launch(
         ENGINE.scope(prefix(key), upbit.check_connection()).await.inspect_err(|e| fail("업비트", e))?;
         return Ok(engine_run(app, shared, key, upbit, view, rx, "업비트"));
     }
-    if matches!(market, Market::Us | Market::BtcUs) || (mode == TradingMode::Live && settings.kr_live_broker == BrokerKind::Toss) {
+    if mode == TradingMode::Paper && matches!(market, Market::Us | Market::BtcUs) {
+        let broker = ENGINE.scope(prefix(key), async {
+            let auth = shared_toss(&shared)?;
+            let quotes = toss::TossQuotes::new(auth, &settings.us);
+            quotes.authenticate().await?;
+            crate::paper_toss::PaperToss::new(quotes, market, edir.clone(), &settings)
+        }).await.inspect_err(|e| fail("토스 시세·가상 장부", e))?;
+        return Ok(engine_run(app, shared, key, broker, view, rx, "토스 시세·가상 체결"));
+    }
+    if mode == TradingMode::Live && (matches!(market, Market::Us | Market::BtcUs) || settings.kr_live_broker == BrokerKind::Toss) {
         // 국장 토스는 KOSPI200 분봉용 KIS 실전 인증도 거친다.
         let name = match market {
             Market::Kr => "토스·KIS 실전",
@@ -397,16 +402,22 @@ pub fn start_enabled(app: &AppHandle, shared: &Shared) {
     let (app, shared) = (app.clone(), shared.clone());
     tauri::async_runtime::spawn(async move {
         for market in Market::ALL {
-            let e = &s.for_market(market).engines;
+            let e = s.for_market(market).engines;
             for (mode, on) in [(TradingMode::Paper, e.paper.enabled), (TradingMode::Live, e.live.enabled)] {
-                // 예전 설정에 미장 모의가 켜져 있어도 시작하지 않는다.
-                if !on || !market.has_engine(mode) {
-                    continue;
-                }
+                if !on { continue; }
                 let key = (market, mode);
-                let started = start(&shared, key, |view, rx| launch(app.clone(), shared.clone(), key, view, rx)).await;
-                if started.is_ok() && mode == TradingMode::Live {
-                    notify(&app, key, "앱 재시작으로 실전 엔진이 다시 켜졌습니다");
+                let (app, shared) = (app.clone(), shared.clone());
+                let launch_engine = async move {
+                    let started = start(&shared, key, |view, rx| launch(app.clone(), shared.clone(), key, view, rx)).await;
+                    if started.is_ok() && mode == TradingMode::Live {
+                        notify(&app, key, "앱 재시작으로 실전 엔진이 다시 켜졌습니다");
+                    }
+                };
+                // 달러 모의 인증이나 장부 읽기가 기존 엔진의 시작을 막지 않게 한다.
+                if mode == TradingMode::Paper && matches!(market, Market::Us | Market::BtcUs) {
+                    tauri::async_runtime::spawn(launch_engine);
+                } else {
+                    launch_engine.await;
                 }
             }
         }

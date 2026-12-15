@@ -17,7 +17,7 @@ import Accuracy from "./pages/Accuracy";
 import Retro from "./pages/Retro";
 import SystemLog from "./pages/SystemLog";
 import Trades from "./pages/Trades";
-import { hasPaper, isBtc, isUsZone, MarketContext, marketFormat, marketLabel } from "./market";
+import { isBtc, isUsZone, MarketContext, marketFormat, marketLabel } from "./market";
 import type { DashboardView, EngineInfo, Market, Mode } from "./types";
 
 const modeStorageKey = "autotrade.view-mode";
@@ -72,8 +72,7 @@ export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
   const [chosenMode, setMode] = useState<Mode>(initialMode);
   const [market, setMarket] = useState<Market>(initialMarket);
-  // 모의투자는 국장에만 있다.
-  const mode: Mode = hasPaper(market) ? chosenMode : "Live";
+  const mode: Mode = chosenMode;
   const [btcMarket, setBtcMarket] = useState<Market>(() => isBtc(market) ? market : "Btc");
   const viewKey = `${market}/${mode}`;
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -189,7 +188,7 @@ export default function App() {
         <MobileHeader page={page} onPage={setPage} />
         <MarketTabs market={market} btc={btcMarket} onMarket={chooseMarket} />
         <Header
-          page={page} mode={mode} showModes={hasPaper(market)}
+          page={page} mode={mode}
           tabs={isBtc(market) ? <BtcEngineTabs market={market} onMarket={chooseMarket} /> : undefined}
           onMode={(next) => {
             if (next === mode) return;
