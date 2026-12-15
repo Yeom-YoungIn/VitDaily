@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { errorText } from "../api";
 import { marketDate, shiftDate } from "../clock";
@@ -14,8 +14,12 @@ export function todayRange(market: Market): DateRange {
 
 type DataState<T> = { key: string; data?: T; error?: string };
 
+/** 상단 새로고침·⌘R을 누를 때마다 늘어나는 값. 바뀌면 화면 데이터를 다시 받는다. */
+export const RefreshTick = createContext(0);
+
 export function useScreenData<T>(key: string, load: () => Promise<T>, interval?: number) {
   const [state, setState] = useState<DataState<T>>({ key });
+  const tick = useContext(RefreshTick);
   const loadRef = useRef(load);
   useEffect(() => { loadRef.current = load; }, [load]);
 
@@ -37,7 +41,7 @@ export function useScreenData<T>(key: string, load: () => Promise<T>, interval?:
       active = false;
       window.clearTimeout(timer);
     };
-  }, [key, interval]);
+  }, [key, interval, tick]);
 
   return state.key === key ? state : { key };
 }

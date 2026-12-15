@@ -11,6 +11,7 @@ interface Props {
   tabs?: ReactNode;
   onMode: (mode: Mode) => void;
   onSettings: () => void;
+  onRefresh: () => void;
   status: { label: string; active: boolean };
   /** 예: "09:31 ET · 23:31 KST" */
   clock: string;
@@ -18,7 +19,7 @@ interface Props {
   actions?: ReactNode;
 }
 
-export function Header({ page, mode, tabs, onMode, onSettings, status, clock, example, actions }: Props) {
+export function Header({ page, mode, tabs, onMode, onSettings, onRefresh, status, clock, example, actions }: Props) {
   const current = pages.find(({ id }) => id === page) ?? pages[0];
   return (
     <header className="page-header">
@@ -36,7 +37,10 @@ export function Header({ page, mode, tabs, onMode, onSettings, status, clock, ex
         {actions && <div className="header-actions">{actions}</div>}
         {page !== "dashboard" && <p className="header-status"><span className={`status-dot ${status.active ? "status-ok" : ""}`} />{status.label}</p>}
       </div>
-      <button type="button" className="icon-button header-settings" aria-label="설정" onClick={onSettings}><Icon name="settings" /></button>
+      <div className="header-buttons">
+        <button type="button" className="icon-button" aria-label="새로고침" title="새로고침 (⌘R)" onClick={onRefresh}><Icon name="refresh" /></button>
+        <button type="button" className="icon-button" aria-label="설정" onClick={onSettings}><Icon name="settings" /></button>
+      </div>
       <p className="header-meta">
         {example && <span className="example-label">예시 데이터</span>}
         <span>{mode === "Paper" ? "DEMO" : "LIVE"} · <time>{clock}</time></span>
