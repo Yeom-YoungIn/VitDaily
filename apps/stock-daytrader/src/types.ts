@@ -17,6 +17,7 @@ export type Strategy = { kind: "OpenEntry" } | { kind: "RangeRevert"; band_pct: 
 export interface Instrument { code: string; name: string; strategy: Strategy }
 
 export interface TodayView {
+  monthly_loss_notice?: string;
   date: string;
   decision: Decision;
   instrument: Instrument | null;

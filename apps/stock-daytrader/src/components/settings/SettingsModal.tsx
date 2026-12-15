@@ -432,6 +432,11 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                   return <label key={key}>{label}
                     <input className="field" type="number" min={integer ? 1 : 0} max={key === "shadow_min_gap" ? 1 : undefined} step={integer ? 1 : "any"} required value={current[engineKey].risk[key]}
                       onChange={(event) => update(Number(event.target.value))} />
+                    {key === "monthly_loss_pct" && market === "Kr" && editMode === "Live" && <small>
+                      {settings.kr_live_broker === "Kis"
+                        ? "이번 달 누적 손실이 하루 투입금의 이 비율에 닿으면 그날은 쉽니다. 계속 거래하려면 월 손실 한도(%)를 올리세요. 다음 계획에서 새 한도로 다시 판단합니다."
+                        : "토스 국장 실전은 월 손실 한도를 검사하지 않습니다."}
+                    </small>}
                   </label>;
                 })}
                 {market === "Us" && <>
