@@ -17,6 +17,7 @@ import Accuracy from "./pages/Accuracy";
 import Retro from "./pages/Retro";
 import SystemLog from "./pages/SystemLog";
 import Trades from "./pages/Trades";
+import { RefreshTick } from "./pages/screenControls";
 import { isBtc, isUsZone, MarketContext, marketFormat, marketLabel } from "./market";
 import type { DashboardView, EngineInfo, Market, Mode } from "./types";
 
@@ -89,6 +90,23 @@ export default function App() {
   const [dashboardTick, setDashboardTick] = useState(0);
 
   const refresh = () => setRevision((value) => value + 1);
+  // 설정 저장·거래 중지 등의 refresh와 달리, 보고 있는 화면 데이터까지 다시 받는다.
+  const [screenTick, setScreenTick] = useState(0);
+  const refreshScreen = () => {
+    setScreenTick((value) => value + 1);
+    refresh();
+  };
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      // 한글 입력 상태에서도 잡히도록 물리 키(code)로 본다.
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.code === "KeyR") {
+        event.preventDefault();
+        if (!event.repeat) refreshScreen();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const chooseMarket = (next: Market) => {
     if (next === market) return;
     setLoaded(null);
@@ -184,6 +202,7 @@ export default function App() {
   return (
     <div className="app-layout">
       <Sidebar page={page} onPage={setPage} systemOk={systemOk} />
+      <RefreshTick.Provider value={screenTick}>
       <main className="app-main">
         <MobileHeader page={page} onPage={setPage} />
         <MarketTabs market={market} btc={btcMarket} onMarket={chooseMarket} />
@@ -197,6 +216,7 @@ export default function App() {
             try { localStorage.setItem(modeStorageKey, next); } catch { /* 저장소 접근이 막혀도 조회 탭은 바뀐다. */ }
           }}
           onSettings={() => setSettingsOpen(true)}
+          onRefresh={refreshScreen}
           status={statusLabel(engine, dashboard)}
           clock={currentTime}
           example={isMock}
@@ -235,6 +255,7 @@ export default function App() {
           {page === "systemLog" && <SystemLog key={viewKey} market={market} mode={mode} />}
         </MarketContext.Provider>
       </main>
+      </RefreshTick.Provider>
       {settingsOpen && <SettingsModal mode={mode} market={market} engines={engines} onClose={() => setSettingsOpen(false)} onChanged={refresh} />}
       {confirmation && <Modal title={actions[confirmation.action].title} busy={busy} onClose={() => setConfirmation(null)}>
         <p className="confirm-detail">{marketLabel[confirmation.market]} {confirmation.mode === "Live" ? "실전 투자. " : "모의 투자. "}{actions[confirmation.action].detail}</p>
