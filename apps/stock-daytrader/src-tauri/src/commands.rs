@@ -30,6 +30,8 @@ pub struct DayRow {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TodayView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_loss_notice: Option<String>,
     pub date: NaiveDate,
     pub decision: Decision,
     pub instrument: Option<Instrument>,
@@ -116,11 +118,11 @@ pub fn month_summary(records: &[DayRecord], baseline: Option<&config::MonthlyBas
 }
 
 fn build_today(dir: &Path, settings: &Settings, view: &Mutex<RuntimeView>, today: NaiveDate) -> Option<TodayView> {
-    let (plan, status, unrealized_pct, afternoon, can_resume, resume_block) = {
+    let (plan, status, unrealized_pct, afternoon, can_resume, resume_block, monthly_loss_notice) = {
         let v = view.lock().unwrap();
         // 재개는 모의 전용이라 실전·미실행이면 버튼도 사유도 내보내지 않는다.
         let paper = v.mode == Some(TradingMode::Paper);
-        (v.plan.clone()?, v.status.clone(), v.unrealized_pct, v.afternoon.clone(), paper && v.can_resume, v.resume_block.clone().filter(|_| paper))
+        (v.plan.clone()?, v.status.clone(), v.unrealized_pct, v.afternoon.clone(), paper && v.can_resume, v.resume_block.clone().filter(|_| paper), v.monthly_loss_notice.clone())
     };
     if plan.date != today {
         return None;
@@ -138,7 +140,7 @@ fn build_today(dir: &Path, settings: &Settings, view: &Mutex<RuntimeView>, today
         }
         Decision::Rest { .. } => vec![],
     };
-    Some(TodayView { date: today, decision: plan.decision, instrument: plan.instrument, reasons, status, unrealized_pct, afternoon, can_resume, resume_block })
+    Some(TodayView { monthly_loss_notice, date: today, decision: plan.decision, instrument: plan.instrument, reasons, status, unrealized_pct, afternoon, can_resume, resume_block })
 }
 
 #[tauri::command]
@@ -167,7 +169,11 @@ pub fn get_dashboard(market: Market, mode: TradingMode, engines: State<Shared>) 
         (view.last_error.clone(), view.broker_ok, view.day_record.clone(), balance, chart)
     };
     let edir = engine_dir(market, mode);
-    let state = config::load_state(&edir).map_err(err)?;
+    let mut state = config::load_state(&edir).map_err(err)?;
+    // 구버전의 영구 정지 플래그로 국장 KIS 실전에 해제 버튼이 뜨지 않게 한다.
+    if market == Market::Kr && mode == TradingMode::Live && settings.kr_live_broker == config::BrokerKind::Kis {
+        state.halted = false;
+    }
     let records = journal::load_all(&edir).map_err(err)?;
     let today = snapshot.date_naive();
     let month = today.format("%Y-%m").to_string();
@@ -420,7 +426,7 @@ pub async fn resume_trading_now(market: Market, mode: TradingMode, engines: Stat
     resume_now(&h).await
 }
 
-/// 정지를 풀고 월 기준도 지워 다음 계획 때 그 시점 평가액으로 다시 잡는다.
+/// 수동 해제 대상 엔진의 정지를 풀고 월 기준을 지운다.
 pub(crate) fn resume_in(dir: &Path) -> anyhow::Result<()> {
     let mut st = config::load_state(dir)?;
     st.halted = false;

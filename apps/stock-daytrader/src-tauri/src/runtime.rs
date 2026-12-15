@@ -123,6 +123,7 @@ pub struct RuntimeView {
     /// 실행 중인 KIS 클라이언트의 모드. 런타임이 시작되지 않았으면 None.
     pub mode: Option<TradingMode>,
     pub plan: Option<DayPlan>,
+    pub monthly_loss_notice: Option<String>,
     pub status: String,
     pub unrealized_pct: Option<f64>,
     pub last_error: Option<String>,
@@ -482,6 +483,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     let deadline = at(date, parse_hm(&settings.times.judge_deadline)?);
     let judgments = load_judgments(shared_dir, date, deadline);
     log::info!("판단 수집: {}개 [{}]", judgments.len(), judgments.iter().map(|j| j.model_id.as_str()).collect::<Vec<_>>().join(", "));
+    let mut monthly_loss_notice = None;
     let (decision, monthly_checked) = match &trading_day {
         Ok(false) => (Decision::Rest { reason: RestReason::NotTradingDay }, false),
         Err(e) => {
@@ -490,7 +492,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         }
         Ok(true) if !positions_ok => (Decision::Rest { reason: RestReason::DataError }, false),
         Ok(true) if mode == StartupMode::ExitOnly => (Decision::Rest { reason: RestReason::StartedLate }, false),
-        Ok(true) => plan_decision(broker, settings, dir, date, &judgments, notify).await,
+        Ok(true) => plan_decision(broker, settings, dir, date, &judgments, notify, &mut monthly_loss_notice).await,
     };
     // 장중 재시작 때도 원래 횡보 쉼과 정오 기록을 이어간다. 세션은 ExitOnly를 유지한다.
     let prior = (matches!(decision, Decision::Rest { reason: RestReason::StartedLate }) && settings.rest_on_sideways())
@@ -516,6 +518,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     {
         let mut v = view.lock().unwrap();
         v.plan = Some(plan.clone());
+        v.monthly_loss_notice = monthly_loss_notice;
         (v.afternoon, v.can_resume, v.resume_block, v.midday_eligible) = (None, false, None, false);
     }
 
@@ -727,6 +730,7 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     date: NaiveDate,
     judgments: &[Judgment],
     notify: &N,
+    monthly_loss_notice: &mut Option<String>,
 ) -> (Decision, bool) {
     let rest = |reason| (Decision::Rest { reason }, false);
     let mut state = match config::load_state(dir) {
@@ -739,10 +743,26 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     if state.stopped_on == Some(date) {
         return rest(RestReason::StoppedByUser);
     }
-    if state.halted {
+    let kis_live = s.market == Market::Kr && s.mode == TradingMode::Live && !broker.mixed_account();
+    if state.halted && !kis_live {
         return rest(RestReason::Halted);
     }
     let month = format!("{:04}-{:02}", date.year(), date.month());
+    if kis_live {
+        // 입출금을 손익에서 제외하고 화면 월 수익률도 오늘 계획의 투입금을 기준으로 표시한다.
+        let budget = s.daily_budget_krw as f64;
+        let baseline = (budget > 0.0).then(|| MonthlyBaseline { month: month.clone(), value_krw: budget, mode: s.mode });
+        if state.halted || state.monthly_baseline != baseline {
+            state.halted = false;
+            state.monthly_baseline = baseline;
+            if let Err(e) = config::save_state(dir, &state) {
+                notify(&format!("월 손실 기준 투입금 저장 실패: {e:#}"));
+                if budget > 0.0 {
+                    return rest(RestReason::DataError);
+                }
+            }
+        }
+    }
     // 계좌에 직접 보유분이 섞인 미장·비트코인은 기준 금액 + 이번 달 일지 손익을 평가액으로 본다. 모의는 가상 계좌 평가액을 본다.
     let base = match s.market {
         _ if s.mode == TradingMode::Paper => None,
@@ -756,8 +776,8 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
             let days: Vec<_> = h.iter().map(|r| (r.date, crate::dashboard::day_pnl_krw(r))).collect();
             us_month_value(label, base, &days, &month)
         }).map(Some),
-        // 국장 토스는 계좌에 직접 보유분이 섞여 월 손실 한도를 보지 않는다(기획 결정).
-        (Market::Kr, _) if broker.mixed_account() => Ok(None),
+        // 국장 실전은 KIS만 아래에서 일지 손익으로 검사한다.
+        (Market::Kr, _) if s.mode == TradingMode::Live => Ok(None),
         (_, None) => broker.account_value_krw().await.map(Some),
     };
     let value = match value {
@@ -798,6 +818,25 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
             return checked(RestReason::DataError);
         }
     };
+    if kis_live {
+        let pnl: f64 = history.iter()
+            .filter(|r| r.mode == s.mode && r.date.year() == date.year() && r.date.month() == date.month())
+            .map(crate::dashboard::day_pnl_krw)
+            .sum();
+        let budget = s.daily_budget_krw as f64;
+        let pct = s.risk.monthly_loss_pct;
+        let limit = budget * pct / 100.0;
+        if pnl <= -limit {
+            let won = |amount| crate::slack::money(Market::Kr, amount, false);
+            let message = format!(
+                "이번 달 누적 손실 {}이 월 손실 한도 {}(하루 투입금 {} × {pct}%)에 도달해 오늘은 쉽니다. 계속 거래하려면 설정 > 투입금과 위험 한도 > 실전에서 월 손실 한도(%)를 올리세요.",
+                won(-pnl), won(limit), won(budget)
+            );
+            notify(&message);
+            *monthly_loss_notice = Some(message);
+            return rest(RestReason::Halted);
+        }
+    }
     let scores = rolling_scores(&journal::to_scored(&history), s.vote.window_days);
     let decision = decide(judgments, &scores, &s.vote, s.rest_on_weak_evidence());
     // 미장만: 투입금으로 1주도 못 사는 날은 쉼이다(국장은 계획을 두고 진입만 하지 않는다). 현재가를 모르면 계획대로 둔다.
@@ -3656,15 +3695,82 @@ mod tests {
         config::save_state(day.dir.path(), &st).unwrap();
     }
 
+    fn kis_live_plan(day: &Day) -> (Decision, bool) {
+        let today = date().succ_opt().unwrap();
+        let votes = [judgment(today, "a", Regime::Up)];
+        let notify = |msg: &str| day.notes.lock().unwrap().push(msg.to_owned());
+        let mut notice = None;
+        let decision = tauri::async_runtime::block_on(plan_decision(&day.broker, &day.settings, day.dir.path(), today, &votes, &notify, &mut notice));
+        if let Some(message) = notice {
+            assert_eq!(day.notes.lock().unwrap().last(), Some(&message));
+        }
+        decision
+    }
+
+    fn kis_live_day(budget: u64, old_equity: f64) -> Day {
+        let mut day = Day::new();
+        day.settings.mode = TradingMode::Live;
+        day.settings.daily_budget_krw = budget;
+        save_baseline(&day, old_equity, TradingMode::Live);
+        let mut previous = journal::tests::record(date(), None, vec![]);
+        previous.mode = TradingMode::Live;
+        previous.realized_pnl_krw = -70_000.0;
+        previous.carryover_pnl_krw = -10_000.0;
+        journal::save_day(day.dir.path(), &previous).unwrap();
+        day
+    }
+
+    #[test]
+    fn kis_live_month_ignores_withdrawal_and_uses_new_budget() {
+        let day = kis_live_day(2_000_000, 20_000_000.0);
+        assert!(matches!(kis_live_plan(&day), (Decision::Trade { .. }, true)));
+        assert_eq!(config::load_state(day.dir.path()).unwrap().monthly_baseline.unwrap().value_krw, 2_000_000.0);
+    }
+
+    #[test]
+    fn kis_live_month_halts_at_limit_despite_deposit() {
+        let day = kis_live_day(1_000_000, 5_000_000.0);
+        assert_eq!(kis_live_plan(&day), (Decision::Rest { reason: RestReason::Halted }, false));
+        let notes = day.notes.lock().unwrap();
+        assert!(notes.iter().any(|msg| msg.contains("이번 달 누적 손실 80,000원")
+            && msg.contains("한도 80,000원")
+            && msg.contains("계속 거래하려면 설정 > 투입금과 위험 한도 > 실전에서 월 손실 한도(%)를 올리세요")), "{notes:?}");
+        assert!(!config::load_state(day.dir.path()).unwrap().halted);
+    }
+
+    #[test]
+    fn kis_live_month_higher_limit_allows_next_plan() {
+        let mut day = kis_live_day(1_000_000, 5_000_000.0);
+        assert_eq!(kis_live_plan(&day).0, Decision::Rest { reason: RestReason::Halted });
+        day.settings.risk.monthly_loss_pct = 9.0;
+        assert!(matches!(kis_live_plan(&day), (Decision::Trade { .. }, true)));
+    }
+
+    #[test]
+    fn kis_live_month_restart_rechecks_and_notifies_again() {
+        let day = kis_live_day(1_000_000, 5_000_000.0);
+        for _ in 0..2 {
+            assert_eq!(kis_live_plan(&day).0, Decision::Rest { reason: RestReason::Halted });
+        }
+        assert_eq!(day.notes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn kis_live_month_zero_budget_rests() {
+        let day = kis_live_day(0, 20_000_000.0);
+        assert_eq!(kis_live_plan(&day), (Decision::Rest { reason: RestReason::NoBudget }, true));
+        assert!(!config::load_state(day.dir.path()).unwrap().halted);
+    }
+
     #[test]
     fn monthly_baseline_is_per_mode() {
         let mut day = Day::new();
         day.settings.mode = crate::config::TradingMode::Live;
-        save_baseline(&day, 20_000_000.0, crate::config::TradingMode::Paper); // 같은 모드였다면 -50%로 정지
+        save_baseline(&day, 20_000_000.0, crate::config::TradingMode::Paper);
         day.run();
         assert!(!day.broker.fills.lock().unwrap().is_empty(), "다른 모드의 기준으로 정지하지 않는다");
         let b = config::load_state(day.dir.path()).unwrap().monthly_baseline.unwrap();
-        assert_eq!((b.mode, b.value_krw), (crate::config::TradingMode::Live, 10_000_000.0));
+        assert_eq!((b.mode, b.value_krw), (crate::config::TradingMode::Live, day.settings.daily_budget_krw as f64));
         assert_eq!(day.record().mode, crate::config::TradingMode::Live);
     }
 

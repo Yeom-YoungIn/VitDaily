@@ -215,6 +215,10 @@ export default function App() {
         {actionError?.view === viewKey && <p className="notice notice-error" role="alert">{actionError.message}</p>}
         {page === "dashboard" && <>
           {showResume && dashboard?.today?.resume_block && <p className="notice" id="resume-block">재개 불가 · {dashboard.today.resume_block}</p>}
+          {dashboard?.today?.monthly_loss_notice && <div className="notice halt-banner" role="alert">
+            <span>{dashboard.today.monthly_loss_notice}</span>
+            <Button disabled={busy} onClick={() => setSettingsOpen(true)}>설정 열기</Button>
+          </div>}
           {dashboard?.halted && <div className="notice halt-banner" role="alert">
             <span>월 손실 한도에 도달해 자동 거래가 중지됐습니다.</span><Button disabled={busy} onClick={() => begin("unhalt")}>정지 해제</Button>
           </div>}
