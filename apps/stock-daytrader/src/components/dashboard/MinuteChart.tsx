@@ -105,7 +105,8 @@ export function MinuteChart({ chart, action, session = krSession, money = won, p
       <div className="minute-summary">
         {hover ? (
           <div>
-            <p className="dashboard-caption">{hover.time.slice(0, 5)} 종가</p>
+            {/* 마지막 봉은 아직 만들어지는 중일 수 있어 기본 요약처럼 현재가라 부른다. */}
+            <p className="dashboard-caption">{hover.time.slice(0, 5)} {hover === bars[bars.length - 1] ? "현재가" : "종가"}</p>
             <strong className="dashboard-pnl-total">{money(hover.close)}</strong>
             <span className={`dashboard-caption tone-${tone(vsOpen(hover.close))}`}>시가 대비 {signedPct(vsOpen(hover.close))}</span>
             {ohlcLine}
