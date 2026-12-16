@@ -3352,7 +3352,7 @@ mod tests {
         mapping.sideways.code = "changed".into();
         let retro = crate::retro::compute(Market::Kr, &record, &BTreeMap::new(), &[], &[], &mapping, &day.settings.risk, &day.settings.times, 0., 0.);
         assert_eq!(retro.instruments[2].code, "069500");
-        assert!(retro.code.is_none());
+        assert!(retro.segments.is_empty());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { kstDate, kstTime, marketDate, marketTime, shiftDate, shiftHm } from "../clock";
-import type { AccuracyReport, ComparisonReport, ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Market, Mode, PlanStep, RetroView, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
+import type { AccuracyReport, ComparisonReport, ChartView, DashboardView, EngineInfo, EventCounts, EventLevel, HoldingsView, Market, Mode, PlanStep, Regime, RetroSegment, RetroView, Settings, SystemEvent, SystemLogView, TodayTradesView, TradeRow } from "../types";
 
 let autostart = false;
 let slackSet = false;
@@ -301,40 +301,49 @@ function chart(): ChartView {
 }
 
 function retroView(date: string): RetroView {
-  const price = (i: number) => Math.round((84_135 + Math.sin(i / 18) * 180 - i * 0.4) / 5) * 5;
   const at = (i: number) => `${String(9 + Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00`;
-  const bars = Array.from({ length: 6 * 60 + 31 }, (_, i) => {
-    const open = i ? price(i - 1) : 84_135;
-    const close = price(i);
-    return { time: at(i), open, high: Math.max(open, close) + 10, low: Math.min(open, close) - 10, close, volume: 800 + (i * 37) % 900 };
-  });
-  const fill = (side: "Buy" | "Sell", i: number) => ({ side, code: "069500", qty: 12, price: price(i), time: at(i) });
-  // 최적 매매: 최저 저가에 사서 그 뒤 최고 고가에 파는 구간
-  let low = 0, buyAt = 0, sellAt = 1, gain = -Infinity;
-  bars.forEach((bar, i) => {
-    if (bar.low < bars[low].low) low = i;
-    if (i > low && bar.high / bars[low].low > gain) { gain = bar.high / bars[low].low; buyAt = low; sellAt = i; }
-  });
-  const best = { buy_time: bars[buyAt].time, buy_price: bars[buyAt].low, sell_time: bars[sellAt].time, sell_price: bars[sellAt].high, return_pct: (gain - 1) * 100 };
-  const [buy, sell] = [fill("Buy", 25), fill("Sell", 55)];
-  const actualPct = (sell.price / buy.price - 1) * 100;
-  return {
-    retro: {
-      date, code: "069500", name: "KODEX 200", regime: "sideways", bars,
-      fills: [buy, sell], best,
-      actual: { entry_time: buy.time, entry_price: buy.price, exit_time: sell.time, exit_price: sell.price, return_pct: actualPct, exit_reason: "손절", pnl_krw: (sell.price - buy.price) * Number(buy.qty) },
+  // 정오(12:50, 230번째 분)에 114800에서 069500으로 갈아탄 날: 구간마다 그 종목 분봉만 쓴다.
+  const segment = (label: string, code: string, name: string, regime: Regime, base: number, from: number, to: number, buyAt: number, sellAt: number, exit: string, holdUntil: string): RetroSegment => {
+    const price = (i: number) => Math.round((base + Math.sin(i / 18) * base / 470 - i * base / 200_000) / 5) * 5;
+    const bars = Array.from({ length: to - from }, (_, k) => {
+      const i = from + k;
+      const open = k ? price(i - 1) : base;
+      const close = price(i);
+      return { time: at(i), open, high: Math.max(open, close) + 10, low: Math.min(open, close) - 10, close, volume: 800 + (i * 37) % 900 };
+    });
+    // 최적 매매: 최저 저가에 사서 그 뒤 최고 고가에 파는 구간
+    let low = 0, buyIdx = 0, sellIdx = 1, gain = -Infinity;
+    bars.forEach((bar, i) => {
+      if (bar.low < bars[low].low) low = i;
+      if (i > low && bar.high / bars[low].low > gain) { gain = bar.high / bars[low].low; buyIdx = low; sellIdx = i; }
+    });
+    const best = { buy_time: bars[buyIdx].time, buy_price: bars[buyIdx].low, sell_time: bars[sellIdx].time, sell_price: bars[sellIdx].high, return_pct: (gain - 1) * 100 };
+    const fill = (side: "Buy" | "Sell", i: number) => ({ side, code, qty: 12, price: price(i), time: at(i) });
+    const [buy, sell] = [fill("Buy", buyAt), fill("Sell", sellAt)];
+    const actualPct = (sell.price / buy.price - 1) * 100;
+    const pnl = (sell.price - buy.price) * Number(buy.qty);
+    return {
+      label, code, name, regime, bars, fills: [buy, sell], best,
+      actual: { entry_time: buy.time, entry_price: buy.price, exit_time: sell.time, exit_price: sell.price, return_pct: actualPct, exit_reason: exit, pnl_krw: 4_140 },
       missed_pct: best.return_pct - actualPct,
       rules: [
-        { label: "현재 규칙", pnl_krw: (sell.price - buy.price) * Number(buy.qty), exit_reason: "손절" },
-        { label: "15:15까지 보유", pnl_krw: (bars[375].close - buy.price) * Number(buy.qty), exit_reason: null },
+        { label: "현재 규칙", pnl_krw: pnl, exit_reason: exit },
+        { label: `${holdUntil}까지 보유`, pnl_krw: (bars[bars.length - 1].close - buy.price) * Number(buy.qty), exit_reason: null },
       ],
+    };
+  };
+  const afternoon = segment("오후", "069500", "KODEX 200", "sideways", 84_135, 230, 6 * 60 + 31, 235, 290, "손절", "15:15");
+  return {
+    retro: {
+      date,
+      segments: [segment("오전", "114800", "KODEX 인버스", "down", 4_210, 0, 230, 6, 230, "재계획", "12:50"), afternoon],
       rest: null,
       instruments: [
         { regime: "up", code: "122630", name: "KODEX 레버리지", strategy_pnl_krw: -8_400, strategy_exit: "손절", hold_pnl_krw: -12_300 },
         { regime: "down", code: "114800", name: "KODEX 인버스", strategy_pnl_krw: 11_940, strategy_exit: "트레일링 스탑", hold_pnl_krw: 15_200 },
-        { regime: "sideways", code: "069500", name: "KODEX 200", strategy_pnl_krw: (sell.price - buy.price) * Number(buy.qty), strategy_exit: "손절", hold_pnl_krw: -6_100 },
+        { regime: "sideways", code: "069500", name: "KODEX 200", strategy_pnl_krw: afternoon.rules[0].pnl_krw, strategy_exit: "손절", hold_pnl_krw: -6_100 },
       ],
-      midday: { morning_kept_pnl_krw: 11_940, actual_pnl_krw: (sell.price - buy.price) * Number(buy.qty) },
+      midday: { morning_kept_pnl_krw: 11_940, actual_pnl_krw: 4_140 },
       scoring: {
         morning: [
           { model: "Claude-Opus-5.5-High", regime: "up", confidence: 0.4, hit: false, replan_hit: null },

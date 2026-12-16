@@ -100,12 +100,14 @@ pub struct Scoring {
     pub midday_outcome: Option<String>,
 }
 
+/// 회고 구간 하나: 그 구간 종목의 분봉·체결·최선 거래·규칙 결과.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Retro {
-    pub date: NaiveDate,
-    pub code: Option<String>,
+pub struct Segment {
+    /// 정오에 종목을 바꾼 날만 "오전"/"오후"
+    pub label: Option<String>,
+    pub code: String,
     pub name: String,
-    pub regime: Option<Regime>,
+    pub regime: Regime,
     pub bars: Vec<Bar>,
     pub fills: Vec<Fill>,
     pub best: Option<BestTrade>,
@@ -113,6 +115,13 @@ pub struct Retro {
     /// best.return_pct − actual.return_pct(체결 없으면 best 전체)
     pub missed_pct: Option<f64>,
     pub rules: Vec<RuleResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Retro {
+    pub date: NaiveDate,
+    /// 회고 대상 종목이 없으면(쉬는 날) 비어 있다.
+    pub segments: Vec<Segment>,
     /// 아침 계획이 쉬기였으면 그 사유. 화면이 휴장일과 쉬는 판단을 구분한다.
     pub rest: Option<RestReason>,
     pub instruments: Vec<InstrumentOutcome>,
@@ -234,14 +243,21 @@ pub fn load_notes(shared_dir: &Path, mode: TradingMode, date: NaiveDate) -> Vec<
     latest.into_values().collect()
 }
 
-/// 회고 대상 종목·장 유형: 정오에 적용된 거래 계획이 있으면 그것, 없으면 오전 계획.
-pub fn retro_plan(record: &DayRecord, mapping: &Mapping, times: &Times) -> (Option<Instrument>, Option<Regime>) {
+/// 회고 구간 계획: 종목·장 유형과 분봉 범위 [from, until). None이면 그쪽 끝이 열려 있다.
+struct Leg {
+    label: Option<&'static str>,
+    instrument: Instrument,
+    regime: Regime,
+    from: Option<NaiveTime>,
+    until: Option<NaiveTime>,
+}
+
+/// 회고 구간: 정오에 적용된 거래 계획이 있으면 그것, 없으면 오전 계획.
+fn retro_plan(record: &DayRecord, mapping: &Mapping, times: &Times) -> Vec<Leg> {
+    let whole = |instrument, regime| Leg { label: None, instrument, regime, from: None, until: None };
     if let Some(MiddayOutcome::Applied { decision: Decision::Trade { regime, .. }, instrument }) = &record.midday_outcome {
-        if let Some(instrument) = instrument {
-            return (Some(instrument.clone()), Some(*regime));
-        }
         // 이전 일지는 정오 종목을 저장하지 않아 수동 재개 이전의 매수로만 식별한다.
-        let legacy = crate::clock::parse_hm(&times.midday_plan).ok().and_then(|start| {
+        let afternoon = instrument.clone().or_else(|| crate::clock::parse_hm(&times.midday_plan).ok().and_then(|start| {
             let resume = record.manual_resumes.iter().filter(|&&t| t >= start).min().copied();
             let mut codes = record.fills.iter()
                 .filter(|f| f.side == Side::Buy && f.time >= start && resume.is_none_or(|t| f.time < t))
@@ -260,12 +276,25 @@ pub fn retro_plan(record: &DayRecord, mapping: &Mapping, times: &Times) -> (Opti
                 .filter(|i| &i.code == code)
                 .map(|i| i.name.clone()).unwrap_or_default();
             Some(instrument)
-        });
-        return (legacy, Some(*regime));
+        }));
+        let Some(afternoon) = afternoon else { return vec![] };
+        let morning = match (&record.plan.decision, &record.plan.instrument) {
+            (Decision::Trade { regime, .. }, Some(i)) => Some((i, *regime)),
+            _ => None,
+        };
+        // 종목이 바뀌었거나 오전에 쉬었으면 정오 계획 시각에서 나눠 오후 구간에 오전 분봉이 섞이지 않게 한다.
+        return match crate::clock::parse_hm(&times.midday_plan) {
+            Ok(midday) if morning.is_none_or(|(i, _)| i.code != afternoon.code) => {
+                let mut legs: Vec<Leg> = morning.map(|(i, regime)| Leg { label: Some("오전"), instrument: i.clone(), regime, from: None, until: Some(midday) }).into_iter().collect();
+                legs.push(Leg { label: Some("오후"), instrument: afternoon, regime: *regime, from: Some(midday), until: None });
+                legs
+            }
+            _ => vec![whole(afternoon, *regime)],
+        };
     }
     match &record.plan.decision {
-        Decision::Trade { regime, .. } => (record.plan.instrument.clone(), Some(*regime)),
-        Decision::Rest { .. } => (None, None),
+        Decision::Trade { regime, .. } => record.plan.instrument.clone().map(|i| whole(i, *regime)).into_iter().collect(),
+        Decision::Rest { .. } => vec![],
     }
 }
 
@@ -273,42 +302,16 @@ pub fn retro_plan(record: &DayRecord, mapping: &Mapping, times: &Times) -> (Opti
 pub fn retro_codes(record: &DayRecord, mapping: &Mapping, times: &Times) -> std::collections::BTreeSet<String> {
     let mut codes: std::collections::BTreeSet<String> = [&mapping.up, &mapping.down, &mapping.sideways].into_iter().map(|i| i.code.clone()).collect();
     codes.extend(record.plan.decision.rested_instrument().map(|i| i.code.clone()));
-    codes.extend(retro_plan(record, mapping, times).0.map(|i| i.code));
+    codes.extend(retro_plan(record, mapping, times).into_iter().map(|leg| leg.instrument.code));
     codes
 }
 
 /// `day_bars`는 종목 코드별 그날 분봉, `events`는 그 엔진의 그날 이벤트다.
 #[allow(clippy::too_many_arguments)]
 pub fn compute(market: crate::config::Market, record: &DayRecord, day_bars: &BTreeMap<String, Vec<Bar>>, index: &[Bar], events: &[Event], mapping: &Mapping, risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Retro {
-    let (instrument, regime) = retro_plan(record, mapping, times);
-    let instrument = instrument.as_ref();
-    let bars: &[Bar] = instrument.and_then(|i| day_bars.get(&i.code)).map_or(&[], Vec::as_slice);
-    let best = best_trade(bars);
-    let actual = instrument.and_then(|i| actual_trade(record, &i.code));
-    let missed_pct = best.as_ref().map(|b| b.return_pct - actual.as_ref().and_then(|a| a.return_pct).unwrap_or(0.0));
-    let rules = match (instrument, regime) {
-        // 규칙 결과는 "현재 규칙" 기준이라 종목은 그날 것, 전략은 지금 매핑 것을 쓴다.
-        (Some(i), Some(regime)) => {
-            let strategy = match regime {
-                Regime::Up => &mapping.up,
-                Regime::Down => &mapping.down,
-                Regime::Sideways => &mapping.sideways,
-            }.strategy.clone();
-            rules(record, regime, &Instrument { strategy, ..i.clone() }, bars, index, risk, times, fee_rate, slippage_pct)
-        }
-        _ => vec![],
-    };
     Retro {
         date: record.date,
-        code: instrument.map(|i| i.code.clone()),
-        name: instrument.map(|i| i.name.clone()).unwrap_or_default(),
-        regime,
-        bars: bars.to_vec(),
-        fills: record.fills.iter().filter(|f| Some(&f.code) == instrument.map(|i| &i.code)).cloned().collect(),
-        best,
-        actual,
-        missed_pct,
-        rules,
+        segments: retro_plan(record, mapping, times).into_iter().map(|leg| segment(record, leg, day_bars, index, mapping, risk, times, fee_rate, slippage_pct)).collect(),
         rest: match &record.plan.decision {
             Decision::Rest { reason } => Some(reason.clone()),
             _ => None,
@@ -320,6 +323,35 @@ pub fn compute(market: crate::config::Market, record: &DayRecord, day_bars: &BTr
         shadow: shadow::Replay {
             market, record, bars: day_bars, index, mapping, risk, times, fee: fee_rate, slip: slippage_pct,
         }.compare(),
+    }
+}
+
+/// 구간 범위 안의 분봉으로 최선 거래·규칙을 계산한다. 체결은 종목으로만 고른다(오전 종목은 정오 시각 이후에 팔린다).
+#[allow(clippy::too_many_arguments)]
+fn segment(record: &DayRecord, leg: Leg, day_bars: &BTreeMap<String, Vec<Bar>>, index: &[Bar], mapping: &Mapping, risk: &RiskSettings, times: &Times, fee_rate: f64, slippage_pct: f64) -> Segment {
+    let all: &[Bar] = day_bars.get(&leg.instrument.code).map_or(&[], Vec::as_slice);
+    let after = |t: NaiveTime| leg.from.is_none_or(|f| t >= f);
+    let bars: Vec<Bar> = all.iter().filter(|b| after(b.time) && leg.until.is_none_or(|u| b.time < u)).cloned().collect();
+    let best = best_trade(&bars);
+    let actual = actual_trade(record, &leg.instrument.code);
+    let missed_pct = best.as_ref().map(|b| b.return_pct - actual.as_ref().and_then(|a| a.return_pct).unwrap_or(0.0));
+    // 오전 구간은 정오 봉에서 강제 청산되게 그 봉까지 넣고 강제 청산 시각을 정오로 당긴다.
+    let rule_bars: Vec<Bar> = all.iter().filter(|b| after(b.time) && leg.until.is_none_or(|u| b.time <= u)).cloned().collect();
+    let rule_index: Vec<Bar> = index.iter().filter(|b| after(b.time)).cloned().collect();
+    let rule_times = leg.until.map_or_else(|| times.clone(), |u| Times { force_close: u.format("%H:%M").to_string(), ..times.clone() });
+    // 규칙 결과는 "현재 규칙" 기준이라 종목은 그날 것, 전략은 지금 매핑 것을 쓴다.
+    let instrument = Instrument { strategy: mapped(mapping, leg.regime).strategy.clone(), ..leg.instrument.clone() };
+    Segment {
+        label: leg.label.map(str::to_owned),
+        rules: rules(record, leg.regime, &instrument, &rule_bars, &rule_index, risk, &rule_times, fee_rate, slippage_pct),
+        fills: record.fills.iter().filter(|f| f.code == leg.instrument.code).cloned().collect(),
+        code: leg.instrument.code,
+        name: leg.instrument.name,
+        regime: leg.regime,
+        bars,
+        best,
+        actual,
+        missed_pct,
     }
 }
 
@@ -575,6 +607,10 @@ mod tests {
         compute(crate::config::Market::Kr, rec, &day_bars, bars, &[], &s.mapping, &s.risk, &s.times, 0.001, 0.0)
     }
 
+    fn seg(r: Retro) -> Segment {
+        r.segments.into_iter().next().expect("회고 구간")
+    }
+
     /// 09:00 10,000원에서 1분마다 1원씩 오른다.
     fn rising() -> Vec<Bar> {
         (9 * 60..=15 * 60 + 30)
@@ -780,7 +816,7 @@ mod tests {
     #[test]
     fn best_buys_low_then_sells_later_high() {
         let bars = [bar("09:01", 100.0, 105.0, 100.0, 100.0), bar("09:02", 100.0, 100.0, 99.0, 100.0), bar("09:05", 100.0, 103.0, 100.0, 102.0)];
-        let best = run(&record(trade(), Some(inst()), vec![]), &bars).best.unwrap();
+        let best = seg(run(&record(trade(), Some(inst()), vec![]), &bars)).best.unwrap();
         assert_eq!((best.buy_price, best.sell_price, best.sell_time), (99.0, 103.0, t("09:05")));
         assert!((best.return_pct - 4.04).abs() < 0.01, "{}", best.return_pct);
     }
@@ -788,12 +824,12 @@ mod tests {
     #[test]
     fn falling_day_has_no_best() {
         let bars = [bar("09:01", 100.0, 100.0, 99.0, 99.0), bar("09:02", 98.0, 98.0, 97.0, 97.0), bar("09:03", 96.0, 96.0, 95.0, 95.0)];
-        assert_eq!(run(&record(trade(), Some(inst()), vec![]), &bars).best, None);
+        assert_eq!(seg(run(&record(trade(), Some(inst()), vec![]), &bars)).best, None);
     }
 
     #[test]
     fn no_bars_no_best() {
-        let r = run(&record(trade(), Some(inst()), vec![]), &[]);
+        let r = seg(run(&record(trade(), Some(inst()), vec![]), &[]));
         assert_eq!((r.best, r.actual), (None, None));
     }
 
@@ -801,8 +837,7 @@ mod tests {
     fn rest_day_has_no_instrument() {
         let bars = [bar("09:01", 100.0, 101.0, 99.0, 100.0)];
         let r = run(&record(Decision::Rest { reason: RestReason::NoJudgments }, None, vec![]), &bars);
-        assert_eq!(r.code, None);
-        assert!(r.rules.is_empty());
+        assert!(r.segments.is_empty());
     }
 
     #[test]
@@ -810,7 +845,7 @@ mod tests {
         // best: 100 -> 104 = 4%, 실제: 100 -> 102 = 2%
         let bars = [bar("09:01", 100.0, 100.0, 100.0, 100.0), bar("09:30", 104.0, 104.0, 104.0, 104.0)];
         let fills = vec![fill(Side::Buy, 100.0, "09:20"), fill(Side::Sell, 102.0, "10:00")];
-        let r = run(&record(trade(), Some(inst()), fills), &bars);
+        let r = seg(run(&record(trade(), Some(inst()), fills), &bars));
         let a = r.actual.unwrap();
         assert!((a.return_pct.unwrap() - 2.0).abs() < 1e-9);
         assert_eq!(a.pnl_krw, 200.0);
@@ -825,19 +860,59 @@ mod tests {
         let fills = vec![Fill { side: Side::Buy, code: up.code.clone(), qty: 10.into(), price: 100.0, time: t("13:05") }, Fill { side: Side::Sell, code: up.code.clone(), qty: 10.into(), price: 102.0, time: t("13:20") }];
         let mut rec = record(Decision::Rest { reason: RestReason::NoJudgments }, None, fills);
         rec.midday_outcome = Some(serde_json::from_value(serde_json::json!({ "Applied": { "decision": trade() } })).unwrap());
-        let r = run(&rec, &bars);
-        assert_eq!((r.code, r.regime), (Some(up.code), Some(Regime::Up)));
+        let r = seg(run(&rec, &bars));
+        assert_eq!((r.code, r.regime), (up.code, Regime::Up));
         assert!(r.actual.is_some());
 
         rec.fills.clear();
-        assert_eq!(run(&rec, &[]).code, None);
+        assert!(run(&rec, &[]).segments.is_empty());
+    }
+
+    fn applied_up() -> MiddayOutcome {
+        MiddayOutcome::Applied { decision: trade(), instrument: Some(Settings::default().mapping.up) }
+    }
+
+    #[test]
+    fn midday_switch_splits_retro_at_midday_plan() {
+        let down = Settings::default().mapping.down;
+        let f = |side, code: &str, time| Fill { side, code: code.into(), qty: 10.into(), price: 100.0, time: t(time) };
+        let fills = vec![f(Side::Buy, "252670", "09:06"), f(Side::Sell, "252670", "12:50"), f(Side::Buy, "122630", "12:52"), f(Side::Sell, "122630", "15:15")];
+        let mut rec = record(Decision::Trade { regime: Regime::Down, share: 1.0, voters: vec![] }, Some(down), fills);
+        rec.midday_outcome = Some(applied_up());
+        let r = run(&rec, &rising());
+        #[allow(clippy::type_complexity)]
+        fn view(s: &Segment) -> (Option<&str>, &str, NaiveTime, NaiveTime, NaiveTime, NaiveTime, Vec<&str>, Vec<&str>) {
+            let best = s.best.as_ref().unwrap();
+            (s.label.as_deref(), s.code.as_str(), s.bars.first().unwrap().time, s.bars.last().unwrap().time, best.buy_time, best.sell_time,
+             s.fills.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), s.rules.iter().map(|r| r.label.as_str()).collect::<Vec<_>>())
+        }
+        assert_eq!(r.segments.iter().map(view).collect::<Vec<_>>(), [
+            (Some("오전"), "252670", t("09:00"), t("12:49"), t("09:00"), t("12:49"), vec!["252670", "252670"], vec!["현재 규칙", "12:50까지 보유"]),
+            (Some("오후"), "122630", t("12:50"), t("15:30"), t("12:50"), t("15:30"), vec!["122630", "122630"], vec!["현재 규칙", "15:15까지 보유"]),
+        ]);
+    }
+
+    #[test]
+    fn midday_trade_after_morning_rest_is_afternoon_only() {
+        let mut rec = record(Decision::Rest { reason: RestReason::NoJudgments }, None, vec![]);
+        rec.midday_outcome = Some(applied_up());
+        let r = seg(run(&rec, &rising()));
+        assert_eq!((r.label.as_deref(), r.bars[0].time, r.best.map(|b| b.buy_time)), (Some("오후"), t("12:50"), Some(t("12:50"))));
+    }
+
+    #[test]
+    fn midday_applied_same_instrument_keeps_whole_day() {
+        let mut rec = record(trade(), Some(inst()), vec![]);
+        rec.midday_outcome = Some(applied_up());
+        let r = run(&rec, &rising());
+        assert_eq!(r.segments.iter().map(|s| (s.label.clone(), s.bars[0].time)).collect::<Vec<_>>(), [(None, t("09:00"))]);
     }
 
     #[test]
     fn fills_filtered_to_instrument() {
         let mut fills = vec![fill(Side::Buy, 100.0, "09:20")];
         fills.insert(0, Fill { side: Side::Sell, code: "252670".into(), qty: 5.into(), price: 50.0, time: t("09:01") });
-        let r = run(&record(trade(), Some(inst()), fills), &[]);
+        let r = seg(run(&record(trade(), Some(inst()), fills), &[]));
         assert_eq!(r.fills.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), ["122630"]);
     }
 
@@ -849,7 +924,7 @@ mod tests {
                 Bar { time: NaiveTime::from_hms_opt(m / 60, m % 60, 0).unwrap(), open: p, high: p, low: p, close: p, volume: 1 }
             })
             .collect();
-        let r = run(&record(trade(), Some(inst()), vec![]), &bars);
+        let r = seg(run(&record(trade(), Some(inst()), vec![]), &bars));
         assert_eq!(r.rules[0].label, "현재 규칙");
         assert_eq!(r.rules[1].label, "15:15까지 보유");
         assert!(r.rules[1].pnl_krw > 0.0, "{}", r.rules[1].pnl_krw);
@@ -860,7 +935,7 @@ mod tests {
         let s = Settings::default();
         let times = crate::config::Times { force_close: "15:00".into(), ..s.times.clone() };
         let day_bars = BTreeMap::from([("122630".to_string(), rising())]);
-        let r = compute(crate::config::Market::Kr, &record(trade(), Some(inst()), vec![]), &day_bars, &rising(), &[], &s.mapping, &s.risk, &times, 0.001, 0.0);
+        let r = seg(compute(crate::config::Market::Kr, &record(trade(), Some(inst()), vec![]), &day_bars, &rising(), &[], &s.mapping, &s.risk, &times, 0.001, 0.0));
         assert_eq!(r.rules[1].label, "15:00까지 보유");
     }
 
@@ -873,8 +948,8 @@ mod tests {
             })
             .collect();
         let recorded = Instrument { strategy: StrategyKind::RangeRevert { band_pct: 0.3 }, ..inst() };
-        let r = run(&record(trade(), Some(recorded), vec![]), &bars);
-        assert_eq!(r.code.as_deref(), Some("122630"));
+        let r = seg(run(&record(trade(), Some(recorded), vec![]), &bars));
+        assert_eq!(r.code, "122630");
         assert_eq!(r.rules.len(), 2, "현재 매핑의 OpenEntry로 매수해야 보유 결과가 생긴다");
     }
 }
