@@ -76,6 +76,9 @@ pub struct DayRecord {
     pub midday_index: Option<f64>,
     #[serde(default)]
     pub midday_actual_regime: Option<Regime>,
+    /// 재계획 시점 지수(`replan_index`) 대비 종가. 오후 매매가 실제로 겪은 방향이다.
+    #[serde(default)]
+    pub replan_actual_regime: Option<Regime>,
     #[serde(default)]
     pub manual_resumes: Vec<NaiveTime>,
 }
@@ -217,6 +220,7 @@ pub fn merge_same_day(prev: DayRecord, next: DayRecord) -> DayRecord {
         midday_outcome: prev.midday_outcome.or(next.midday_outcome),
         midday_index: prev.midday_index.or(next.midday_index),
         midday_actual_regime: prev.midday_actual_regime.or(next.midday_actual_regime),
+        replan_actual_regime: prev.replan_actual_regime.or(next.replan_actual_regime),
         ..prev
     }
 }
@@ -316,6 +320,7 @@ pub(crate) mod tests {
             midday_outcome: None,
             midday_index: None,
             midday_actual_regime: None,
+            replan_actual_regime: None,
             manual_resumes: vec![],
         }
     }

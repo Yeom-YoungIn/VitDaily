@@ -250,10 +250,10 @@ export interface Retro {
   rest: RestReason | null;
   instruments: InstrumentOutcome[]; midday: MiddayReview | null; issues: OpsIssue[]; scoring: Scoring;
 }
-export interface JudgmentPick { model: string; regime: Regime; confidence: number | null; hit: boolean | null }
+export interface JudgmentPick { model: string; regime: Regime; confidence: number | null; hit: boolean | null; replan_hit: boolean | null }
 export interface Scoring {
   morning: JudgmentPick[]; morning_decision: Regime | null; actual: Regime | null;
-  midday: JudgmentPick[]; midday_decision: Regime | null; midday_actual: Regime | null; midday_outcome: string | null;
+  midday: JudgmentPick[]; midday_decision: Regime | null; midday_actual: Regime | null; replan_actual: Regime | null; midday_outcome: string | null;
 }
 export interface InstrumentOutcome {
   regime: Regime; code: string; name: string;
