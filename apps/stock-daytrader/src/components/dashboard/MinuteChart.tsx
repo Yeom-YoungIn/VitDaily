@@ -58,6 +58,7 @@ export function MinuteChart({ chart, action, session = krSession, money = won, p
   hourLabel?: (hour: number) => string;
 }) {
   const [kind, setKind] = useState(initialKind);
+  const [hoverTime, setHoverTime] = useState<number | null>(null);
   const bars = chart?.bars ?? [];
   const title = chart ? (chart.name ? `${chart.name} (${chart.code})` : chart.code) : "오늘";
   const heading = (
@@ -77,7 +78,22 @@ export function MinuteChart({ chart, action, session = krSession, money = won, p
   }
 
   const last = bars[bars.length - 1].close;
-  const change = (last / bars[0].open - 1) * 100;
+  const vsOpen = (value: number) => (value / bars[0].open - 1) * 100;
+  const change = vsOpen(last);
+  // 같은 분 봉이 여럿이면 차트가 그린 마지막 봉을 고른다.
+  const hover = hoverTime === null ? undefined : [...bars].reverse().find((b) => minuteOf(b.time) === hoverTime);
+  // 마우스를 올리면 그 분봉, 아니면 오늘 하루 값. 줄 수가 같아야 차트가 밀리지 않는다.
+  const ohlc = hover ?? {
+    open: bars[0].open,
+    high: Math.max(...bars.map((b) => b.high)),
+    low: Math.min(...bars.map((b) => b.low)),
+    volume: bars.reduce((sum, b) => sum + b.volume, 0),
+  };
+  const ohlcLine = (
+    <span className="dashboard-caption">
+      시 {price(ohlc.open)} · 고 {price(ohlc.high)} ({signedPct(vsOpen(ohlc.high))}) · 저 {price(ohlc.low)} ({signedPct(vsOpen(ohlc.low))}) · 거래량 {number(ohlc.volume)}
+    </span>
+  );
   const choose = (next: Kind) => {
     setKind(next);
     try { localStorage.setItem(kindStorageKey, next); } catch { /* 저장소가 막혀도 이번 화면은 바뀐다. */ }
@@ -87,23 +103,35 @@ export function MinuteChart({ chart, action, session = krSession, money = won, p
     <Card className="dashboard-minute">
       {heading}
       <div className="minute-summary">
-        <div>
-          <p className="dashboard-caption">현재가</p>
-          <strong className="dashboard-pnl-total">{money(last)}</strong>
-          <span className={`dashboard-caption tone-${tone(change)}`}>시가 대비 {signedPct(change)}</span>
-        </div>
+        {hover ? (
+          <div>
+            <p className="dashboard-caption">{hover.time.slice(0, 5)} 종가</p>
+            <strong className="dashboard-pnl-total">{money(hover.close)}</strong>
+            <span className={`dashboard-caption tone-${tone(vsOpen(hover.close))}`}>시가 대비 {signedPct(vsOpen(hover.close))}</span>
+            {ohlcLine}
+          </div>
+        ) : (
+          <div>
+            <p className="dashboard-caption">현재가</p>
+            <strong className="dashboard-pnl-total">{money(last)}</strong>
+            <span className={`dashboard-caption tone-${tone(change)}`}>시가 대비 {signedPct(change)}</span>
+            {ohlcLine}
+          </div>
+        )}
         <div className="chart-period" role="group" aria-label="그래프 형태">
           <button type="button" aria-pressed={kind === "candle"} onClick={() => choose("candle")}>캔들</button>
           <button type="button" aria-pressed={kind === "line"} onClick={() => choose("line")}>선</button>
         </div>
       </div>
-      <TradingChart chart={chart} kind={kind} axis={{ session, price, hourLabel }}
+      <TradingChart chart={chart} kind={kind} axis={{ session, price, hourLabel }} onHover={setHoverTime}
         label={`${title} 오늘 분봉, 현재가 ${money(last)}, 시가 대비 ${signedPct(change)}`} />
     </Card>
   );
 }
 
-function TradingChart({ chart, kind, axis, label }: { chart: ChartView; kind: Kind; axis: Axis; label: string }) {
+function TradingChart({ chart, kind, axis, label, onHover }: {
+  chart: ChartView; kind: Kind; axis: Axis; label: string; onHover: (time: number | null) => void;
+}) {
   const { session, price: priceText, hourLabel } = axis;
   const box = useRef<HTMLDivElement>(null);
   const theme = useThemeVersion();
@@ -126,6 +154,7 @@ function TradingChart({ chart, kind, axis, label }: { chart: ChartView; kind: Ki
     });
     const volume = c.addSeries(HistogramSeries, { priceScaleId: "volume", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false });
     c.priceScale("volume").applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
+    c.subscribeCrosshairMove((p) => onHover(p.point && p.time !== undefined ? p.time as number : null));
     api.current = { chart: c, volume, fitted: false };
     return () => {
       api.current = null;
@@ -133,6 +162,15 @@ function TradingChart({ chart, kind, axis, label }: { chart: ChartView; kind: Ki
       c.remove();
     };
   }, []);
+
+  const open = chart.bars[0].open;
+  // 십자선·기준선 라벨에만 시가 대비 등락률을 붙이고, 축 눈금은 가격만 둬 축이 넓어지지 않게 한다.
+  useEffect(() => {
+    api.current!.chart.applyOptions({ localization: {
+      priceFormatter: (v: number) => `${priceText(v)} ${signedPct((v / open - 1) * 100)}`,
+      tickmarksPriceFormatter: (vs: number[]) => vs.map(priceText),
+    } });
+  }, [priceText, open]);
 
   // 캔버스는 CSS 변수를 생성 때 한 번 읽으므로 테마가 바뀌면 다시 칠한다.
   useEffect(() => {
