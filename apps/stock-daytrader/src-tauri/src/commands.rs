@@ -697,7 +697,7 @@ fn validate_credentials(app_key: &str, app_secret: &str, account_no: &str) -> Re
     Ok(())
 }
 
-/// 모드별 키체인 항목 하나에만 저장한다. 값은 로그·반환에 쓰지 않는다.
+/// 모드별 키 하나(키체인 묶음 항목 안)에만 저장한다. 값은 로그·반환에 쓰지 않는다.
 #[tauri::command]
 pub fn save_kis_credentials(mode: TradingMode, app_key: String, app_secret: String, account_no: String) -> Result<(), String> {
     store_credentials(&Keychain, &engine_dir(Market::Kr, mode), mode, &app_key, &app_secret, &account_no)

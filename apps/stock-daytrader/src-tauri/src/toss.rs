@@ -26,7 +26,7 @@ const TOKEN_FILE: &str = "toss_token.json";
 const LEDGER_FILE: &str = "toss_ledger.json";
 const NO_LATENCY: u64 = u64::MAX;
 
-/// 토스 Open API 키 묶음. 키체인 항목 하나에 JSON으로 저장한다.
+/// 토스 Open API 키 묶음. 키체인 묶음 항목(`all`) 안에 키 `toss`로 JSON을 저장한다.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct TossCredentials {
     pub client_id: String,
