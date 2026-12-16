@@ -53,20 +53,16 @@ case "$market/$slot" in
     models='
 Claude-Opus-5.5-High    claude  claude-opus-5-5    high
 Claude-Sonnet-5.5-High  claude  claude-sonnet-5-5  high
-Codex-Astra-6.2-High    codex   gpt-6.2-astra      high
 Codex-Astra-6.3-High    codex   gpt-6.3-astra      high
 Codex-Sol-6.2-High      codex   gpt-6.2-sol        high
-Codex-Sol-6.2-MAX       codex   gpt-6.2-sol        max
 ' ;;
   kr/midday|us/morning|us/midday)
     if [ "$market" = kr ]; then prompt_file="$dir/midday-analyst.md"; else prompt_file="$dir/us-$slot-analyst.md"; fi
     models='
 claude-opus-5-5-high    claude  claude-opus-5-5    high
 claude-sonnet-5-5-high  claude  claude-sonnet-5-5  high
-codex-astra-6.2-high    codex   gpt-6.2-astra      high
 codex-astra-6.3-high    codex   gpt-6.3-astra      high
 codex-sol-6.2-high      codex   gpt-6.2-sol        high
-codex-sol-6.2-max       codex   gpt-6.2-sol        max
 ' ;;
   kr/retro|us/retro)
     prompt_file=$retro_prompt
