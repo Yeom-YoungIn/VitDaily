@@ -39,7 +39,7 @@ pub fn key_name(mode: TradingMode, field: &str) -> String {
     format!("{m}/{field}")
 }
 
-/// 엔진별 키 묶음. 키체인 항목 하나(계정 `paper`/`live`)에 JSON으로 저장해 비밀번호 확인을 모드당 한 번으로 줄인다.
+/// 엔진별 키 묶음. 키체인 묶음 항목(`all`) 안에 키 `paper`/`live`로 JSON을 저장한다.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct KisCredentials {
     pub app_key: String,
@@ -57,7 +57,7 @@ pub fn mode_account(mode: TradingMode) -> &'static str {
 
 /// 묶음이 없으면 `None`, 깨졌으면 오류(값은 오류에 넣지 않는다).
 pub fn load_credentials(store: &dyn KeyStore, mode: TradingMode) -> anyhow::Result<Option<KisCredentials>> {
-    store.get(mode_account(mode))?.map(|v| serde_json::from_str(&v).map_err(|_| anyhow!("키체인 키 묶음 형식 오류"))).transpose()
+    store.get(mode_account(mode))?.map(|v| serde_json::from_str(&v).map_err(|_| anyhow!("키체인 KIS {} 키 형식 오류", mode_account(mode)))).transpose()
 }
 
 pub fn save_credentials(store: &dyn KeyStore, mode: TradingMode, c: &KisCredentials) -> anyhow::Result<()> {
@@ -71,10 +71,107 @@ pub trait KeyStore {
     fn delete(&self, key: &str) -> anyhow::Result<()>;
 }
 
-/// 서비스 `stock-daytrader`의 macOS 키체인.
+/// 서비스 `stock-daytrader`의 macOS 키체인. 모든 키를 항목 하나에 모아 둔다([`Bundle`]).
 pub struct Keychain;
 
+static KEYCHAIN: Bundle<RawKeychain> = Bundle::new(RawKeychain);
+
 impl KeyStore for Keychain {
+    fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+        KEYCHAIN.get(key)
+    }
+    fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        KEYCHAIN.set(key, value)
+    }
+    fn delete(&self, key: &str) -> anyhow::Result<()> {
+        KEYCHAIN.delete(key)
+    }
+}
+
+/// 키를 raw 저장소의 항목 하나(`all`)에 JSON 맵으로 모은다.
+/// 재빌드마다 서명이 바뀌어 항목마다 뜨던 키체인 접근 허용 창을 실행당 한 번으로 줄인다.
+pub struct Bundle<S> {
+    raw: S,
+    cache: std::sync::Mutex<Option<BTreeMap<String, String>>>,
+}
+
+const BUNDLE_ACCOUNT: &str = "all";
+
+impl<S: KeyStore> Bundle<S> {
+    pub const fn new(raw: S) -> Self {
+        Self { raw, cache: std::sync::Mutex::new(None) }
+    }
+
+    /// 묶음은 처음 한 번만 읽는다. 잠금을 쥔 채 읽어 엔진이 동시에 불러도 확인 창은 한 번이다.
+    fn with<T>(&self, f: impl FnOnce(&mut BTreeMap<String, String>) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.is_none() {
+            let saved = self.raw.get(BUNDLE_ACCOUNT)?;
+            *cache = Some(saved.map(|v| serde_json::from_str(&v).map_err(|_| anyhow!("키체인 {KEYRING_SERVICE}/{BUNDLE_ACCOUNT} 형식 오류(이 항목을 지우고 설정에서 키를 다시 저장하세요)"))).transpose()?.unwrap_or_default());
+        }
+        f(cache.as_mut().expect("방금 채웠다"))
+    }
+
+    /// 저장에 성공했을 때만 메모리 값을 바꾼다.
+    fn commit(&self, map: &mut BTreeMap<String, String>, next: BTreeMap<String, String>) -> anyhow::Result<()> {
+        self.raw.set(BUNDLE_ACCOUNT, &serde_json::to_string(&next)?)?;
+        *map = next;
+        Ok(())
+    }
+
+    /// 예전 낱개 항목을 묶음에 넣고, 묶음을 다시 읽어 같을 때만 낱개를 지운다.
+    fn adopt(&self, map: &mut BTreeMap<String, String>, key: &str, value: &str) -> anyhow::Result<()> {
+        let mut next = map.clone();
+        next.insert(key.into(), value.into());
+        self.commit(map, next)?;
+        let saved = self.raw.get(BUNDLE_ACCOUNT)?;
+        anyhow::ensure!(saved.as_deref() == Some(serde_json::to_string(map)?.as_str()), "복사 확인 실패");
+        self.raw.delete(key)
+    }
+}
+
+impl<S: KeyStore> KeyStore for Bundle<S> {
+    fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.with(|m| {
+            if let Some(v) = m.get(key) {
+                return Ok(Some(v.clone()));
+            }
+            // 없는 항목은 확인 창 없이 None이 온다.
+            let Some(v) = self.raw.get(key)? else { return Ok(None) };
+            if let Err(e) = self.adopt(m, key, &v) {
+                log::warn!("키체인 {key} 묶음 이전 실패(원본 유지): {e:#}");
+            }
+            Ok(Some(v))
+        })
+    }
+    fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.with(|m| {
+            let mut next = m.clone();
+            next.insert(key.into(), value.into());
+            self.commit(m, next)
+        })
+    }
+    fn delete(&self, key: &str) -> anyhow::Result<()> {
+        self.with(|m| {
+            // 낱개가 남아 있으면 같이 지운다. 안 지우면 다음 get이 되살린다.
+            if let Err(e) = self.raw.delete(key) {
+                if !m.contains_key(key) || !matches!(e.downcast_ref(), Some(keyring::Error::NoEntry)) {
+                    return Err(e);
+                }
+            }
+            let mut next = m.clone();
+            if next.remove(key).is_some() {
+                self.commit(m, next)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// 항목 하나씩 읽고 쓰는 실제 키체인.
+struct RawKeychain;
+
+impl KeyStore for RawKeychain {
     fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
         match keyring::Entry::new(KEYRING_SERVICE, key)?.get_password() {
             Ok(v) => Ok(Some(v)),
@@ -729,6 +826,54 @@ pub(crate) fn parse_fills(v: &Value) -> anyhow::Result<Vec<Fill>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 값이 있는 항목을 읽은 횟수를 센다(키체인 접근 허용 창이 뜨는 경우).
+    #[derive(Default)]
+    struct CountStore {
+        map: std::cell::RefCell<BTreeMap<String, String>>,
+        hits: std::cell::Cell<usize>,
+    }
+
+    impl KeyStore for CountStore {
+        fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+            let v = self.map.borrow().get(key).cloned();
+            self.hits.set(self.hits.get() + v.is_some() as usize);
+            Ok(v)
+        }
+        fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
+            self.map.borrow_mut().insert(key.into(), value.into());
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> anyhow::Result<()> {
+            self.map.borrow_mut().remove(key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bundle_reads_one_item_per_run_after_moving_legacy_items() {
+        let raw = CountStore::default();
+        raw.set("live", "L").unwrap();
+        raw.set("toss", "T").unwrap();
+        let first = Bundle::new(raw);
+        assert_eq!(first.get("live").unwrap().as_deref(), Some("L"));
+        assert_eq!(first.get("toss").unwrap().as_deref(), Some("T"));
+
+        let next = Bundle::new(first.raw);
+        next.raw.hits.set(0);
+        assert_eq!(next.get("live").unwrap().as_deref(), Some("L"));
+        assert_eq!(next.get("toss").unwrap().as_deref(), Some("T"));
+        assert_eq!(next.get("slack_webhook").unwrap(), None);
+        assert_eq!(next.raw.hits.get(), 1, "다음 실행은 묶음 항목 하나만 읽는다");
+    }
+
+    #[test]
+    fn bundle_rejects_broken_item_without_leaking_value() {
+        let raw = CountStore::default();
+        raw.set("all", "secret-not-json").unwrap();
+        let err = Bundle::new(raw).get("live").unwrap_err();
+        assert!(!format!("{err:#}").contains("secret"), "{err:#}");
+    }
 
     fn fixture(name: &str) -> Value {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kis").join(name);

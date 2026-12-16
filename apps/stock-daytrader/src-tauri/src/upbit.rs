@@ -29,7 +29,7 @@ const NO_LATENCY: u64 = u64::MAX;
 const VITDAILY_SERVICE: &str = "vitdaily";
 const VITDAILY_KEYS: (&str, &str) = ("upbit_access_key", "upbit_secret_key");
 
-/// 업비트 Open API 키 묶음. 키체인 항목 하나에 JSON으로 저장한다.
+/// 업비트 Open API 키 묶음. 키체인 묶음 항목(`all`) 안에 키 `upbit`로 JSON을 저장한다.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpbitCredentials {
     pub access_key: String,
