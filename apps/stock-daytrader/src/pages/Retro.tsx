@@ -6,7 +6,7 @@ import { Card } from "../components/common/Card";
 import { StatCard } from "../components/common/StatCard";
 import { marketChartProps, MinuteChart } from "../components/dashboard/MinuteChart";
 import { regimes } from "../components/dashboard/TradingPlan";
-import type { JudgmentPick, Market, Mode, ModeSummary, Regime, Retro as RetroData, RetroNote } from "../types";
+import type { JudgmentPick, Market, Mode, ModeSummary, Regime, Retro as RetroData, RetroNote, RetroSegment } from "../types";
 import { useMarket } from "../market";
 import { DateField, Glyph, signedPct, TableMessage, tone, useScreenData } from "./screenControls";
 import "./screens.css";
@@ -271,10 +271,80 @@ function Issues({ retro }: { retro: RetroData }) {
   );
 }
 
+function Segment({ segment: s, market }: { segment: RetroSegment; market: Market }) {
+  const { money } = useMarket();
+  if (!s.bars.length) return <Card className="screen-panel screen-state"><p role="status">분봉은 장 마감 후에 저장됩니다.</p></Card>;
+  const { best } = s;
+  const chart = {
+    code: s.code, name: s.label ? `${s.label} · ${s.name || s.code}` : s.name, updated_at: s.bars[s.bars.length - 1].time, bars: s.bars, fills: s.fills,
+    lines: best ? [{ label: "참고: 최적 매수", price: best.buy_price }, { label: "참고: 최적 매도", price: best.sell_price }] : [],
+  };
+  return (
+    <>
+      {/* dashboard-minute의 grid-area가 이 그리드를 깨뜨려 div로 감싼다. */}
+      <div><MinuteChart chart={chart} money={money} {...marketChartProps(market)} /></div>
+      <Card className="screen-panel">
+        <h2>{s.label && `${s.label} `}규칙 결과</h2>
+        <p>{s.actual ? <>실제 매수 {s.actual.entry_time.slice(0, 5)} {money(s.actual.entry_price)}{s.actual.exit_time && s.actual.exit_price != null ? ` → 매도 ${s.actual.exit_time.slice(0, 5)} ${money(s.actual.exit_price)}` : " → 미청산"}{s.actual.return_pct != null && ` (${signedPct(s.actual.return_pct)})`}{s.actual.exit_reason && ` · ${s.actual.exit_reason}`}</> : <span className="screen-dim">실제 거래 없음</span>}</p>
+        {best && <p className="screen-dim">참고: 최적 매수 {best.buy_time.slice(0, 5)} {money(best.buy_price)} → 최적 매도 {best.sell_time.slice(0, 5)} {money(best.sell_price)} ({signedPct(best.return_pct)}){s.missed_pct != null && ` · 놓친 수익률 ${s.missed_pct.toFixed(2)}%p`}</p>}
+        <div className="screen-table-scroll" tabIndex={0} role="region" aria-label={`${s.label ? `${s.label} ` : ""}규칙 결과 표`}>
+          <table className="screen-table">
+            <thead><tr><th scope="col">규칙</th><th scope="col" className="screen-numeric">손익</th><th scope="col">청산 사유</th></tr></thead>
+            <tbody>
+              {!s.rules.length && <TableMessage columns={3}>규칙 결과가 없습니다.</TableMessage>}
+              {s.rules.map((rule) => (
+                <tr key={rule.label}>
+                  <td>{rule.label}</td>
+                  <td className="screen-numeric"><Pnl value={rule.pnl_krw} /></td>
+                  <td>{rule.exit_reason ?? <span className="screen-dim">—</span>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+    </>
+  );
+}
+
+const SEGMENT_TABS = ["오전", "오후"];
+
+/** 통합 탭의 구간 요약. 구간이 없는 쪽(오전에 쉼)은 "쉼"으로 남긴다. */
+function SegmentSummary({ segments }: { segments: RetroSegment[] }) {
+  const pct = (v: number | null | undefined) => v != null ? signedPct(v) : "—";
+  return (
+    <Card className="screen-panel">
+      <h2>구간 요약</h2>
+      <div className="screen-table-scroll" tabIndex={0} role="region" aria-label="구간 요약 표">
+        <table className="screen-table">
+          <thead><tr><th scope="col">구간</th><th scope="col">종목</th><th scope="col" className="screen-numeric">실제 수익률</th><th scope="col" className="screen-numeric">최적 수익률</th><th scope="col" className="screen-numeric">놓친 수익률</th><th scope="col" className="screen-numeric">현재 규칙</th></tr></thead>
+          <tbody>
+            {SEGMENT_TABS.map((label) => {
+              const s = segments.find((x) => x.label === label);
+              if (!s) return <tr key={label}><td>{label}</td><td colSpan={5} className="screen-dim">쉼</td></tr>;
+              return (
+                <tr key={label}>
+                  <td>{label}</td>
+                  <td>{s.name || s.code} · {regimes[s.regime]}</td>
+                  <td className="screen-numeric">{pct(s.actual?.return_pct)}</td>
+                  <td className="screen-numeric">{pct(s.best?.return_pct)}</td>
+                  <td className="screen-numeric">{s.missed_pct != null ? `${s.missed_pct.toFixed(2)}%p` : "—"}</td>
+                  <td className="screen-numeric">{s.rules[0] ? <Pnl value={s.rules[0].pnl_krw} /> : "—"}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  );
+}
+
 export default function Retro({ market, mode }: { market: Market; mode: Mode }) {
-  const { money, signedMoney } = useMarket();
+  const { signedMoney } = useMarket();
   const today = marketDate(market);
   const [date, setDate] = useState(today);
+  const [tab, setTab] = useState("통합");
   const state = useScreenData(`${market}/${mode}/${date}`, () => api.getRetro(market, mode, date));
 
   const nav = (
@@ -293,7 +363,7 @@ export default function Retro({ market, mode }: { market: Market; mode: Mode }) 
   const view = state.data;
   if (!view) return empty("이 날은 거래 기록이 없습니다");
   const { retro, notes, modes } = view;
-  if (!retro.code && retro.rest === "NotTradingDay") return empty("휴장일입니다");
+  if (!retro.segments.length && retro.rest === "NotTradingDay") return empty("휴장일입니다");
   const afterword = (
     <>
       <Scoring retro={retro} />
@@ -304,55 +374,52 @@ export default function Retro({ market, mode }: { market: Market; mode: Mode }) 
     </>
   );
   // 쉬는 날에도 세 종목 결과·운영 이슈는 "무엇을 샀어야 했나"를 보여 준다.
-  if (!retro.code) {
+  if (!retro.segments.length) {
     return <div className="screen-data">{nav}<Card className="screen-panel screen-state"><p role="status">이 날은 쉬는 판단이었습니다</p></Card><ModeCompare modes={modes} />{afterword}</div>;
   }
 
-  const { best, actual, midday } = retro;
+  const { segments, midday } = retro;
+  // actual.pnl_krw는 구간과 무관한 하루 전체 실현 손익이다.
+  const actual = segments.find((s) => s.actual)?.actual ?? null;
+  // 정오에 종목을 바꿨거나 오전에 쉰 날만 구간 label이 있어 탭으로 나눈다.
+  const tabbed = segments.some((s) => s.label);
+  const current = segments.find((s) => s.label === tab);
+  const single = segments[0].actual?.return_pct;
   const middayGain = midday?.morning_kept_pnl_krw != null ? midday.actual_pnl_krw - midday.morning_kept_pnl_krw : null;
-  const last = retro.bars[retro.bars.length - 1];
-  const chart = {
-    code: retro.code, name: retro.name, updated_at: last?.time ?? "00:00:00", bars: retro.bars, fills: retro.fills,
-    lines: best ? [{ label: "참고: 최적 매수", price: best.buy_price }, { label: "참고: 최적 매도", price: best.sell_price }] : [],
-  };
-
-  return (
-    <div className="screen-data">
-      {nav}
+  const summary = (
+    <>
       <div className="stat-grid">
-        <StatCard label="실제 수익률" value={actual?.return_pct != null ? signedPct(actual.return_pct) : "—"} tone={actual?.return_pct != null ? tone(actual.return_pct) : "neutral"}
-          detail={actual ? `손익 ${signedMoney(actual.pnl_krw)}` : "실제 거래 없음"} />
+        {tabbed ? (
+          <StatCard label="실제 손익" value={actual ? signedMoney(actual.pnl_krw) : "—"} tone={actual ? tone(actual.pnl_krw) : "neutral"}
+            detail={actual ? "하루 전체 실현 손익" : "실제 거래 없음"} />
+        ) : (
+          <StatCard label="실제 수익률" value={single != null ? signedPct(single) : "—"} tone={single != null ? tone(single) : "neutral"}
+            detail={actual ? `손익 ${signedMoney(actual.pnl_krw)}` : "실제 거래 없음"} />
+        )}
         <StatCard label="정오 재계획 득실" value={middayGain != null ? signedMoney(middayGain) : "—"} tone={middayGain != null ? tone(middayGain) : "neutral"}
           detail={!midday ? "정오 재계획 없음" : midday.morning_kept_pnl_krw == null ? "오전 계획 결과를 계산하지 못함" : `오전 유지 시 ${signedMoney(midday.morning_kept_pnl_krw)} → 실제 ${signedMoney(midday.actual_pnl_krw)}`} />
       </div>
       <ModeCompare modes={modes} />
-      {!retro.bars.length ? (
-        <Card className="screen-panel screen-state"><p role="status">분봉은 장 마감 후에 저장됩니다.</p></Card>
-      ) : (
-        <>
-        {/* dashboard-minute의 grid-area가 이 그리드를 깨뜨려 div로 감싼다. */}
-        <div><MinuteChart chart={chart} money={money} {...marketChartProps(market)} /></div>
-        <Card className="screen-panel">
-          <h2>규칙 결과</h2>
-          <div className="screen-table-scroll" tabIndex={0} role="region" aria-label="규칙 결과 표">
-            <table className="screen-table">
-              <thead><tr><th scope="col">규칙</th><th scope="col" className="screen-numeric">손익</th><th scope="col">청산 사유</th></tr></thead>
-              <tbody>
-                {!retro.rules.length && <TableMessage columns={3}>규칙 결과가 없습니다.</TableMessage>}
-                {retro.rules.map((rule) => (
-                  <tr key={rule.label}>
-                    <td>{rule.label}</td>
-                    <td className="screen-numeric"><Pnl value={rule.pnl_krw} /></td>
-                    <td>{rule.exit_reason ?? <span className="screen-dim">—</span>}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-        </>
-      )}
-      {afterword}
+    </>
+  );
+
+  if (!tabbed) {
+    return <div className="screen-data">{nav}{summary}<Segment segment={segments[0]} market={market} />{afterword}</div>;
+  }
+  return (
+    <div className="screen-data">
+      {nav}
+      <div className="mode-tabs retro-tabs" role="tablist" aria-label="회고 구간">
+        {["통합", ...SEGMENT_TABS].map((t) => {
+          const missing = t !== "통합" && !segments.some((s) => s.label === t);
+          return (
+            <button key={t} type="button" role="tab" aria-selected={(current?.label ?? "통합") === t} disabled={missing} onClick={() => setTab(t)}>
+              {missing ? `${t} · 쉼` : t}
+            </button>
+          );
+        })}
+      </div>
+      {current ? <Segment segment={current} market={market} /> : <>{summary}<SegmentSummary segments={segments} />{afterword}</>}
     </div>
   );
 }

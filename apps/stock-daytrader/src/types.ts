@@ -242,11 +242,15 @@ export interface ShadowComparison {
   one_x_pnl: number | null; two_x_pnl: number | null;
   models: { model: string; pnl: number | null; contribution: number | null }[];
 }
-export interface Retro {
-  shadow?: ShadowComparison[];
-  date: string; code: string | null; name: string; regime: Regime | null;
+/** 정오에 종목을 바꾼 날만 오전·오후 두 구간이고 label이 있다. */
+export interface RetroSegment {
+  label: string | null; code: string; name: string; regime: Regime;
   bars: ChartView["bars"]; fills: ChartView["fills"];
   best: BestTrade | null; actual: ActualTrade | null; missed_pct: number | null; rules: RuleResult[];
+}
+export interface Retro {
+  shadow?: ShadowComparison[];
+  date: string; segments: RetroSegment[];
   rest: RestReason | null;
   instruments: InstrumentOutcome[]; midday: MiddayReview | null; issues: OpsIssue[]; scoring: Scoring;
 }
