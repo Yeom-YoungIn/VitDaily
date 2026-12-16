@@ -134,25 +134,28 @@ const regimeLabel = (r: Regime | null) => r ? regimes[r] : "—";
 // 맞음·틀림은 손익 색(빨강·파랑)과 섞이지 않게 성공·경고 색을 쓴다.
 const hitMark = (hit: boolean | null) => hit == null ? <span className="screen-dim">—</span> : <Badge tone={hit ? "success" : "warning"}>{hit ? "맞음" : "틀림"}</Badge>;
 
-function PickTable({ title, picks, decision, actual }: { title: string; picks: JudgmentPick[]; decision: string; actual: Regime | null }) {
+function PickTable({ title, picks, decision, actual, replanActual }: { title: string; picks: JudgmentPick[]; decision: string; actual: Regime | null; replanActual?: Regime | null }) {
   const scored = picks.filter((p) => p.hit != null);
+  const replan = replanActual !== undefined;
+  const columns = replan ? 5 : 4;
   return (
     <div className="retro-picks">
       <div className="screen-panel-head">
         <h3>{title}</h3>
-        <span className="screen-dim">{decision} → 실제 {regimeLabel(actual)}{scored.length > 0 && ` · ${scored.filter((p) => p.hit).length}/${scored.length} 적중`}</span>
+        <span className="screen-dim">{decision} → 실제 {regimeLabel(actual)}{scored.length > 0 && ` · ${scored.filter((p) => p.hit).length}/${scored.length} 적중`}{replan && ` · 재판단→종가 ${regimeLabel(replanActual ?? null)}`}</span>
       </div>
       <div className="screen-table-scroll" tabIndex={0} role="region" aria-label={`${title} 판단 표`}>
         <table className="screen-table">
-          <thead><tr><th scope="col">모델</th><th scope="col">판단</th><th scope="col" className="screen-numeric">확신도</th><th scope="col">결과</th></tr></thead>
+          <thead><tr><th scope="col">모델</th><th scope="col">판단</th><th scope="col" className="screen-numeric">확신도</th><th scope="col">결과</th>{replan && <th scope="col">재판단→종가</th>}</tr></thead>
           <tbody>
-            {!picks.length && <TableMessage columns={4}>판단이 없습니다.</TableMessage>}
+            {!picks.length && <TableMessage columns={columns}>판단이 없습니다.</TableMessage>}
             {picks.map((p) => (
               <tr key={p.model}>
                 <td>{p.model}</td>
                 <td>{regimes[p.regime]}</td>
                 <td className="screen-numeric">{p.confidence != null ? p.confidence.toFixed(2) : "—"}</td>
                 <td>{hitMark(p.hit)}</td>
+                {replan && <td>{hitMark(p.replan_hit)}</td>}
               </tr>
             ))}
           </tbody>
@@ -170,7 +173,7 @@ function Scoring({ retro }: { retro: RetroData }) {
       <h2>판단 채점</h2>
       <PickTable title="오전 (시가→종가)" picks={s.morning} decision={sidewaysRest ? "횡보 판단으로 쉼" : s.morning_decision ? `${regimes[s.morning_decision]} 거래` : "쉼"} actual={s.actual} />
       {(s.midday.length > 0 || s.midday_actual) && (
-        <PickTable title="정오 (정오→종가)" picks={s.midday} decision={s.midday_outcome ?? "재계획 없음"} actual={s.midday_actual} />
+        <PickTable title="정오 (정오→종가)" picks={s.midday} decision={s.midday_outcome ?? "재계획 없음"} actual={s.midday_actual} replanActual={s.replan_actual} />
       )}
     </Card>
   );

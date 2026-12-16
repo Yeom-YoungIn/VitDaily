@@ -80,6 +80,8 @@ pub struct Pick {
     pub regime: Regime,
     pub confidence: Option<f64>,
     pub hit: Option<bool>,
+    /// 재계획 지수 대비 종가로 본 적중. 정오 판단에만 있다.
+    pub replan_hit: Option<bool>,
 }
 
 /// 오전(시가→종가)·정오(정오→종가) 판단 채점.
@@ -92,6 +94,8 @@ pub struct Scoring {
     /// 정오에 계획을 바꿨을 때만 그 장 유형
     pub midday_decision: Option<Regime>,
     pub midday_actual: Option<Regime>,
+    /// 재계획 시점 지수 대비 종가(오후 매매가 겪은 방향)
+    pub replan_actual: Option<Regime>,
     /// 모드 비교 카드와 같은 정오 결과 문구(재계획 X / 오전 유지 / 재계획 거부(사유)). 없거나 생략이면 None.
     pub midday_outcome: Option<String>,
 }
@@ -320,22 +324,23 @@ pub fn compute(market: crate::config::Market, record: &DayRecord, day_bars: &BTr
 }
 
 fn scoring(record: &DayRecord) -> Scoring {
-    let picks = |judgments: &[crate::judgment::Judgment], actual: Option<Regime>| -> Vec<Pick> {
+    let picks = |judgments: &[crate::judgment::Judgment], actual: Option<Regime>, replan: Option<Regime>| -> Vec<Pick> {
         judgments.iter()
-            .filter_map(|j| Some(Pick { model: j.model_id.clone(), regime: j.regime?, confidence: j.confidence, hit: actual.map(|a| j.regime == Some(a)) }))
+            .filter_map(|j| Some(Pick { model: j.model_id.clone(), regime: j.regime?, confidence: j.confidence, hit: actual.map(|a| j.regime == Some(a)), replan_hit: replan.map(|a| j.regime == Some(a)) }))
             .collect()
     };
 
     Scoring {
-        morning: picks(&record.judgments, record.actual_regime),
+        morning: picks(&record.judgments, record.actual_regime, None),
         morning_decision: record.plan.decision.prediction(),
         actual: record.actual_regime,
-        midday: picks(&record.midday_judgments, record.midday_actual_regime),
+        midday: picks(&record.midday_judgments, record.midday_actual_regime, record.replan_actual_regime),
         midday_decision: match &record.midday_outcome {
             Some(MiddayOutcome::Applied { decision, .. } | MiddayOutcome::KeptMorning { vote: Some(decision), .. }) => decision.prediction(),
             _ => None,
         },
         midday_actual: record.midday_actual_regime,
+        replan_actual: record.replan_actual_regime,
         midday_outcome: midday_label(record.midday_outcome.as_ref()),
     }
 }
@@ -551,6 +556,7 @@ mod tests {
             midday_outcome: None,
             midday_index: None,
             midday_actual_regime: None,
+            replan_actual_regime: None,
             manual_resumes: vec![],
         }
     }
@@ -693,6 +699,10 @@ mod tests {
         assert_eq!(s.morning.iter().map(|p| (p.model.as_str(), p.hit)).collect::<Vec<_>>(), [("a", Some(false)), ("b", Some(true))]);
         assert_eq!((s.morning_decision, s.actual), (Some(Regime::Down), Some(Regime::Down)));
         assert_eq!((s.midday[0].hit, s.midday_decision, s.midday_actual), (Some(false), Some(Regime::Sideways), Some(Regime::Down)));
+        assert_eq!((s.midday[0].replan_hit, s.morning[0].replan_hit, s.replan_actual), (None, None, None), "재계획 방향이 없으면 비운다");
+        rec.replan_actual_regime = Some(Regime::Sideways);
+        let s = run(&rec, &[]).scoring;
+        assert_eq!((s.midday[0].replan_hit, s.morning[0].replan_hit, s.replan_actual), (Some(true), None, Some(Regime::Sideways)));
         assert_eq!(s.midday_outcome.as_deref(), Some("재계획 횡보"));
     }
 

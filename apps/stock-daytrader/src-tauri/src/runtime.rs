@@ -2021,6 +2021,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             midday_outcome: self.midday_outcome.clone(),
             midday_index: self.midday_index,
             midday_actual_regime: self.midday_index.zip(index_close).map(|(o, c)| actual_regime(o, c, self.settings.scoring.regime_threshold_pct)),
+            replan_actual_regime: self.replan_index.zip(index_close).map(|(o, c)| actual_regime(o, c, self.settings.scoring.regime_threshold_pct)),
             manual_resumes: self.manual_resumes.clone(),
         }
     }
@@ -2055,7 +2056,8 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             let th = self.settings.scoring.regime_threshold_pct;
             let open = record.index_open.zip(record.index_close).map(|(o, c)| actual_regime(o, c, th));
             let midday = record.midday_index.zip(record.index_close).map(|(o, c)| actual_regime(o, c, th));
-            (record.actual_regime, record.midday_actual_regime) = (open, midday);
+            let replan = record.replan_index.zip(record.index_close).map(|(o, c)| actual_regime(o, c, th));
+            (record.actual_regime, record.midday_actual_regime, record.replan_actual_regime) = (open, midday, replan);
         }
         if let Err(e) = journal::save_day(self.dir, &record) {
             record_event(self.dir, Level::Error, "Storage", "일지 저장 실패", Some(format!("{e:#}")));
@@ -3110,6 +3112,7 @@ mod tests {
         let r = day.record();
         assert_eq!(r.midday_index, Some(1000.0));
         assert_eq!(r.midday_actual_regime, Some(Regime::Up));
+        assert_eq!(r.replan_actual_regime, Some(Regime::Sideways), "오후 매매 방향은 재계획 지수 대비로 따로 남긴다");
         assert_eq!(serde_json::to_value(r).unwrap()["replan_index"], 1010.0);
     }
 
