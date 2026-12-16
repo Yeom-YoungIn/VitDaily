@@ -863,9 +863,10 @@ pub(crate) fn us_month_value(label: &str, base_usd: f64, days: &[(NaiveDate, f64
 
 /// 계좌 쪽 사유라 곧바로 다시 내도 거절될 매수 거절 코드(KIS·토스)와 그 설명.
 // shortcut: 확인된 코드만 담았다, 다른 계좌 거절 코드를 만나면 여기에 추가한다.
-const EXTERNAL_REJECTS: [(&str, &str); 6] = [
+const EXTERNAL_REJECTS: [(&str, &str); 7] = [
     ("APBK0952", "잔액 부족(주문가능금액 초과)"),
     ("APBK1497", "계좌 권한 없음(파생ETF 미신청)"),
+    ("APBK1681", "기본예탁금 미충족(레버리지·인버스 ETF 매수 불가)"),
     ("insufficient-buying-power", "잔액 부족(주문가능금액 초과)"),
     ("prerequisite-required", "사전 자격 요건 미충족(교육·약관·위험 고지)"),
     ("account-restricted", "계좌 매매 제한"),
@@ -2999,6 +3000,12 @@ mod tests {
         failed.broker.fail_next_sells.store(1, std::sync::atomic::Ordering::SeqCst);
         failed.run();
         assert!(failed.view.lock().unwrap().last_error.as_deref().is_some_and(|e| e.starts_with("주문 실패")), "주문 실패는 브로커 조회가 성공해도 남긴다");
+    }
+
+    #[test]
+    fn basic_deposit_rejection_is_external() {
+        assert!(external_reject("TTTC0012U HTTP 200 OK: KIS APBK1681 해당종목은 기본예탁금 충족한 계좌만 매수주문가능합니다").is_some());
+        assert!(external_reject("KIS EGW00215 초당 거래건수를 초과하였습니다").is_none());
     }
 
     #[test]
