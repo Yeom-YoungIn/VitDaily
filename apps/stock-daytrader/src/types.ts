@@ -25,6 +25,8 @@ export interface TodayView {
   status: string;
   unrealized_pct: number | null;
   afternoon: string | null;
+  /** 오늘 계획 투입금(손익 반영) 한 줄 */
+  budget_note: string;
   can_resume: boolean;
   resume_block: string | null;
 }
