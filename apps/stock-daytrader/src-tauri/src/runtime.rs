@@ -365,7 +365,7 @@ pub async fn run<B: Broker>(
                 record_event(&dir, Level::Error, "Scheduler", "설정 조회 실패", Some(format!("{e:#}")));
                 view.lock().unwrap().last_error = Some(format!("{e:#}"));
             }
-            Ok((settings, (plan, day_close))) if now.time() < day_close => {
+            Ok((settings, (plan, day_close))) if now.time() < day_close || close_pending(&dir, &shared_dir, mode, date) => {
                 // 주문은 시작할 때 만든 클라이언트 모드로 나가므로 기록·월 기준도 그 모드를 쓴다.
                 let settings = Settings { mode, ..settings };
                 while let Some(r) = sleep_until(market.at(date, market.awake_from()), now_local, WALL_STEP, Some(&mut requests)).await {
@@ -406,6 +406,14 @@ pub async fn run<B: Broker>(
             }
         }
     }
+}
+
+/// 오늘 일지는 있는데 마감 처리(회고 입력 쓰기)를 못 마친 날인지.
+fn close_pending(dir: &Path, shared_dir: &Path, mode: TradingMode, date: NaiveDate) -> bool {
+    let ran_today = matches!(journal::load_day(dir, date), Ok(Some(r)) if r.plan.decision != Decision::Rest { reason: RestReason::NotTradingDay });
+    let retro = shared_dir.join("context").join("retro").join(format!("{}.json", storage::mode_dir(mode)));
+    let written = storage::read_json::<serde_json::Value>(&retro).ok().flatten().is_some_and(|v| v["retro"]["date"] == date.to_string());
+    ran_today && !written
 }
 
 /// 첫 틱은 계획(늦게 켜졌으면 지금), 그 뒤 장 시작부터 day_close까지 매분.
@@ -475,10 +483,12 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     let carry = positions.ok().and_then(|p| pick_carry(p, settings, notify));
 
     // 잔고를 모르면 이월분이 있을 수 있다고 보고 정리할 기회를 남긴다.
-    let mode = startup_mode(first, carry.is_some() || !positions_ok, &times, plan_time);
-    if mode == StartupMode::Idle {
-        return Ok(false);
-    }
+    let mode = match startup_mode(first, carry.is_some() || !positions_ok, &times, plan_time) {
+        // 오늘 돌다가 마감 처리 전에 꺼진 엔진은 정리 모드로 마감만 마친다.
+        StartupMode::Idle if close_pending(dir, shared_dir, settings.mode, date) => StartupMode::ExitOnly,
+        StartupMode::Idle => return Ok(false),
+        mode => mode,
+    };
 
     let deadline = at(date, parse_hm(&settings.times.judge_deadline)?);
     let judgments = load_judgments(shared_dir, date, deadline);
@@ -620,6 +630,9 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     day.save_journal(false);
     day.applied = day.fills_baseline().await;
 
+    if first >= day_close {
+        day.tick(first).await; // 마감 뒤 재시작은 남은 틱이 없어 종가를 여기서 읽는다
+    }
     for t in ticks {
         while let Some(r) = wait(market, date, t, realtime, requests).await {
             let now = if realtime { market.now().time() } else { t };
@@ -2816,8 +2829,11 @@ mod tests {
 
         /// 장중 재시작: `start`부터 틱을 돌린다. 틱마다 호출 기록에 "tick"을 남긴다.
         fn run_from(&self, start: NaiveTime) {
+            self.run_ticks(day_ticks().into_iter().filter(|n| *n >= start).collect());
+        }
+
+        fn run_ticks(&self, ticks: Vec<NaiveTime>) {
             let (_tx, mut rx) = mpsc::unbounded_channel();
-            let ticks: Vec<NaiveTime> = day_ticks().into_iter().filter(|n| *n >= start).collect();
             let ticks = ticks.into_iter().inspect(|n| {
                 *self.broker.now.lock().unwrap() = Some(*n);
                 self.broker.calls.lock().unwrap().push("tick".into());
@@ -3587,6 +3603,25 @@ mod tests {
         let v: serde_json::Value = read_json(&day.dir.path().join("context/retro/paper.json")).unwrap().expect("retro/paper.json");
         assert_eq!(v["retro"]["date"], date().to_string());
         assert_eq!(v["actual_regime"], "sideways", "판단 채점용 실제 장 유형");
+    }
+
+    #[test]
+    fn restart_after_close_writes_missing_retro_context() {
+        let day = Day::new();
+        day.run();
+        let retro = day.dir.path().join("context/retro/paper.json");
+        std::fs::remove_file(&retro).unwrap();
+        day.run_ticks(vec![t(15, 40)]);
+        let v: serde_json::Value = read_json(&retro).unwrap().expect("마감 뒤 재시작이 회고 입력을 다시 쓴다");
+        assert_eq!(v["retro"]["date"], date().to_string());
+        assert_eq!(v["actual_regime"], "sideways");
+    }
+
+    #[test]
+    fn restart_after_close_without_journal_stays_idle() {
+        let day = Day::new();
+        day.run_ticks(vec![t(15, 40)]);
+        assert!(!day.dir.path().join("context/retro/paper.json").exists(), "오늘 돌지 않은 엔진은 마감 뒤 켜도 쉰다");
     }
 
     #[test]
