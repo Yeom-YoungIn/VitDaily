@@ -2514,7 +2514,13 @@ mod tests {
     }
 
     fn run_us_day_graded_mode(mode: TradingMode, grade: Option<u8>, budget_usd: u64, regime: Regime, midday: Option<Regime>, sell_failures: u32) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        run_us_day_seeded(mode, grade, budget_usd, regime, midday, sell_failures, |_| {})
+    }
+
+    /// `seed`로 엔진 폴더(일지·상태)를 미리 채운 뒤 미장 하루를 돌린다.
+    fn run_us_day_seeded(mode: TradingMode, grade: Option<u8>, budget_usd: u64, regime: Regime, midday: Option<Regime>, sell_failures: u32, seed: impl FnOnce(&Path)) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
         let dir = tempfile::tempdir().unwrap();
+        seed(dir.path());
         let judgment = |m, regime| Judgment { evidence_grade: grade, ..judgment(date(), m, regime) };
         for m in ["a", "b"] {
             write_json_atomic(&dir.path().join(format!("judgments/{}/{m}.json", date())), &judgment(m, regime)).unwrap();
@@ -2781,6 +2787,35 @@ mod tests {
         assert!(broker.fills.lock().unwrap().is_empty());
         let r: DayRecord = read_json(&dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap();
         assert_eq!(r.plan.decision, Decision::Rest { reason: RestReason::BudgetBelowOneShare });
+    }
+
+    /// 전날 손익을 쌓은 투입금으로 계획한다. 설정 투입금 $50으로는 $80짜리 1주를 못 사지만 +$40이 쌓이면 산다.
+    fn run_us_day_after_pnl(base_budget: u64) -> (tempfile::TempDir, FakeBroker, Vec<(Option<NaiveTime>, String)>) {
+        let yesterday = date().pred_opt().unwrap();
+        run_us_day_seeded(TradingMode::Live, Some(3), 50, Regime::Up, None, 0, |dir| {
+            let prior = DayRecord { realized_pnl_krw: 40.0, mode: TradingMode::Live, ..crate::journal::tests::record(yesterday, None, vec![]) };
+            journal::save_day(dir, &prior).unwrap();
+            let base = config::BudgetBase { budget: base_budget, since: yesterday };
+            config::save_state(dir, &config::RuntimeState { budget_base: Some(base), ..Default::default() }).unwrap();
+        })
+    }
+
+    #[test]
+    fn engine_plans_with_budget_including_pnl_since_budget_was_set() {
+        let (dir, broker, messages) = run_us_day_after_pnl(50);
+        let r: DayRecord = read_json(&dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap();
+        assert_eq!(r.plan.budget_krw, 90);
+        assert!(messages.iter().any(|(_, m)| m.starts_with("오늘 계획") && m.contains("$90")), "{messages:?}");
+        assert_eq!(broker.fills.lock().unwrap().first().map(|f| (f.side, f.qty)), Some((Side::Buy, 1.into())));
+    }
+
+    #[test]
+    fn engine_restarts_budget_base_when_budget_setting_changed() {
+        let (dir, broker, _) = run_us_day_after_pnl(30);
+        let r: DayRecord = read_json(&dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap();
+        assert_eq!(r.plan.decision, Decision::Rest { reason: RestReason::BudgetBelowOneShare });
+        assert!(broker.fills.lock().unwrap().is_empty());
+        assert_eq!(config::load_state(dir.path()).unwrap().budget_base, Some(config::BudgetBase { budget: 50, since: date() }));
     }
 
     #[test]
