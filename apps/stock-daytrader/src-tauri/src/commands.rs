@@ -41,6 +41,8 @@ pub struct TodayView {
     pub unrealized_pct: Option<f64>,
     /// 오후 계획(정오 재판단·수동 재개) 요약
     pub afternoon: Option<String>,
+    /// 오늘 계획 투입금(손익 반영) 한 줄
+    pub budget_note: String,
     /// 모의 모드에서 지금 거래 재개를 누를 수 있으면 true
     pub can_resume: bool,
     /// 모의 모드에서 재개가 막힌 사유
@@ -117,7 +119,18 @@ pub fn month_summary(records: &[DayRecord], baseline: Option<&config::MonthlyBas
     (Some(b.value_krw + pnl), Some(pnl / b.value_krw * 100.0))
 }
 
-fn build_today(dir: &Path, settings: &Settings, view: &Mutex<RuntimeView>, today: NaiveDate) -> Option<TodayView> {
+/// 대시보드 계획 아래 한 줄: 오늘 계획 투입금과, 손익이 쌓였으면 설정 투입금과 누적 손익.
+fn budget_note(market: Market, plan_budget: u64, base_budget: u64) -> String {
+    let money = |v: f64, signed| crate::slack::money(market, v, signed);
+    let note = format!("투입금 {}", money(plan_budget as f64, false));
+    if plan_budget == base_budget {
+        return note;
+    }
+    format!("{note} (설정 {}, 누적 손익 {})", money(base_budget as f64, false), money(plan_budget as f64 - base_budget as f64, true))
+}
+
+/// `base_budget`은 오늘 계획을 세울 때 쓴 설정 투입금(`state.budget_base`)이다.
+fn build_today(dir: &Path, settings: &Settings, base_budget: u64, view: &Mutex<RuntimeView>, today: NaiveDate) -> Option<TodayView> {
     let (plan, status, unrealized_pct, afternoon, can_resume, resume_block, monthly_loss_notice) = {
         let v = view.lock().unwrap();
         // 재개는 모의 전용이라 실전·미실행이면 버튼도 사유도 내보내지 않는다.
@@ -140,7 +153,8 @@ fn build_today(dir: &Path, settings: &Settings, view: &Mutex<RuntimeView>, today
         }
         Decision::Rest { .. } => vec![],
     };
-    Some(TodayView { monthly_loss_notice, date: today, decision: plan.decision, instrument: plan.instrument, reasons, status, unrealized_pct, afternoon, can_resume, resume_block })
+    let budget_note = budget_note(settings.market, plan.budget_krw, base_budget);
+    Some(TodayView { monthly_loss_notice, date: today, decision: plan.decision, instrument: plan.instrument, reasons, status, unrealized_pct, afternoon, budget_note, can_resume, resume_block })
 }
 
 #[tauri::command]
@@ -192,7 +206,8 @@ pub fn get_dashboard(market: Market, mode: TradingMode, engines: State<Shared>) 
         last_error: last_error.as_deref(),
         shared_dir: &dir,
     }).map_err(err)?;
-    let mut today_view = build_today(&dir, &settings, &view, today);
+    let base_budget = state.budget_base.as_ref().filter(|b| b.since <= today).map_or(settings.daily_budget_krw, |b| b.budget);
+    let mut today_view = build_today(&dir, &settings, base_budget, &view, today);
     if let (Some(i), Some(c)) = (today_view.as_mut().and_then(|t| t.instrument.as_mut()), chart.as_ref()) {
         if i.name.is_empty() && i.code == c.code {
             i.name.clone_from(&c.name);
@@ -814,6 +829,13 @@ mod tests {
         assert!(balance_handle(&engines, (Market::Kr, TradingMode::Paper)).is_ok());
     }
     use crate::journal::tests::record;
+
+    #[test]
+    fn budget_note_shows_setting_and_pnl_only_when_they_differ() {
+        assert_eq!(budget_note(Market::Kr, 1_020_000, 1_000_000), "투입금 1,020,000원 (설정 1,000,000원, 누적 손익 +20,000원)");
+        assert_eq!(budget_note(Market::Us, 75, 75), "투입금 $75.00");
+    }
+
     use crate::judgment::Regime;
     use crate::vote::{Decision, RestReason};
 

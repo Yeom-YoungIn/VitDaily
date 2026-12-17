@@ -63,6 +63,7 @@ export function TradingPlan({ steps, today }: { steps: PlanStep[]; today: TodayV
           );
         })}
       </ol>
+      {today?.budget_note && <p className="plan-runtime-note">{today.budget_note}</p>}
       {today?.afternoon && <p className="plan-runtime-note">{today.afternoon}</p>}
       {today?.unrealized_pct != null && <p className="plan-runtime-note">보유 수익률 {signedPct(today.unrealized_pct)}</p>}
     </Card>
