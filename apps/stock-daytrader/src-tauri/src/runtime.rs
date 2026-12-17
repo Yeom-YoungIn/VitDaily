@@ -522,6 +522,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     let deadline = at(date, parse_hm(&settings.times.judge_deadline)?);
     let judgments = load_judgments(shared_dir, date, deadline);
     log::info!("판단 수집: {}개 [{}]", judgments.len(), judgments.iter().map(|j| j.model_id.as_str()).collect::<Vec<_>>().join(", "));
+    let settings = &with_plan_budget(settings, dir, date, notify);
     let mut monthly_loss_notice = None;
     let (decision, monthly_checked) = match &trading_day {
         Ok(false) => (Decision::Rest { reason: RestReason::NotTradingDay }, false),
@@ -944,7 +945,7 @@ async fn plan_decision<B: Broker, N: Fn(&str) + Sync>(
     if s.market == Market::Us && !fractional_plan(s, &plan_for(s, date, decision.clone())) {
         if let Some(code) = plan_for(s, date, decision.clone()).instrument.map(|i| i.code) {
             match broker.last_price(&code).await {
-                Ok(price) if (s.daily_budget_krw as f64 / price).floor() < 1.0 => return checked(RestReason::BudgetBelowOneShare),
+                Ok(price) if (s.plan_budget() as f64 / price).floor() < 1.0 => return checked(RestReason::BudgetBelowOneShare),
                 Ok(_) => {}
                 Err(e) => log::warn!("{code} 현재가를 몰라 1주 가능 여부를 건너뜀: {e:#}"),
             }
@@ -959,6 +960,35 @@ pub(crate) fn us_month_value(label: &str, base_usd: f64, days: &[(NaiveDate, f64
         anyhow::bail!("{label} 월 손실 기준 금액이 설정되지 않았습니다. 설정에서 입력하세요");
     }
     Ok(base_usd + days.iter().filter(|(d, _)| d.format("%Y-%m").to_string() == month).map(|(_, pnl)| pnl).sum::<f64>())
+}
+
+/// 손익을 반영한 오늘 투입금을 채운 설정. 일지·상태를 못 읽거나 쓰면 설정 투입금 그대로 계획한다.
+fn with_plan_budget(s: &Settings, dir: &Path, date: NaiveDate, notify: &impl Fn(&str)) -> Settings {
+    let budget = (|| {
+        let mut state = config::load_state(dir)?;
+        let days: Vec<_> = journal::load_all(dir)?.iter().filter(|r| r.mode == s.mode).map(|r| (r.date, crate::dashboard::day_pnl_krw(r))).collect();
+        let (budget, base) = compounded_budget(s.daily_budget_krw, state.budget_base.as_ref(), &days, date);
+        if state.budget_base.as_ref() != Some(&base) {
+            state.budget_base = Some(base);
+            config::save_state(dir, &state)?;
+        }
+        anyhow::Ok(budget)
+    })();
+    let plan_budget_krw = match budget {
+        Ok(b) => Some(b),
+        Err(e) => {
+            notify(&format!("손익 반영 투입금을 정하지 못해 설정 투입금으로 계획합니다: {e:#}"));
+            None
+        }
+    };
+    Settings { plan_budget_krw, ..s.clone() }
+}
+
+/// 오늘 투입금: 설정 투입금 + 기준일부터 어제까지 일지 손익. 설정 투입금이 바뀌면 오늘을 새 기준일로 잡는다.
+pub(crate) fn compounded_budget(budget: u64, base: Option<&config::BudgetBase>, days: &[(NaiveDate, f64)], date: NaiveDate) -> (u64, config::BudgetBase) {
+    let base = base.filter(|b| b.budget == budget).cloned().unwrap_or(config::BudgetBase { budget, since: date });
+    let pnl: f64 = days.iter().filter(|(d, _)| *d >= base.since && *d < date).map(|(_, p)| p).sum();
+    ((budget as f64 + pnl).max(0.0).floor() as u64, base)
 }
 
 /// 계좌 쪽 사유라 곧바로 다시 내도 거절될 매수 거절 코드(KIS·토스)와 그 설명.
@@ -991,7 +1021,7 @@ pub(crate) fn plan_for(settings: &Settings, date: NaiveDate, decision: Decision)
         Decision::Trade { regime: Regime::Sideways, .. } => Some(settings.mapping.sideways.clone()),
         Decision::Rest { .. } => None,
     };
-    DayPlan { date, decision, instrument, budget_krw: settings.daily_budget_krw, fractional: false }
+    DayPlan { date, decision, instrument, budget_krw: settings.plan_budget(), fractional: false }
 }
 
 /// 화면 예: "하락 (득표 80%) → 252670"
@@ -4106,6 +4136,15 @@ mod tests {
         let fills = [f(Side::Buy, 5, 10_000.0, t(9, 10)), f(Side::Sell, 5, 10_000.0, t(15, 15)), f(Side::Buy, 3, 10_100.0, t(15, 30))];
         assert_eq!(recover_overnight(&fills, "122630", t(15, 15)), Some(crate::journal::OvernightBuy { code: "122630".into(), qty: 3, avg_price: 10_100.0 }));
         assert_eq!(recover_overnight(&fills[..2], "122630", t(15, 15)), None, "강제 정리 전 매수는 야간분이 아니다");
+    }
+
+    #[test]
+    fn compounded_budget_adds_pnl_since_budget_was_set() {
+        let d = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        let base = config::BudgetBase { budget: 1_000_000, since: d(2) };
+        let days = [(d(1), -50_000.0), (d(2), 30_000.0), (d(3), -10_000.5), (d(4), 99_000.0)];
+        assert_eq!(compounded_budget(1_000_000, Some(&base), &days, d(4)), (1_019_999, base.clone()), "기준일 전과 오늘 손익은 넣지 않는다");
+        assert_eq!(compounded_budget(2_000_000, Some(&base), &days, d(4)), (2_000_000, config::BudgetBase { budget: 2_000_000, since: d(4) }), "투입금을 바꾸면 기준을 다시 잡는다");
     }
 
     #[test]

@@ -89,9 +89,64 @@ codex-sol-6.2-high      codex   gpt-6.2-sol        high
 esac
 [ -f "$prompt_file" ] || { echo "프롬프트 없음: $prompt_file" >&2; exit 1; }
 
-failed=() handles=()
+# 사용량(%)이 이 값 이상인 모델은 띄우지 않는다. 사용량을 읽지 못하면 그대로 띄운다.
+usage_limit=${USAGE_LIMIT_PCT:-99}
+claude_usage="" codex_usage=""
+
+# Orca 가 새 에이전트에 쓰는 계정의 홈(없으면 빈 값)
+account_home() {
+  orca account list --agent "$1" --json 2>/dev/null \
+    | jq -r '.result as $r | $r.accounts[]? | select(.id == $r.activeAccountId) | .home // empty'
+}
+
+# 비공식 경로: Claude Code /usage 와 같은 OAuth 사용량 API. 키체인 항목은 설정 폴더 SHA-256 앞 8자로 구분된다.
+fetch_claude_usage() {
+  local home service="Claude Code-credentials" token
+  home=$(account_home claude)
+  [ -z "$home" ] || service="$service-$(printf %s "$home" | shasum -a 256 | cut -c1-8)"
+  token=$(security find-generic-password -s "$service" -w 2>/dev/null | jq -r '.claudeAiOauth.accessToken // empty') || return 0
+  [ -n "$token" ] || return 0
+  curl -sf -m 10 https://api.anthropic.com/api/oauth/usage \
+    -H "Authorization: Bearer $token" -H "anthropic-beta: oauth-2025-04-20" || true
+}
+
+# codex app-server 의 account/rateLimits/read. 계정 홈은 Orca 가 고른 Codex 계정을 쓴다.
+fetch_codex_usage() {
+  local home
+  home="$HOME/Library/Application Support/orca/codex-accounts/$(orca account list --agent codex --json 2>/dev/null | jq -r '.result.activeAccountId // empty')/home"
+  [ -d "$home" ] || home=${CODEX_HOME:-$HOME/.codex}
+  { printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"run-analysts","version":"0"}}}' \
+      '{"jsonrpc":"2.0","method":"initialized"}' '{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read"}'; sleep 10; } \
+    | CODEX_HOME=$home codex app-server 2>/dev/null | grep -m1 '"id":2' | jq -c '.result.rateLimits // empty' || true
+}
+
+# 모델의 가장 높은 사용량(정수 %). 모르면 빈 값. 사용량은 루프에서 미리 받아 둔다.
+used_pct() {
+  local agent=$1 model=$2
+  case $agent in
+    claude)
+      jq -r --arg k "seven_day_$(sed -E 's/^claude-([a-z]+).*/\1/' <<<"$model")" \
+        '[.five_hour.utilization, .seven_day.utilization, .[$k].utilization?] | map(select(. != null)) | max // empty | floor' <<<"$claude_usage" 2>/dev/null ;;
+    codex)
+      jq -r '[.primary.usedPercent, .secondary.usedPercent] | map(select(. != null)) | max // empty | floor' <<<"$codex_usage" 2>/dev/null ;;
+  esac
+}
+
+failed=() handles=() skipped=()
 while read -r id agent model effort; do
   [ -n "$id" ] || continue
+  case $agent in
+    claude) [ -n "$claude_usage" ] || claude_usage=$(fetch_claude_usage </dev/null) ;;
+    codex) [ -n "$codex_usage" ] || codex_usage=$(fetch_codex_usage </dev/null) ;;
+  esac
+  pct=$(used_pct "$agent" "$model" || true)
+  if [ -z "$pct" ]; then
+    echo "사용량 확인 실패: $id — 그대로 실행" >&2
+  elif [ "$pct" -ge "$usage_limit" ]; then
+    echo "건너뜀: $id (사용량 ${pct}% ≥ ${usage_limit}%)" >&2
+    skipped+=("$id")
+    continue
+  fi
   prompt="MODEL_ID: $id$market_line
 
 $prompt_file 를 처음부터 끝까지 읽고 그 지시를 그대로 따른다.$extra"
@@ -115,4 +170,5 @@ if [ -z "${DRY_RUN:-}" ]; then
   echo "감시 시작: 에이전트 ${#handles[@]}개, 로그 $log"
 fi
 
+[ ${#skipped[@]} -eq 0 ] || echo "사용량 한도로 건너뛴 모델: ${skipped[*]}" >&2
 [ ${#failed[@]} -eq 0 ] || { echo "실행 실패 모델: ${failed[*]}" >&2; exit 1; }
