@@ -8,7 +8,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import call, patch
 
-from kis_history import BASE_CODES, KST, Kis, codes_union, dates_to_fetch, day_bars, in_market_hours, main
+from kis_history import BASE_CODES, KST, Kis, codes_union, dates_to_fetch, day_bars, in_market_hours, main, paper_token, secrets
 
 
 def at(s):
@@ -119,7 +119,7 @@ class DownloadTest(unittest.TestCase):
                 patch.multiple("kis_history", DATA=str(root), HISTORY=str(history)),
                 patch("kis_history.dt.datetime") as clock,
                 patch("kis_history.secrets", return_value=("key", "secret")),
-                patch("kis_history.cached_token", return_value="token"),
+                patch("kis_history.paper_token", return_value="token"),
                 patch("kis_history.append_index"),
                 patch("kis_history.time.sleep") as sleep,
                 patch("kis_history.urllib.request.urlopen", side_effect=urlopen),
@@ -216,7 +216,7 @@ class DownloadTest(unittest.TestCase):
             patch.multiple("kis_history", DATA=str(root), HISTORY=str(root)),
             patch("kis_history.dt.datetime", wraps=dt.datetime) as clock,
             patch("kis_history.secrets", return_value=("key", "secret")),
-            patch("kis_history.cached_token", return_value="token"),
+            patch("kis_history.paper_token", return_value="token"),
             patch("kis_history.append_index"),
             patch("kis_history.codes_union", return_value=["069500"]),
             patch("kis_history.time.sleep"),
@@ -227,6 +227,55 @@ class DownloadTest(unittest.TestCase):
             for _ in range(runs):
                 self.assertEqual(main([]), 0)
         return json.loads(manifest.read_text())
+
+
+class SecretsTest(unittest.TestCase):
+    def test_reads_paper_keys_from_app_keychain_bundle(self):
+        paper = json.dumps({"app_key": "key", "app_secret": "secret", "account_no": "12345678-01"})
+        with patch("kis_history.subprocess.check_output", return_value=json.dumps({"paper": paper, "live": "{}"})) as run:
+            self.assertEqual(secrets(), ("key", "secret"))
+        self.assertEqual(run.call_args.args[0], ["security", "find-generic-password", "-s", "stock-daytrader", "-a", "all", "-w"])
+
+    def test_missing_paper_keys_exit_with_guidance(self):
+        with patch("kis_history.subprocess.check_output", return_value=json.dumps({"live": "{}"})):
+            with self.assertRaisesRegex(SystemExit, "모의"):
+                secrets()
+
+
+class TokenTest(unittest.TestCase):
+    now = at("2026-12-17T14:00")
+
+    def cache(self, root, expires_at):
+        (root / "paper").mkdir()
+        (root / "paper/kis_token.json").write_text(json.dumps({"mode": "Paper", "access_token": "old", "expires_at": expires_at}))
+
+    def test_fresh_cache_is_used_without_issuing(self):
+        with tempfile.TemporaryDirectory() as d, patch("kis_history.DATA", d), patch("kis_history.urllib.request.urlopen") as net:
+            self.cache(Path(d), "2026-12-18T10:00:00")
+            self.assertEqual(paper_token(self.now, "key", "secret"), "old")
+        net.assert_not_called()
+
+    def test_expired_cache_is_reissued_and_saved_like_app(self):
+        body = json.dumps({"access_token": "new", "access_token_token_expired": "2026-12-18 14:00:00"}).encode()
+        with tempfile.TemporaryDirectory() as d, patch("kis_history.DATA", d), patch(
+            "kis_history.urllib.request.urlopen", return_value=BytesIO(body)
+        ) as net:
+            self.cache(Path(d), "2026-12-17T14:05:00")
+            self.assertEqual(paper_token(self.now, "key", "secret"), "new")
+            path = Path(d) / "paper/kis_token.json"
+            self.assertEqual(json.loads(path.read_text()), {"mode": "Paper", "access_token": "new", "expires_at": "2026-12-18T14:00:00"})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(net.call_args.args[0].full_url.endswith("/oauth2/tokenP"))
+
+    def test_issue_failure_exits_without_touching_cache(self):
+        body = json.dumps({"error_code": "EGW00133", "error_description": "1분당 1회"}).encode()
+        with tempfile.TemporaryDirectory() as d, patch("kis_history.DATA", d), patch(
+            "kis_history.urllib.request.urlopen", return_value=BytesIO(body)
+        ):
+            self.cache(Path(d), "2026-12-17T14:05:00")
+            with self.assertRaisesRegex(SystemExit, "토큰 발급 실패"):
+                paper_token(self.now, "key", "secret")
+            self.assertEqual(json.loads((Path(d) / "paper/kis_token.json").read_text())["access_token"], "old")
 
 
 class CodesTest(unittest.TestCase):

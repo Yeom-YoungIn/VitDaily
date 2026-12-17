@@ -61,17 +61,42 @@ def codes_union(settings):
 
 
 def secrets():
-    out = subprocess.check_output(["security", "find-generic-password", "-s", "stock-daytrader", "-a", "paper", "-w"], text=True)
-    v = json.loads(out)
+    # 앱이 키를 묶음 항목(계정 all) 안 "paper" 키에 JSON 문자열로 저장한다(kis.rs Keychain).
+    out = subprocess.check_output(["security", "find-generic-password", "-s", "stock-daytrader", "-a", "all", "-w"], text=True)
+    paper = json.loads(out).get("paper")
+    if not paper:
+        sys.exit("키체인에 모의 키가 없다. 앱 설정에서 모의 키를 저장한 뒤 다시 실행한다.")
+    v = json.loads(paper)
     return v["app_key"], v["app_secret"]
 
 
-def cached_token(now):
-    with open(f"{DATA}/paper/kis_token.json") as file:
-        t = json.load(file)
-    if dt.datetime.fromisoformat(t["expires_at"]).replace(tzinfo=KST) <= now + dt.timedelta(minutes=5):
-        sys.exit("토큰 캐시가 만료됐다. 앱을 실행해 토큰을 갱신한 뒤 다시 실행한다.")
-    return t["access_token"]
+def paper_token(now, key, sec):
+    """앱과 같은 캐시(paper/kis_token.json)를 쓰고, 10분 안에 만료되면 새로 발급해 앱 형식으로 저장한다(kis.rs token)."""
+    path = f"{DATA}/paper/kis_token.json"
+    try:
+        with open(path) as file:
+            t = json.load(file)
+        if t.get("mode") == "Paper" and dt.datetime.fromisoformat(t["expires_at"]).replace(tzinfo=KST) > now + dt.timedelta(minutes=10):
+            return t["access_token"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    req = urllib.request.Request(BASE + "/oauth2/tokenP", method="POST", headers={"content-type": "application/json; charset=utf-8"},
+                                 data=json.dumps({"grant_type": "client_credentials", "appkey": key, "appsecret": sec}).encode())
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            v = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        with e:
+            v = {"error_code": f"HTTP {e.code}", "error_description": e.reason}
+    if not v.get("access_token") or not v.get("access_token_token_expired"):
+        sys.exit(f"토큰 발급 실패: {v.get('error_code')} {v.get('error_description')}")
+    expires_at = dt.datetime.strptime(v["access_token_token_expired"], "%Y-%m-%d %H:%M:%S").isoformat()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
+        json.dump({"mode": "Paper", "access_token": v["access_token"], "expires_at": expires_at}, file)
+    os.replace(tmp, path)
+    return v["access_token"]
 
 
 class Kis:
@@ -225,7 +250,7 @@ def main(argv=None):
         print("받을 날짜가 없다")
         return 0
     key, sec = secrets()
-    kis = Kis(key, sec, cached_token(now), settings)
+    kis = Kis(key, sec, paper_token(now, key, sec), settings)
     errors = []
     ipath = f"{HISTORY}/kospi200_daily.json"
     last_index = None
