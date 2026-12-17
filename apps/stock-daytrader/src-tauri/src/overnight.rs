@@ -17,7 +17,7 @@ pub struct Sizing {
     pub qty: u64,
 }
 
-/// 금→월 밤은 17년 평균 수익이 0 근처라 사지 않는다(Notion 주말 밤 분리 확인, 12/17).
+/// 금요일 밤(주말을 넘기는 보유)에는 사지 않는다. 근거: Notion SDT-DEC-46
 pub fn skips_tonight(skip_friday: bool, date: NaiveDate) -> bool {
     skip_friday && date.weekday() == chrono::Weekday::Fri
 }
