@@ -2994,6 +2994,7 @@ mod tests {
         view: Mutex<RuntimeView>,
         /// 컨텍스트를 쓰는 기준 엔진인지
         base: bool,
+        date: NaiveDate,
     }
 
     impl Day {
@@ -3004,7 +3005,7 @@ mod tests {
                 write_json_atomic(&p, &judgment(date(), m, Regime::Up)).unwrap();
             }
             let settings = Settings { daily_budget_krw: 1_000_000, ..Settings::default() };
-            Day { dir, broker: FakeBroker::new(flat(10_000.0), flat(1000.0), 10_000_000.0), settings, notes: Mutex::new(vec![]), slack: Mutex::new(vec![]), view: Mutex::new(RuntimeView::default()), base: true }
+            Day { dir, broker: FakeBroker::new(flat(10_000.0), flat(1000.0), 10_000_000.0), settings, notes: Mutex::new(vec![]), slack: Mutex::new(vec![]), view: Mutex::new(RuntimeView::default()), base: true, date: date() }
         }
 
         fn run(&self) {
@@ -3045,7 +3046,7 @@ mod tests {
             });
             let base = |_| self.base;
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, rx, view, &notify, &|msg, slack_msg| { notify(msg); slack(slack_msg); }, &slack, &base))
+            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), self.date, ticks, false, rx, view, &notify, &|msg, slack_msg| { notify(msg); slack(slack_msg); }, &slack, &base))
                 .unwrap()
         }
 
@@ -3061,12 +3062,12 @@ mod tests {
                 self.broker.calls.lock().unwrap().push("tick".into());
             });
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), date(), ticks, false, &mut rx, &self.view, &|_: &str| {}, &|_, _| {}, &|_: &str| {}, &|_| self.base))
+            rt.block_on(run_day(&self.broker, &self.settings, self.dir.path(), self.dir.path(), self.date, ticks, false, &mut rx, &self.view, &|_: &str| {}, &|_, _| {}, &|_: &str| {}, &|_| self.base))
                 .unwrap();
         }
 
         fn bars_dir(&self) -> PathBuf {
-            self.dir.path().join(format!("bars/{}", date()))
+            self.dir.path().join(format!("bars/{}", self.date))
         }
 
         /// 앞 실행이 10:30까지 저장해 둔 비교용 분봉
@@ -3087,7 +3088,7 @@ mod tests {
         }
 
         fn record(&self) -> DayRecord {
-            read_json(&self.dir.path().join(format!("journal/{}.json", date()))).unwrap().unwrap()
+            read_json(&self.dir.path().join(format!("journal/{}.json", self.date))).unwrap().unwrap()
         }
 
         fn context_written(&self) -> bool {
@@ -3096,8 +3097,8 @@ mod tests {
 
         fn write_judgments(&self, sub: &str, models: &[&str], regime: Regime) {
             for m in models {
-                let p = self.dir.path().join(format!("judgments/{}/{sub}{m}.json", date()));
-                write_json_atomic(&p, &judgment(date(), m, regime)).unwrap();
+                let p = self.dir.path().join(format!("judgments/{}/{sub}{m}.json", self.date));
+                write_json_atomic(&p, &judgment(self.date, m, regime)).unwrap();
             }
         }
 
@@ -4008,6 +4009,20 @@ mod tests {
         assert_eq!(on.record().overnight, Some(crate::journal::OvernightBuy { code: "122630".into(), qty: 48, avg_price: 10_000.0 }));
         assert_eq!(on.record().realized_pnl_krw, off.record().realized_pnl_krw, "야간 체결은 데이트레이딩 손익에 섞이지 않는다");
         assert!(!on.notes.lock().unwrap().iter().any(|n| n.contains("계획에 없는 체결")));
+    }
+
+    #[test]
+    fn overnight_skips_friday() {
+        let (mut keep, mut skip) = (overnight_live_day(true), overnight_live_day(true));
+        for d in [&mut keep, &mut skip] {
+            d.date = date() + chrono::Days::new(3); // 12/04 금요일
+            d.write_judgments("", &["a", "b"], Regime::Up);
+        }
+        keep.settings.overnight.as_mut().unwrap().skip_friday = false;
+        keep.run();
+        skip.run();
+        assert_eq!(limit_calls(&skip) + 1, limit_calls(&keep), "금요일에는 야간 매수 주문을 내지 않는다");
+        assert_eq!(skip.record().overnight, None);
     }
 
     #[test]
