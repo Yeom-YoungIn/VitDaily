@@ -81,8 +81,8 @@ codex-sol-6.2-high      codex   gpt-6.2-sol        high
     prompt_file="$dir/btc-$slot-analyst.md"
     market_line=$'\nMARKET: '"$market"
     extra=" 문서의 MODEL_ID와 MARKET은 위 값으로 바꿔 쓴다."
+    # Astra는 토큰 부족으로 비트코인에서 뺐다(2026-12-17)
     models='
-codex-astra-6.3-high    codex   gpt-6.3-astra      high
 codex-sol-6.2-high      codex   gpt-6.2-sol        high
 ' ;;
   *) echo "알 수 없는 시장/시간대: $market/$slot ($usage)" >&2; exit 1 ;;
