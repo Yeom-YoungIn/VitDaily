@@ -579,6 +579,8 @@ mod tests {
             exit_reason: None,
             realized_pnl_krw: 200.0,
             carryover_pnl_krw: 0.0,
+            overnight_pnl_krw: 0.0,
+            overnight: None,
             index_open: None,
             index_close: None,
             actual_regime: None,

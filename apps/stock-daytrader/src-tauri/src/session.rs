@@ -46,6 +46,8 @@ pub struct DaySession {
     /// 전날 이월 보유분. 당일 위험 판정·손익과 분리하고, 다 팔릴 때까지 진입하지 않는다.
     carry: Option<(String, Holding)>,
     carry_pnl: f64,
+    /// 이월분이 야간 보유분이면 true. 매도 사유와 손익 기록을 가른다.
+    carry_overnight: bool,
     holding: Option<(String, Holding)>,
     /// 수량 주문은 잔량, 금액 주문은 누적 체결량을 기록한다. 전량 체결되거나 실패해야 풀린다.
     pending: Option<(Action, Quantity)>,
@@ -100,6 +102,7 @@ impl DaySession {
             strategy,
             carry: None,
             carry_pnl: 0.0,
+            carry_overnight: false,
             holding: None,
             pending: None,
             exiting: None,
@@ -273,9 +276,10 @@ impl DaySession {
         self.issue(a)
     }
 
-    fn sell_carry(&mut self) -> Vec<Action> {
+    pub fn sell_carry(&mut self) -> Vec<Action> {
         let Some((code, h)) = &self.carry else { return vec![] };
-        let a = Action::Sell { code: code.clone(), qty: h.qty, reason: Some(ExitReason::Carryover) };
+        let reason = if self.carry_overnight { ExitReason::Overnight } else { ExitReason::Carryover };
+        let a = Action::Sell { code: code.clone(), qty: h.qty, reason: Some(reason) };
         self.issue(a)
     }
 
@@ -442,6 +446,15 @@ impl DaySession {
 
     pub fn adopt_holding(&mut self, code: &str, h: Holding) {
         self.carry = Some((code.to_string(), h));
+    }
+
+    /// 이월분이 전날 장 마감에 산 야간 보유분이다.
+    pub fn mark_overnight(&mut self) {
+        self.carry_overnight = true;
+    }
+
+    pub fn is_overnight(&self) -> bool {
+        self.carry_overnight
     }
 
     /// 판단 틀림 검사 기준 지수. 재계획 뒤 재기준이면 그 값, 아니면 `index_open`이다.

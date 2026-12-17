@@ -123,6 +123,10 @@ pub trait Broker: Send + Sync {
         async move { self.minute_bars(code).await?.bars.last().map(|b| b.close).ok_or_else(|| anyhow::anyhow!("{code} 현재가 없음")) }
     }
     fn today_fills(&self) -> impl Future<Output = anyhow::Result<Vec<Fill>>> + Send;
+    /// `end` 이하 최근 `days`개 일봉(수정주가, 날짜 오름차순)
+    fn daily_bars(&self, _code: &str, _end: NaiveDate, _days: usize) -> impl Future<Output = anyhow::Result<Vec<crate::overnight::DailyBar>>> + Send {
+        async { anyhow::bail!("일봉 조회 미지원") }
+    }
     /// 계좌에 자동매매와 무관한 보유분이 섞여 계좌 평가액으로 월 손실을 판단할 수 없다(토스).
     fn mixed_account(&self) -> bool {
         false
@@ -188,6 +192,9 @@ impl<B: Broker> Broker for std::sync::Arc<B> {
     fn today_fills(&self) -> impl Future<Output = anyhow::Result<Vec<Fill>>> + Send {
         (**self).today_fills()
     }
+    fn daily_bars(&self, code: &str, end: NaiveDate, days: usize) -> impl Future<Output = anyhow::Result<Vec<crate::overnight::DailyBar>>> + Send {
+        (**self).daily_bars(code, end, days)
+    }
     fn mixed_account(&self) -> bool {
         (**self).mixed_account()
     }
@@ -211,6 +218,8 @@ pub(crate) mod fake {
         pub positions: Mutex<Vec<Position>>,
         pub fills: Mutex<Vec<Fill>>,
         pub fail_next_sells: AtomicU32,
+        /// 이 시각 이후 지정가 매수는 접수만 하고 체결하지 않는다(마감 동시호가 대기)
+        pub hold_limits_from: Mutex<Option<NaiveTime>>,
         /// 설정하면 이 시각까지의 분봉만 보인다(런타임 재생용).
         pub now: Mutex<Option<NaiveTime>>,
         /// 이 횟수만큼 잔고 조회를 실패시킨다.
@@ -235,6 +244,8 @@ pub(crate) mod fake {
         pub amount_units: f64,
         /// 정규장 종료 시각 조회 결과(Err는 조회 실패)
         pub regular_end: Result<Option<NaiveTime>, String>,
+        /// 일봉(날짜 오름차순). 비어 있으면 조회 실패
+        pub daily: Mutex<Vec<crate::overnight::DailyBar>>,
     }
 
     impl FakeBroker {
@@ -249,6 +260,7 @@ pub(crate) mod fake {
                 positions: Mutex::new(Vec::new()),
                 fills: Mutex::new(Vec::new()),
                 fail_next_sells: AtomicU32::new(0),
+                hold_limits_from: Mutex::new(None),
                 now: Mutex::new(None),
                 fail_next_positions: AtomicU32::new(0),
                 unknown_next_buys: AtomicU32::new(0),
@@ -261,6 +273,7 @@ pub(crate) mod fake {
                 window: None,
                 amount_units: 100.0,
                 regular_end: Ok(None),
+                daily: Mutex::new(vec![]),
             }
         }
 
@@ -323,6 +336,11 @@ pub(crate) mod fake {
         async fn is_trading_day(&self, _date: NaiveDate) -> anyhow::Result<bool> {
             Ok(self.trading_day)
         }
+        async fn daily_bars(&self, _code: &str, end: NaiveDate, days: usize) -> anyhow::Result<Vec<crate::overnight::DailyBar>> {
+            let rows: Vec<_> = self.daily.lock().unwrap().iter().filter(|r| r.date <= end).cloned().collect();
+            anyhow::ensure!(!rows.is_empty(), "injected daily error");
+            Ok(rows[rows.len().saturating_sub(days)..].to_vec())
+        }
         async fn regular_end(&self, _date: NaiveDate) -> anyhow::Result<Option<NaiveTime>> {
             self.regular_end.clone().map_err(anyhow::Error::msg)
         }
@@ -376,6 +394,9 @@ pub(crate) mod fake {
             if let Some(msg) = self.reject_buys_with.lock().unwrap().clone() {
                 return Err(Rejected(msg).into());
             }
+            if self.hold_limits_from.lock().unwrap().is_some_and(|h| self.now.lock().unwrap().is_some_and(|n| n >= h)) {
+                return Ok("held".into());
+            }
             self.fill(Side::Buy, code, qty.into())
         }
         async fn market_sell(&self, code: &str, qty: u64) -> anyhow::Result<String> {
@@ -385,7 +406,9 @@ pub(crate) mod fake {
             }
             self.fill(Side::Sell, code, qty.into())
         }
-        async fn cancel_order(&self, _order_id: &str) -> anyhow::Result<()> {
+        async fn cancel_order(&self, order_id: &str) -> anyhow::Result<()> {
+            let now = self.now.lock().unwrap().map(|n| n.format("%H:%M").to_string()).unwrap_or_default();
+            self.calls.lock().unwrap().push(format!("cancel:{order_id}@{now}"));
             Ok(())
         }
         async fn balance(&self) -> anyhow::Result<Balance> {

@@ -230,7 +230,7 @@ impl BtcSettings {
 
 fn btc_engines(mapping: Mapping) -> Engines {
     let risk = RiskSettings { invalidation_move_pct: 1.0, invalidation_confirm_bars: 3, invalidation_rebase: true, ..default_risk() };
-    let off = EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: false, daily_budget_krw: 0, mapping, risk };
+    let off = EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: false, daily_budget_krw: 0, mapping, risk, overnight: None };
     Engines { paper: off.clone(), live: off }
 }
 
@@ -279,6 +279,40 @@ pub struct EngineSettings {
     pub daily_budget_krw: u64,
     pub mapping: Mapping,
     pub risk: RiskSettings,
+    /// 장 마감 동시호가 야간 매수. 국장 KIS 실전에만 쓴다(SDT-DEC-45).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overnight: Option<OvernightSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OvernightSettings {
+    pub enabled: bool,
+    pub code: String,
+    pub buy_time: String,
+    /// 데이트레이딩 정리를 이 시각까지 기다린다. 지나면 그날은 사지 않는다(랜덤엔드 전 접수).
+    pub buy_deadline: String,
+    /// 종가 단일가 랜덤엔드(최대 15:30:30) 뒤 체결을 다시 확인하는 시각
+    pub confirm_time: String,
+    pub target_vol_pct: f64,
+    pub lookback_nights: usize,
+    /// 이번 달 야간 손익이 −(예산 × 이 값 %) 이하면 그달은 사지 않는다.
+    pub monthly_stop_pct: f64,
+}
+
+impl Default for OvernightSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            code: "069500".into(),
+            buy_time: "15:22".into(),
+            buy_deadline: "15:25".into(),
+            confirm_time: "15:31".into(),
+            target_vol_pct: 0.5,
+            lookback_nights: 20,
+            monthly_stop_pct: 6.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -299,8 +333,8 @@ impl Engines {
 impl Default for Engines {
     fn default() -> Self {
         Self {
-            paper: EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: true, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk() },
-            live: EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: false, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk() },
+            paper: EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: true, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk(), overnight: None },
+            live: EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: false, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk(), overnight: None },
         }
     }
 }
@@ -319,6 +353,9 @@ pub struct Settings {
     /// 실행용 값. 저장하지 않고 `for_engine`이 그 엔진 값으로 채운다.
     #[serde(skip, default = "kr_mapping")]
     pub mapping: Mapping,
+    /// 실행용 값. 저장하지 않고 `for_engine`이 그 엔진 값으로 채운다.
+    #[serde(skip)]
+    pub overnight: Option<OvernightSettings>,
     pub context: ContextSettings,
     /// KIS 요청 사이 최소 간격. 모의 서버 한도가 초당 약 1회다.
     #[serde(default = "default_kis_min_interval_ms")]
@@ -416,7 +453,7 @@ pub struct UsSettings {
 impl Default for UsSettings {
     fn default() -> Self {
         let s = |v: &str| v.to_string();
-        let off = EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: true, enabled: false, daily_budget_krw: 0, mapping: us_mapping(), risk: default_risk() };
+        let off = EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: true, enabled: false, daily_budget_krw: 0, mapping: us_mapping(), risk: default_risk(), overnight: None };
         Self {
             engines: Engines { paper: off.clone(), live: off },
             // 진입 시작·무효화 종료는 국장의 개장 대비 간격(+5분, +60분)을 09:30 개장에 옮긴 값이다.
@@ -519,7 +556,7 @@ impl Settings {
     pub fn for_engine(&self, market: Market, mode: TradingMode) -> Settings {
         let mut s = self.for_market(market);
         let e = s.engines.get_mut(mode).clone();
-        (s.mapping, s.risk, s.daily_budget_krw) = (e.mapping, e.risk, e.daily_budget_krw);
+        (s.mapping, s.risk, s.daily_budget_krw, s.overnight) = (e.mapping, e.risk, e.daily_budget_krw, e.overnight);
         s
     }
 
@@ -658,6 +695,7 @@ impl Default for Settings {
             scoring: ScoringSettings { regime_threshold_pct: 0.5 },
             risk: default_risk(),
             mapping: kr_mapping(),
+            overnight: None,
             context: ContextSettings { recent_days: 10, history_days: 60 },
             kis_min_interval_ms: default_kis_min_interval_ms(),
             kis_rate_limit_retries: default_three(),
@@ -1040,6 +1078,19 @@ mod tests {
         assert_eq!(got["us"]["fractional_buffer_pct"], 0.5);
         assert_eq!(got["us"]["fractional_min_usd"], 1.0);
         assert!(got["times"].get("fractional_close").is_none());
+    }
+
+    #[test]
+    fn overnight_block_survives_settings_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v["engines"]["live"]["overnight"] = serde_json::json!({"enabled": true});
+        storage::write_json_atomic(&dir.path().join("settings.json"), &v).unwrap();
+        let s = load_settings(dir.path()).unwrap();
+        let back = serde_json::to_value(&s).unwrap();
+        assert_eq!(back["engines"]["live"]["overnight"]["enabled"], true);
+        let o = s.for_engine(Market::Kr, TradingMode::Live).overnight.expect("실전 엔진 값으로 채운다");
+        assert_eq!((o.enabled, o.code.as_str(), o.buy_time.as_str()), (true, "069500", "15:22"));
     }
 
     #[test]

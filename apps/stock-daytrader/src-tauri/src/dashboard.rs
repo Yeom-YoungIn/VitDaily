@@ -239,7 +239,7 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
 }
 
 pub(crate) fn day_pnl_krw(day: &DayRecord) -> f64 {
-    day.realized_pnl_krw + day.carryover_pnl_krw
+    day.realized_pnl_krw + day.carryover_pnl_krw + day.overnight_pnl_krw
 }
 
 /// 체결이 없는 거래일의 사유. 체결이 있거나 휴장이면 None.
