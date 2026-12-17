@@ -482,6 +482,24 @@ impl Broker for KisClient {
         Ok(Some(qty(&v["output"], "nrcvb_buy_qty")?))
     }
 
+    /// 국내주식기간별시세(일봉). `FID_ORG_ADJ_PRC=0`이 수정주가다(12/17 실전 조회로 분배락 전 가격이 낮게 나옴을 확인).
+    async fn daily_bars(&self, code: &str, end: NaiveDate, days: usize) -> anyhow::Result<Vec<crate::overnight::DailyBar>> {
+        // 한 번에 최대 100행. 휴장일을 감안해 달력 일수를 넉넉히 잡는다.
+        let start = end - chrono::Days::new(days as u64 * 2 + 10);
+        let q = [
+            ("FID_COND_MRKT_DIV_CODE", "J".to_string()),
+            ("FID_INPUT_ISCD", code.to_string()),
+            ("FID_INPUT_DATE_1", start.format("%Y%m%d").to_string()),
+            ("FID_INPUT_DATE_2", end.format("%Y%m%d").to_string()),
+            ("FID_PERIOD_DIV_CODE", "D".to_string()),
+            ("FID_ORG_ADJ_PRC", "0".to_string()),
+        ];
+        let path = "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice";
+        let (v, _) = self.get(&self.events_dir, self.base(), path, "FHKST03010100", &q, "").await?;
+        let rows = parse_daily(&v)?;
+        Ok(rows[rows.len().saturating_sub(days)..].to_vec())
+    }
+
     async fn is_trading_day(&self, date: NaiveDate) -> anyhow::Result<bool> {
         if self.mode == TradingMode::Paper {
             // 국내휴장일조회는 모의투자 미지원이고 실전 키가 따로 필요하다.
@@ -659,6 +677,20 @@ pub(crate) fn str_field<'a>(v: &'a Value, k: &str) -> anyhow::Result<&'a str> {
     v[k].as_str().map(str::trim).ok_or_else(|| anyhow!("missing field {k}"))
 }
 
+/// 국내주식기간별시세 `output2`(최신일 먼저)를 날짜 오름차순 일봉으로 바꾼다.
+pub(crate) fn parse_daily(v: &Value) -> anyhow::Result<Vec<crate::overnight::DailyBar>> {
+    let rows = v["output2"].as_array().ok_or_else(|| anyhow!("output2 없음"))?;
+    let mut bars = rows.iter()
+        .filter(|r| r["stck_bsop_date"].as_str().is_some_and(|d| !d.trim().is_empty()))
+        .map(|r| {
+            let date = NaiveDate::parse_from_str(str_field(r, "stck_bsop_date")?, "%Y%m%d")?;
+            Ok(crate::overnight::DailyBar { date, open: num(r, "stck_oprc")?, close: num(r, "stck_clpr")? })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    bars.sort_by_key(|b| b.date);
+    Ok(bars)
+}
+
 pub(crate) fn num(v: &Value, k: &str) -> anyhow::Result<f64> {
     let s = str_field(v, k)?;
     s.parse::<f64>().with_context(|| format!("{k}={s:?}"))
@@ -826,6 +858,25 @@ pub(crate) fn parse_fills(v: &Value) -> anyhow::Result<Vec<Fill>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_daily_sorts_ascending() {
+        let v = serde_json::json!({"output2": [
+            {"stck_bsop_date": "20261217", "stck_oprc": "80825", "stck_clpr": "80220"},
+            {"stck_bsop_date": "20261216", "stck_oprc": "75980", "stck_clpr": "78300"},
+        ]});
+        let d = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        assert_eq!(parse_daily(&v).unwrap(), vec![
+            crate::overnight::DailyBar { date: d(16), open: 75980.0, close: 78300.0 },
+            crate::overnight::DailyBar { date: d(17), open: 80825.0, close: 80220.0 },
+        ]);
+    }
+
+    #[test]
+    fn parse_daily_rejects_bad_price() {
+        let v = serde_json::json!({"output2": [{"stck_bsop_date": "20261217", "stck_oprc": "", "stck_clpr": "80220"}]});
+        assert!(parse_daily(&v).is_err());
+    }
 
     /// 값이 있는 항목을 읽은 횟수를 센다(키체인 접근 허용 창이 뜨는 경우).
     #[derive(Default)]

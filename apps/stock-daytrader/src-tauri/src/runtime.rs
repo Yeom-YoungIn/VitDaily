@@ -480,7 +480,36 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         _ => broker.positions().await.map_err(|e| notify(&format!("잔고를 읽지 못해 오늘은 신규 진입 없이 잔고를 다시 조회합니다: {e:#}"))),
     };
     let positions_ok = positions.is_ok();
-    let carry = positions.ok().and_then(|p| pick_carry(p, settings, notify));
+    let mut carry = positions.ok().and_then(|p| pick_carry(p, settings, notify));
+    // 강제 정리 뒤 재시작: 오늘 야간 매수분은 이월분이 아니다. 일지에 없으면(15:31 전에 죽음) 체결로 복구한다.
+    let (mut recovered, mut overnight_done) = (None, false);
+    if let Some(o) = settings.overnight.as_ref().filter(|o| o.enabled && market == Market::Kr && settings.mode == TradingMode::Live && first >= times.force_close) {
+        // 매수 시각 뒤 재시작은 앞 실행의 주문을 모르므로 다시 주문하지 않고 체결만 지켜본다(접수된 주문과 중복 방지).
+        overnight_done = parse_hm(&o.buy_time).is_ok_and(|b| first >= b);
+        let tonight = match journal::load_day(dir, date) {
+            Ok(Some(r)) if r.overnight.is_some() => r.overnight,
+            _ => {
+                let found = match broker.today_fills().await {
+                    Ok(f) => recover_overnight(&f, &o.code, times.force_close),
+                    Err(e) => {
+                        notify(&format!("체결을 읽지 못해 오늘 야간 매수 여부를 모릅니다: {e:#}"));
+                        None
+                    }
+                };
+                if found.is_some() || overnight_done {
+                    let (qty, amount) = found.as_ref().map_or((0, 0.0), |r| (r.qty, r.avg_price * r.qty as f64));
+                    recovered = Some(OvernightOrder { code: o.code.clone(), order_id: String::new(), qty, filled: qty, amount });
+                    overnight_done = true;
+                }
+                found
+            }
+        };
+        if let (Some(n), Some(p)) = (&tonight, &carry) {
+            if n.code == p.code && p.qty == Quantity::from(n.qty) {
+                carry = None;
+            }
+        }
+    }
 
     // 잔고를 모르면 이월분이 있을 수 있다고 보고 정리할 기회를 남긴다.
     let mode = match startup_mode(first, carry.is_some() || !positions_ok, &times, plan_time) {
@@ -617,6 +646,8 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         shutting_down: false,
         closed_early: false,
         volume_history: None,
+        overnight: recovered,
+        overnight_done,
         volume_state: None,
         close_cut,
     };
@@ -671,6 +702,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         if t >= market.open() {
             let before = view.lock().unwrap().broker_errors;
             day.tick(t).await;
+            day.overnight_tick(t).await;
             let mut v = view.lock().unwrap();
             if v.last_error_broker && v.broker_errors == before {
                 v.last_error = None;
@@ -683,9 +715,39 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
             return Ok(true);
         }
     }
+    if day.overnight.is_some() {
+        // 마감 동시호가 랜덤엔드(최대 15:30:30) 뒤에 체결을 한 번 더 본다. 시각 설정이 틀리면 기다리지 않는다.
+        if let Some(Ok(confirm)) = settings.overnight.as_ref().map(|o| parse_hm(&o.confirm_time)) {
+            while let Some(r) = wait(market, date, confirm, realtime, requests).await {
+                if let Some(reply) = idle_request(r, broker, view, dir).await {
+                    let _ = reply.send(None);
+                    day.shutting_down = true;
+                }
+            }
+        }
+        day.overnight_confirm().await;
+    }
     day.finish(at(date, day_close)).await;
     // 끄기 요청이 있었으면 정리를 못 마쳤어도 다음 날로 넘어가지 않는다(남은 보유분은 finish가 알렸다).
     Ok(day.shutting_down)
+}
+
+/// 장 마감 동시호가 야간 매수 주문과 그 체결 누적
+#[derive(Debug, Clone)]
+struct OvernightOrder {
+    code: String,
+    order_id: String,
+    qty: u64,
+    filled: u64,
+    amount: f64,
+}
+
+/// 이번 달(`date`의 달) `mode` 일지의 야간 손익 합계
+fn overnight_month_pnl(history: &[journal::DayRecord], mode: TradingMode, date: NaiveDate) -> f64 {
+    history.iter()
+        .filter(|r| r.mode == mode && r.date.year() == date.year() && r.date.month() == date.month())
+        .map(|r| r.overnight_pnl_krw)
+        .sum()
 }
 
 /// 이월분이 직전 거래일 일지의 야간 매수와 종목·수량이 같으면 야간 보유분이다. 다르면 알리고 일반 이월분으로 둔다.
@@ -696,6 +758,13 @@ fn overnight_carry<N: Fn(&str)>(dir: &Path, date: NaiveDate, p: &Position, notif
         notify(&format!("야간 매수 기록({} {}주)과 계좌 이월분({} {}주)이 달라 일반 이월분으로 정리합니다", o.code, o.qty, p.code, p.qty));
     }
     same
+}
+
+/// 재시작 복구: `after`(강제 정리) 이후 야간 종목 매수 체결은 야간분뿐이라 그 합계로 기록을 만든다.
+fn recover_overnight(fills: &[Fill], code: &str, after: NaiveTime) -> Option<journal::OvernightBuy> {
+    let (qty, amount) = fills.iter().filter(|f| f.side == Side::Buy && f.code == code && f.time >= after)
+        .fold((0u64, 0.0), |(q, a), f| (q + f.qty.whole().unwrap_or(0), a + f.price * f.qty.shares()));
+    (qty > 0).then(|| journal::OvernightBuy { code: code.into(), qty, avg_price: amount / qty as f64 })
 }
 
 /// 매핑 종목 중 보유분 하나를 이월로 고른다. 여럿이면 첫 종목만 정리하고 알린다.
@@ -1038,6 +1107,10 @@ struct DayRun<'a, B, N> {
     closed_early: bool,
     /// 거래량 진입 조건에 쓰는 지난 기록일 분봉(분봉 이름, 날짜별 분봉)
     volume_history: Option<(String, Vec<BTreeMap<NaiveTime, Bar>>)>,
+    /// 장 마감 동시호가 야간 매수 주문. 데이트레이딩 `pending`과 따로 들어 3틱 취소를 받지 않는다.
+    overnight: Option<OvernightOrder>,
+    /// 오늘 야간 매수 판정을 끝냈다(샀든 안 샀든).
+    overnight_done: bool,
     /// 마지막으로 기록한 거래량 조건 결과(바뀔 때만 이벤트를 남긴다)
     volume_state: Option<Option<bool>>,
     /// 조기 마감일에 당긴 전량 정리 시각. 재계획해도 유지한다.
@@ -1208,6 +1281,13 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             let dq = q - done.0;
             let fill = Fill { side, code, qty: dq, price: (amt - done.1) / dq.shares(), time };
             *done = (q, amt);
+            // 15:15 이후 이 종목 매수는 야간분뿐이다. 세션에 넘기면 "계획에 없는 체결"이 된다.
+            if let Some(o) = self.overnight.as_mut().filter(|o| fill.side == Side::Buy && o.code == fill.code) {
+                o.filled += fill.qty.whole().unwrap_or(0);
+                o.amount += fill.price * fill.qty.shares();
+                record_event(self.dir, Level::Info, "Overnight", "야간 매수 체결", Some(format!("{fill:?}")));
+                continue;
+            }
             if let Some(p) = self.pending.as_mut() {
                 let (s, c) = match &p.action {
                     Action::Buy { code, .. } | Action::BuyAmount { code, .. } => (Side::Buy, code),
@@ -1472,6 +1552,119 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
         self.carryover = true;
         self.feed_code.get_or_insert(p.code);
+    }
+
+    /// 장 마감 동시호가 야간 매수(SDT-DEC-45). `buy_time`~`buy_deadline` 사이 틱에서 한 번 판정한다.
+    async fn overnight_tick(&mut self, now: NaiveTime) {
+        let Some(o) = self.settings.overnight.clone().filter(|o| o.enabled) else { return };
+        if self.overnight_done {
+            return;
+        }
+        let (start, deadline) = match (parse_hm(&o.buy_time), parse_hm(&o.buy_deadline)) {
+            (Ok(s), Ok(d)) => (s, d),
+            _ => return self.overnight_skip(format!("매수 시각 설정을 읽지 못함: {} ~ {}", o.buy_time, o.buy_deadline)),
+        };
+        if now < start {
+            return;
+        }
+        if self.settings.market != Market::Kr || self.settings.mode != TradingMode::Live || self.broker.mixed_account() {
+            self.overnight_done = true;
+            return;
+        }
+        if self.morning.decision == (Decision::Rest { reason: RestReason::NotTradingDay }) {
+            return self.overnight_skip("휴장일".into());
+        }
+        if self.shutting_down {
+            return self.overnight_skip("엔진 끄기 요청".into());
+        }
+        match config::load_state(self.dir) {
+            Ok(st) if st.stopped_on == Some(self.date) => return self.overnight_skip("오늘 중지".into()),
+            Ok(st) if st.halted => return self.overnight_skip("월 손실 정지".into()),
+            Ok(_) => {}
+            Err(e) => return self.overnight_skip(format!("상태 파일을 읽지 못함: {e:#}")),
+        }
+        let flat = self.session.holding().is_none() && self.session.carry().is_none() && self.pending.is_none() && !self.positions_unknown;
+        if !flat {
+            if now >= deadline {
+                self.overnight_skip(format!("{}까지 데이트레이딩 정리가 끝나지 않음", o.buy_deadline));
+            }
+            return;
+        }
+        if now > deadline {
+            return self.overnight_skip(format!("매수 마감 {} 지남", o.buy_deadline));
+        }
+        let budget = self.settings.daily_budget_krw as f64;
+        match journal::load_all(self.dir) {
+            Ok(h) if overnight_month_pnl(&h, self.settings.mode, self.date) <= -budget * o.monthly_stop_pct / 100.0 => {
+                return self.overnight_skip(format!("이번 달 야간 손실이 예산의 {}%에 닿음", o.monthly_stop_pct));
+            }
+            Ok(_) => {}
+            Err(e) => return self.overnight_skip(format!("일지를 읽지 못함: {e:#}")),
+        }
+        let rows = match self.broker.daily_bars(&o.code, self.date, o.lookback_nights + 1).await {
+            Ok(r) => r,
+            Err(e) => return self.overnight_skip(format!("일봉 조회 실패: {e:#}")),
+        };
+        let limit = match self.broker.last_price(&o.code).await.and_then(|p| config::kr_limit_price(p, self.settings.kr_limit_offset_pct)) {
+            Ok(p) => p,
+            Err(e) => return self.overnight_skip(format!("지정가를 정하지 못함: {e:#}")),
+        };
+        let size = match crate::overnight::sizing(&rows, budget, limit, o.target_vol_pct, o.lookback_nights) {
+            Ok(s) => s,
+            Err(e) => return self.overnight_skip(format!("수량 계산 실패: {e:#}")),
+        };
+        let qty = match self.broker.kr_cash_qty(&o.code, Some(limit)).await {
+            Ok(Some(cap)) => size.qty.min(cap),
+            Ok(None) => size.qty,
+            Err(e) => return self.overnight_skip(format!("매수가능수량 조회 실패: {e:#}")),
+        };
+        let why = format!("밤 변동성 {:.2}%, 투입 {:.0}%, {}주 @{limit}", size.sigma_pct, size.weight * 100.0, qty);
+        if qty == 0 {
+            return self.overnight_skip(format!("1주 미만({why})"));
+        }
+        self.overnight_done = true;
+        match self.broker.limit_buy(&o.code, qty, limit).await {
+            Ok(order_id) => {
+                record_event(self.dir, Level::Info, "Overnight", "야간 매수 주문", Some(format!("{} {why}, 주문번호 {order_id}", o.code)));
+                (self.notify)(&format!("야간 매수 주문 {} ({why})", o.code));
+                self.overnight = Some(OvernightOrder { code: o.code, order_id, qty, filled: 0, amount: 0.0 });
+            }
+            Err(e) => {
+                self.error("Overnight", format!("야간 매수 주문 실패 {}: {e:#}", o.code));
+                (self.notify)(&format!("야간 매수 주문 실패 {}: {e:#}", o.code));
+            }
+        }
+    }
+
+    /// 15:31 체결 확인: 남은 잔량은 취소를 요청하고 결과를 알린다.
+    async fn overnight_confirm(&mut self) {
+        self.reconcile().await;
+        self.cancel_overnight().await;
+        let Some(o) = self.overnight.clone() else { return };
+        if o.filled == 0 && o.qty == 0 {
+            return; // 재시작 뒤 지켜보기만 했고 체결이 없다
+        }
+        if o.filled == 0 {
+            (self.notify)(&format!("야간 매수 미체결 {} {}주. 오늘 밤은 보유하지 않습니다", o.code, o.qty));
+            return;
+        }
+        let m = &self.settings.mapping;
+        let label = crate::slack::label([&m.up, &m.down, &m.sideways].into_iter().find(|i| i.code == o.code).map_or("", |i| i.name.as_str()), &o.code);
+        (self.slack)(&crate::slack::fill_text(Market::Kr, Side::Buy, &label, o.filled, o.amount / o.filled as f64));
+        record_event(self.dir, Level::Info, "Overnight", "야간 매수 확정", Some(format!("{} {}/{}주", o.code, o.filled, o.qty)));
+    }
+
+    async fn cancel_overnight(&mut self) {
+        let Some(o) = self.overnight.as_ref().filter(|o| o.filled < o.qty && !o.order_id.is_empty()) else { return };
+        let id = o.order_id.clone();
+        if let Err(e) = self.broker.cancel_order(&id).await {
+            self.error("Overnight", format!("야간 매수 잔량 취소 실패 {id}: {e:#}"));
+        }
+    }
+
+    fn overnight_skip(&mut self, why: String) {
+        self.overnight_done = true;
+        record_event(self.dir, Level::Info, "Overnight", "야간 매수 안 함", Some(why));
     }
 
     /// 매매를 마친 뒤(주문이 늦지 않게) 국장 비교용 분봉을 모은다. 매매가 일찍 끝난 틱에도 모은다.
@@ -1907,6 +2100,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
         let actions = self.session.user_stop();
         self.execute(actions, now, None).await;
+        self.cancel_overnight().await; // 중지·끄기는 마감 체결 전에 야간 주문도 거둔다
         self.update_view(now);
     }
 
@@ -2044,7 +2238,8 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             realized_pnl_krw: self.session.realized_pnl(),
             carryover_pnl_krw: if self.session.is_overnight() { 0.0 } else { self.session.carryover_pnl() },
             overnight_pnl_krw: if self.session.is_overnight() { self.session.carryover_pnl() } else { 0.0 },
-            overnight: None,
+            overnight: self.overnight.as_ref().filter(|o| o.filled > 0)
+                .map(|o| journal::OvernightBuy { code: o.code.clone(), qty: o.filled, avg_price: o.amount / o.filled as f64 }),
             index_open,
             index_close,
             actual_regime: index_open.zip(index_close).map(|(o, c)| actual_regime(o, c, self.settings.scoring.regime_threshold_pct)),
@@ -3783,6 +3978,116 @@ mod tests {
         let r = day.record();
         assert_eq!((r.overnight_pnl_krw, r.carryover_pnl_krw), (10_000.0, 0.0));
         assert_eq!(r.exit_reasons.get(&0), Some(&Some(ExitReason::Overnight)), "첫 체결이 야간분 매도다");
+    }
+
+    /// 국장 실전·지정가 엔진. `on`이면 122630(하네스 분봉 종목)으로 야간 매수를 켠다. 일봉은 밤 변동성 1.026%.
+    fn overnight_live_day(on: bool) -> Day {
+        let mut day = Day::new();
+        (day.settings.mode, day.settings.kr_live_order) = (TradingMode::Live, config::OrderKind::Limit);
+        day.settings.overnight = on.then(|| config::OvernightSettings { enabled: true, code: "122630".into(), ..Default::default() });
+        *day.broker.daily.lock().unwrap() = crate::overnight::tests::rows(1.0);
+        day
+    }
+
+    fn limit_calls(day: &Day) -> usize {
+        day.calls().iter().filter(|c| c.starts_with("limit:")).count()
+    }
+
+    #[test]
+    fn overnight_buys_at_close_and_records() {
+        let (off, on) = (overnight_live_day(false), overnight_live_day(true));
+        off.run();
+        on.run();
+        assert_eq!(limit_calls(&on), limit_calls(&off) + 1, "야간 매수 주문 하나");
+        let last = on.calls().into_iter().rfind(|c| !c.starts_with("bars:"));
+        assert_eq!(last.as_deref(), Some("limit:122630@10030"), "강제 정리 뒤 마지막 주문(kr_limit_offset_pct 0.3%)");
+        // 1,000,000 × min(1, 0.5 ÷ 1.026) ÷ 10,030 = 48.6
+        assert_eq!(on.record().overnight, Some(crate::journal::OvernightBuy { code: "122630".into(), qty: 48, avg_price: 10_000.0 }));
+        assert_eq!(on.record().realized_pnl_krw, off.record().realized_pnl_krw, "야간 체결은 데이트레이딩 손익에 섞이지 않는다");
+        assert!(!on.notes.lock().unwrap().iter().any(|n| n.contains("계획에 없는 체결")));
+    }
+
+    #[test]
+    fn overnight_monthly_stop_skips_buy() {
+        let (off, on) = (overnight_live_day(false), overnight_live_day(true));
+        // date()가 월초라 같은 날 앞선 실행의 일지로 넣는다. 예산 1,000,000 × 6% = 60,000을 넘는 야간 손실
+        let mut r = crate::journal::tests::record(date(), None, vec![]);
+        (r.mode, r.overnight_pnl_krw) = (TradingMode::Live, -60_001.0);
+        crate::journal::save_day(on.dir.path(), &r).unwrap();
+        crate::journal::save_day(off.dir.path(), &r).unwrap();
+        off.run();
+        on.run();
+        assert_eq!(limit_calls(&on), limit_calls(&off), "야간 월 멈춤이면 주문하지 않는다");
+        assert_eq!(on.record().overnight, None);
+    }
+
+    #[test]
+    fn overnight_skipped_when_day_trade_not_flat() {
+        let (off, on) = (overnight_live_day(false), overnight_live_day(true));
+        for d in [&off, &on] {
+            d.broker.fail_next_sells.store(u32::MAX, std::sync::atomic::Ordering::SeqCst);
+        }
+        off.run();
+        on.run();
+        assert_eq!(limit_calls(&on), limit_calls(&off), "데이트레이딩이 정리되지 않으면 사지 않는다");
+        assert_eq!(on.record().overnight, None);
+    }
+
+    #[test]
+    fn overnight_restart_recovers_from_fills_without_new_order() {
+        let day = overnight_live_day(true);
+        day.run();
+        let first = day.record().overnight;
+        assert!(first.is_some());
+        // 15:22~15:31 사이에 죽은 상황: 일지에 overnight 가 없고 마감 처리(회고 입력)도 안 됐다
+        let mut r = day.record();
+        r.overnight = None;
+        write_json_atomic(&day.dir.path().join(format!("journal/{}.json", date())), &r).unwrap();
+        std::fs::remove_file(day.dir.path().join("context/retro/live.json")).unwrap();
+        let before = day.calls().len();
+        day.run_from(t(15, 26));
+        let again: Vec<String> = day.calls()[before..].to_vec();
+        assert!(!again.iter().any(|c| c.starts_with("limit:") || c.starts_with("sell:")), "새 주문 없이 복구한다: {again:?}");
+        assert_eq!(day.record().overnight, first);
+    }
+
+    #[test]
+    fn overnight_restart_after_order_does_not_order_again() {
+        let day = overnight_live_day(true);
+        *day.broker.hold_limits_from.lock().unwrap() = Some(t(15, 20));
+        // 15:22 주문 뒤 체결(15:30) 전에 죽은 상황: 마감 처리(회고 입력)가 없다
+        day.run_ticks(day_ticks().into_iter().filter(|n| *n <= t(15, 22)).collect());
+        assert!(day.calls().iter().any(|c| c == "limit:122630@10030"), "앞 실행이 야간 주문을 냈다");
+        let _ = std::fs::remove_file(day.dir.path().join("context/retro/live.json"));
+        let before = day.calls().len();
+        day.run_from(t(15, 23));
+        let again: Vec<String> = day.calls()[before..].to_vec();
+        assert!(!again.iter().any(|c| c.starts_with("limit:")), "재시작은 야간 주문을 다시 내지 않는다: {again:?}");
+    }
+
+    #[test]
+    fn overnight_shutdown_cancels_unfilled_order() {
+        let day = overnight_live_day(true);
+        *day.broker.hold_limits_from.lock().unwrap() = Some(t(15, 20));
+        let (tx, _rx) = oneshot::channel();
+        assert!(day.run_with(Some((t(15, 24), Request::Shutdown(tx)))));
+        assert!(day.calls().iter().any(|c| c == "cancel:held@15:24"), "끄면 미체결 야간 주문을 바로 취소한다");
+    }
+
+    #[test]
+    fn overnight_stop_cancels_unfilled_order() {
+        let day = overnight_live_day(true);
+        *day.broker.hold_limits_from.lock().unwrap() = Some(t(15, 20));
+        day.run_with_stop(Some(t(15, 24)));
+        assert!(day.calls().iter().any(|c| c == "cancel:held@15:24"), "오늘 중지도 마감 체결 전에 야간 주문을 취소한다: {:?}", day.calls().iter().filter(|c| c.starts_with("cancel:")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn recover_overnight_ignores_fills_before_force_close() {
+        let f = |side, qty: u64, price, time| Fill { side, code: "122630".into(), qty: qty.into(), price, time };
+        let fills = [f(Side::Buy, 5, 10_000.0, t(9, 10)), f(Side::Sell, 5, 10_000.0, t(15, 15)), f(Side::Buy, 3, 10_100.0, t(15, 30))];
+        assert_eq!(recover_overnight(&fills, "122630", t(15, 15)), Some(crate::journal::OvernightBuy { code: "122630".into(), qty: 3, avg_price: 10_100.0 }));
+        assert_eq!(recover_overnight(&fills[..2], "122630", t(15, 15)), None, "강제 정리 전 매수는 야간분이 아니다");
     }
 
     #[test]
