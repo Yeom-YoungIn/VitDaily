@@ -558,6 +558,9 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     }
     if let Some(p) = &carry {
         session.adopt_holding(&p.code, Holding { entry_price: p.avg_price, qty: p.qty });
+        if overnight_carry(dir, date, p, notify) {
+            session.mark_overnight();
+        }
     }
     // 이월분만 있는 쉬는 날에도 그 종목 분봉을 넣어야 세션이 팔 수 있다.
     let feed_code = plan.instrument.as_ref().map(|i| i.code.clone()).or_else(|| carry.as_ref().map(|p| p.code.clone()));
@@ -629,6 +632,11 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     }
     day.save_journal(false);
     day.applied = day.fills_baseline().await;
+    // 야간 보유분은 체결 기준선을 잡은 뒤 개장 동시호가에 판다. 체결되지 않으면 장중 이월분 매도가 맡는다.
+    if day.session.is_overnight() && first < market.open() {
+        let actions = day.session.sell_carry();
+        day.execute(actions, first, None).await;
+    }
 
     if first >= day_close {
         day.tick(first).await; // 마감 뒤 재시작은 남은 틱이 없어 종가를 여기서 읽는다
@@ -678,6 +686,16 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     day.finish(at(date, day_close)).await;
     // 끄기 요청이 있었으면 정리를 못 마쳤어도 다음 날로 넘어가지 않는다(남은 보유분은 finish가 알렸다).
     Ok(day.shutting_down)
+}
+
+/// 이월분이 직전 거래일 일지의 야간 매수와 종목·수량이 같으면 야간 보유분이다. 다르면 알리고 일반 이월분으로 둔다.
+fn overnight_carry<N: Fn(&str)>(dir: &Path, date: NaiveDate, p: &Position, notify: &N) -> bool {
+    let Some(o) = journal::last_overnight(dir, date) else { return false };
+    let same = o.code == p.code && p.qty == Quantity::from(o.qty);
+    if !same {
+        notify(&format!("야간 매수 기록({} {}주)과 계좌 이월분({} {}주)이 달라 일반 이월분으로 정리합니다", o.code, o.qty, p.code, p.qty));
+    }
+    same
 }
 
 /// 매핑 종목 중 보유분 하나를 이월로 고른다. 여럿이면 첫 종목만 정리하고 알린다.
@@ -1449,6 +1467,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         let Some(p) = pick_carry(positions, self.settings, self.notify) else { return };
         (self.notify)(&format!("잔고를 다시 읽었습니다. 이월분 {} {}주를 정리합니다", p.code, p.qty));
         self.session.adopt_holding(&p.code, Holding { entry_price: p.avg_price, qty: p.qty });
+        if overnight_carry(self.dir, self.date, &p, self.notify) {
+            self.session.mark_overnight();
+        }
         self.carryover = true;
         self.feed_code.get_or_insert(p.code);
     }
@@ -2021,7 +2042,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             fills: self.session.fills().to_vec(),
             exit_reason: self.session.ended(),
             realized_pnl_krw: self.session.realized_pnl(),
-            carryover_pnl_krw: self.session.carryover_pnl(),
+            carryover_pnl_krw: if self.session.is_overnight() { 0.0 } else { self.session.carryover_pnl() },
+            overnight_pnl_krw: if self.session.is_overnight() { self.session.carryover_pnl() } else { 0.0 },
+            overnight: None,
             index_open,
             index_close,
             actual_regime: index_open.zip(index_close).map(|(o, c)| actual_regime(o, c, self.settings.scoring.regime_threshold_pct)),
@@ -2093,6 +2116,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             current.midday_outcome = merged.midday_outcome;
             current.realized_pnl_krw = merged.realized_pnl_krw;
             current.carryover_pnl_krw = merged.carryover_pnl_krw;
+            current.overnight_pnl_krw = merged.overnight_pnl_krw;
         }
         current
     }
@@ -3725,6 +3749,40 @@ mod tests {
         day.run();
         let notes = day.notes.lock().unwrap();
         assert!(notes.iter().any(|n| n.contains("이월분 122630 10주")), "{notes:?}");
+    }
+
+    /// 직전 거래일(11/30) 장 마감에 122630 10주를 9,000원에 야간 매수했고, 08:50부터 전일 종가 시세가 보인다.
+    fn overnight_day() -> Day {
+        let day = Day { broker: carry_broker(), ..Day::new() };
+        day.broker.bars.lock().unwrap().insert(0, Bar { time: t(8, 50), open: 10_000.0, high: 10_000.0, low: 10_000.0, close: 10_000.0, volume: 1 });
+        let prev = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let mut r = crate::journal::tests::record(prev, None, vec![]);
+        r.overnight = Some(crate::journal::OvernightBuy { code: "122630".into(), qty: 10, avg_price: 9_000.0 });
+        crate::journal::save_day(day.dir.path(), &r).unwrap();
+        day
+    }
+
+    #[test]
+    fn overnight_carry_sold_before_open() {
+        let day = overnight_day();
+        day.run();
+        let fills = day.broker.fills.lock().unwrap().clone();
+        assert!(fills[0].side == Side::Sell && fills[0].time < t(9, 0), "장 시작 전 동시호가에 판다: {fills:?}");
+        let r = day.record();
+        assert_eq!((r.overnight_pnl_krw, r.carryover_pnl_krw), (10_000.0, 0.0));
+        assert_eq!(r.exit_reasons.get(&0), Some(&Some(ExitReason::Overnight)), "첫 체결이 야간분 매도다");
+    }
+
+    #[test]
+    fn overnight_unfilled_falls_back_to_carry_sell() {
+        let day = overnight_day();
+        day.broker.fail_next_sells.store(1, std::sync::atomic::Ordering::SeqCst);
+        day.run();
+        let fills = day.broker.fills.lock().unwrap().clone();
+        assert!(fills[0].side == Side::Sell && fills[0].time >= t(9, 0), "동시호가 주문이 실패하면 장중에 판다: {fills:?}");
+        let r = day.record();
+        assert_eq!((r.overnight_pnl_krw, r.carryover_pnl_krw), (10_000.0, 0.0));
+        assert_eq!(r.exit_reasons.get(&0), Some(&Some(ExitReason::Overnight)), "첫 체결이 야간분 매도다");
     }
 
     #[test]

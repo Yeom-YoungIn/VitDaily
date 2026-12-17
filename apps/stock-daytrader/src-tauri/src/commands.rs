@@ -73,7 +73,7 @@ pub struct DashboardView {
 }
 
 fn day_pnl_krw(r: &DayRecord) -> f64 {
-    r.realized_pnl_krw + r.carryover_pnl_krw
+    r.realized_pnl_krw + r.carryover_pnl_krw + r.overnight_pnl_krw
 }
 
 /// 최신 날짜가 앞에 오는 일별 행

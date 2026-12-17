@@ -40,6 +40,14 @@ pub struct BuyFailure {
     pub uncertain: bool,
 }
 
+/// 장 마감 동시호가 야간 매수 체결분. 다음 거래일 아침 시가에 판다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OvernightBuy {
+    pub code: String,
+    pub qty: u64,
+    pub avg_price: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DayRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -60,6 +68,12 @@ pub struct DayRecord {
     /// 전날 이월 보유분 정리 손익. 오늘 실현손익과 따로 둔다.
     #[serde(default)]
     pub carryover_pnl_krw: f64,
+    /// 전날 야간 보유분 아침 매도 손익. 이월 손익과 따로 둔다.
+    #[serde(default)]
+    pub overnight_pnl_krw: f64,
+    /// 오늘 장 마감에 산 야간 보유분
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overnight: Option<OvernightBuy>,
     pub index_open: Option<f64>,
     pub index_close: Option<f64>,
     pub actual_regime: Option<Regime>,
@@ -189,6 +203,22 @@ pub fn load_day(dir: &Path, date: NaiveDate) -> anyhow::Result<Option<DayRecord>
     read_json(&dir.join("journal").join(format!("{date}.json")))
 }
 
+/// `date` 직전에 일지가 있는 날의 야간 매수 기록.
+/// shortcut: 10일 넘는 휴장은 보지 않는다, 그런 연휴가 생기면 휴장일 API로 찾는다.
+pub fn last_overnight(dir: &Path, date: NaiveDate) -> Option<OvernightBuy> {
+    for d in (1..=10).filter_map(|n| date.checked_sub_days(chrono::Days::new(n))) {
+        match load_day(dir, d) {
+            Ok(Some(r)) => return r.overnight,
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("{d} 일지를 읽지 못해 야간 보유 기록을 모릅니다: {e:#}");
+                return None;
+            }
+        }
+    }
+    None
+}
+
 /// 같은 날 엔진이 다시 돌았을 때 앞 기록에 뒤 실행을 더한다. 오전 판단·계획·정오 기록은 앞 것을, 체결·손익은 합친다.
 pub fn merge_same_day(prev: DayRecord, next: DayRecord) -> DayRecord {
     let mut fills = prev.fills;
@@ -212,6 +242,8 @@ pub fn merge_same_day(prev: DayRecord, next: DayRecord) -> DayRecord {
         exit_reason: prev.exit_reason.or(next.exit_reason),
         realized_pnl_krw: prev.realized_pnl_krw + next.realized_pnl_krw,
         carryover_pnl_krw: prev.carryover_pnl_krw + next.carryover_pnl_krw,
+        overnight_pnl_krw: prev.overnight_pnl_krw + next.overnight_pnl_krw,
+        overnight: next.overnight.or(prev.overnight),
         index_open: prev.index_open.or(next.index_open),
         index_close: next.index_close.or(prev.index_close),
         actual_regime: next.actual_regime.or(prev.actual_regime),
@@ -311,6 +343,8 @@ pub(crate) mod tests {
             exit_reason: None,
             realized_pnl_krw: 10_000.0,
             carryover_pnl_krw: 0.0,
+            overnight_pnl_krw: 0.0,
+            overnight: None,
             index_open: Some(100.0),
             index_close: Some(101.0),
             actual_regime: actual,

@@ -53,6 +53,8 @@ pub enum ExitReason {
     UserStop,
     /// 전날 이월 보유분 정리
     Carryover,
+    /// 전날 야간 보유분 아침 매도
+    Overnight,
     /// 장중 재계획으로 종목을 갈아탐
     Replan,
     /// 이익 구간에서 최고 종가 대비 되돌림
@@ -117,6 +119,7 @@ pub fn exit_ko(e: ExitReason) -> &'static str {
         ExitReason::ForceClose => "강제 정리",
         ExitReason::UserStop => "사용자 중지",
         ExitReason::Carryover => "이월 정리",
+        ExitReason::Overnight => "야간 보유 정리",
         ExitReason::Replan => "갈아타기",
         ExitReason::TrailingStop => "익절(트레일링)",
         ExitReason::HoldingTimeout => "보유 시간 만료",
