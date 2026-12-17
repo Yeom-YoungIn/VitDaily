@@ -359,6 +359,9 @@ pub struct Settings {
     /// 실행용 값. 저장하지 않고 `for_engine`이 그 엔진 값으로 채운다.
     #[serde(skip)]
     pub overnight: Option<OvernightSettings>,
+    /// 실행용 값. 손익을 반영한 오늘 계획 투입금으로 `run_day`가 채운다. None이면 `daily_budget_krw`.
+    #[serde(skip)]
+    pub plan_budget_krw: Option<u64>,
     pub context: ContextSettings,
     /// KIS 요청 사이 최소 간격. 모의 서버 한도가 초당 약 1회다.
     #[serde(default = "default_kis_min_interval_ms")]
@@ -555,6 +558,11 @@ impl Settings {
         s
     }
 
+    /// 오늘 계획 투입금. 손익 반영 전이면 설정 투입금이다.
+    pub fn plan_budget(&self) -> u64 {
+        self.plan_budget_krw.unwrap_or(self.daily_budget_krw)
+    }
+
     /// 그 엔진이 쓰는 설정. `for_market` 결과의 종목 매핑·위험 한도·투입금을 그 엔진 값으로 바꾼다.
     pub fn for_engine(&self, market: Market, mode: TradingMode) -> Settings {
         let mut s = self.for_market(market);
@@ -698,6 +706,7 @@ impl Default for Settings {
             scoring: ScoringSettings { regime_threshold_pct: 0.5 },
             risk: default_risk(),
             mapping: kr_mapping(),
+            plan_budget_krw: None,
             overnight: None,
             context: ContextSettings { recent_days: 10, history_days: 60 },
             kis_min_interval_ms: default_kis_min_interval_ms(),
@@ -744,6 +753,15 @@ pub struct RuntimeState {
     pub halted: bool,
     pub monthly_baseline: Option<MonthlyBaseline>,
     pub stopped_on: Option<NaiveDate>,
+    #[serde(default)]
+    pub budget_base: Option<BudgetBase>,
+}
+
+/// 손익을 쌓기 시작한 투입금과 날짜. 설정 투입금이 바뀌면 그날부터 다시 쌓는다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetBase {
+    pub budget: u64,
+    pub since: NaiveDate,
 }
 
 /// 국장 지정가 매수 가격(원). 현재가에 `offset_pct`를 얹어 호가 단위로 올린다.
@@ -1110,6 +1128,7 @@ mod tests {
             halted: true,
             monthly_baseline: Some(MonthlyBaseline { month: "2026-12".into(), value_krw: 1_000_000.0, mode: TradingMode::Live }),
             stopped_on: NaiveDate::from_ymd_opt(2026, 12, 1),
+            budget_base: None,
         };
         save_state(dir.path(), &st).unwrap();
         assert_eq!(load_state(dir.path()).unwrap(), st);
