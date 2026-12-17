@@ -28,6 +28,8 @@ sideways: 그 사이
 
 오전에 이미 움직인 폭은 현재 지수에 반영돼 있다. 묻는 것은 "오전에 얼마나 올랐나"가 아니라 **"남은 오후 장에서 더 갈까, 되돌릴까, 머물까"**다. 오전에 크게 오른 날은 오후에 차익 실현으로 밀릴 수 있고, 크게 빠진 날은 반등할 수 있다는 점을 따로 고려한다.
 
+판단 순서: 먼저 남은 오후 장의 변동이 작을지(기준값 대비 종가 ±0.5% 이내) 크기만 판단하고, 변동이 클 때만 방향을 고른다. 크기와 방향은 다른 질문이다. "방향을 모르겠다"는 변동이 작다는 뜻이 아니다.
+
 2. 먼저 할 일
 
 TODAY를 확인한다. 오늘이 한국 증시 휴장일이면 status: "market_closed"로 파일을 쓰고 끝낸다.
@@ -58,6 +60,14 @@ context/latest.json의 과거 자료에는 `generated_at`을 KST로 환산한 �
 
 장 유형별·모델별 적중률: 네 모델(MODEL_ID)이 최근 자주 틀린 장 유형이 있으면 확신도를 낮춘다. 정오 적중률(midday_accuracy, midday_total)이 있으면 오전 것과 따로 본다.
 
+KOSPI200 장중 고저폭을 계산한다. 앱이 기록한 1분봉이라 웹 검색보다 정확하다. 폴더가 없는 날은 건너뛴다.
+
+```sh
+TODAY=$(TZ=Asia/Seoul date +%F); cd "$HOME/Library/Application Support/stock-daytrader/live/bars" && for d in $(ls | awk -v t="$TODAY" '$0 < t' | tail -5); do jq -r --arg d "$d" 'select(length > 0) | ([.[].high] | max) as $h | ([.[].low] | min) as $l | "\($d) 고저폭 \((($h - $l) / .[0].open * 10000 | round) / 100)%"' "$d/kospi200.json"; done; jq -r '[.[] | select(.time < "12:00")] | select(length > 0) | ([.[].high] | max) as $h | ([.[].low] | min) as $l | "오늘 오전 고저폭 \((($h - $l) / .[0].open * 10000 | round) / 100)%"' "$TODAY/kospi200.json"
+```
+
+마지막 날짜 줄이 직전 거래일이다. 직전 거래일 고저폭을 indicators.kospi200_prev_range_pct에, 날짜 줄들의 평균을 kospi200_range_avg5_pct에, 오늘 오전(09:00–12:00) 고저폭을 kospi200_am_range_pct에 쓴다. 출력이 없으면 null이다.
+
 3. 조사할 것
 
 웹 검색으로 아래를 확인한다. 각 값은 출처를 확인한 숫자만 쓴다. 못 찾으면 null로 두고 추정하지 않는다.
@@ -73,14 +83,26 @@ context/latest.json의 과거 자료에는 `generated_at`을 KST로 환산한 �
 
 - 직전 한국 거래일의 KOSPI200·삼성전자·SK하이닉스 현물 종가 등락률(각각 직전 종가 대비 %)과 외국인·기관 순매수(코스피 시장, 직전 거래일 마감 기준, 십억 원)
 - 오늘 개장 직전에 끝난 KOSPI200 야간선물 세션의 등락률(%)
+- VKOSPI(코스피200 변동성지수) 현재 값과 전일 대비 변화
 
 주요 뉴스: 미국 금리·연준, 반도체 업황, 지정학, 국내 정책, 대형주(삼성전자, SK하이닉스) 이슈
 
-오늘 오후 일정: 오후에 발표될 국내외 경제지표, 옵션 만기일(매월 둘째 목요일), 선물·옵션 동시 만기일, 대형 이벤트
+오늘 오후 일정: 오후에 발표될 국내외 경제지표, 한국은행 금통위, 옵션 만기일(매월 둘째 목요일), 선물·옵션 동시 만기일, 대형 이벤트
 
 4. 판단 규칙
 
-sideways는 지수 변동률이 정해진 범위에 머물 것으로 예상할 때 선택한다. 근거가 서로 충돌할 때는 확신도를 낮추고 관망 조건을 적는다. 자료가 부족해 방향 판단이 불가능하면 insufficient_data로 처리한다.
+sideways는 "남은 오후 변동이 작을 근거"가 있을 때만 고른다. 최근 1년 KODEX 200 기준으로 정오(12:00) 대비 종가 ±0.5% 이내인 날은 약 34%다. 이 비율을 실제로 바꾼 신호는 아래와 같다.
+
+- 최근 5일 평균 고저폭이 약 2.4% 미만(1년 하위 25%)이면 횡보 56%, 약 4.6% 이상(상위 25%)이면 19%
+- 직전 거래일 고저폭이 약 2.1% 미만이면 횡보 55%, 약 4.8% 이상이면 26%
+- 오늘 오전 고저폭이 약 1.7% 미만이면 횡보 48%, 약 4.0% 이상이면 19%
+- 시가 대비 정오 변화(market_now.index_vs_open_pct) 크기가 약 0.56% 미만이면 횡보 42%, 약 2.1% 이상이면 16%
+
+변동을 키우는 근거: VKOSPI 높거나 급등, 오후 발표 지표·금통위·만기일, 오전 중 큰 뉴스. 하나라도 강하면 sideways를 고르지 않는다.
+
+근거가 서로 충돌하거나 방향 확신이 없는 것은 sideways 근거가 아니다. 이때는 더 그럴듯한 방향을 고르고 confidence를 낮춘다. 자료가 부족해 판단이 불가능하면 insufficient_data로 처리한다.
+
+위 신호가 여러 개 함께 "작음"이면 횡보가 절반을 넘으므로 sideways를 고를 수 있다. 신호가 엇갈리면 p_sideways는 0.25–0.45 범위다. sideways를 고를 때는 reasons에 "변동 작음 근거: "로 시작하는 문장을 넣는다.
 
 confidence는 "이 판단이 맞을 확률"에 대한 너의 추정치다(0.0–1.0). 장 유형이 셋이므로 0.33은 찍는 것과 같다. 근거가 강할 때만 0.6을 넘긴다.
 
@@ -98,7 +120,7 @@ confidence는 "이 판단이 맞을 확률"에 대한 너의 추정치다(0.0–
   "regime": "up",
   "forecast": {
     "model_version": "MODEL_ID",
-    "prompt_version": "kr-midday-v4",
+    "prompt_version": "kr-midday-v5",
     "inputs": ["판단 시점까지 확인한 자료의 시각·출처·관측값"],
     "p_up": 0.40, "p_down": 0.35, "p_sideways": 0.25
   },
@@ -123,7 +145,12 @@ confidence는 "이 판단이 맞을 확률"에 대한 너의 추정치다(0.0–
     "samsung_prev_pct": 2.1,
     "hynix_prev_pct": 3.4,
     "foreign_intraday_krw_bn": -513,
-    "institution_intraday_krw_bn": 208.7
+    "institution_intraday_krw_bn": 208.7,
+    "kospi200_prev_range_pct": 2.3,
+    "kospi200_range_avg5_pct": 3.1,
+    "kospi200_am_range_pct": 1.5,
+    "vkospi": 28.5,
+    "vkospi_change_pct": -2.0
   },
   "events_today": ["옵션 만기일"],
   "sources": ["https://..."],
@@ -131,7 +158,7 @@ confidence는 "이 판단이 맞을 확률"에 대한 너의 추정치다(0.0–
 }
 
 status: "ok" | "market_closed" | "insufficient_data". 조사가 거의 불가능했다면 insufficient_data로 쓰고 regime과 confidence는 null로 둔다.
-- `forecast`: 기존 판단을 마친 뒤 같은 응답에서 같은 예측 구간의 세 장세 확률을 각각 0~1, 합계 1로 기록한다. 예시 숫자는 실제 추정으로 교체한다. 최댓값에 맞춰 기존 판단을 바꾸지 않는다. model_version에는 자동화 프롬프트 첫 줄의 MODEL_ID 값을 그대로 복사한다. prompt_version에는 `kr-midday-v4`를 쓴다. inputs에는 실제 사용한 마감 전 입력만 적는다. status가 ok가 아니면 forecast는 생략한다.
+- `forecast`: 기존 판단을 마친 뒤 같은 응답에서 같은 예측 구간의 세 장세 확률을 각각 0~1, 합계 1로 기록한다. 예시 숫자는 실제 추정으로 교체한다. 최댓값에 맞춰 기존 판단을 바꾸지 않는다. model_version에는 자동화 프롬프트 첫 줄의 MODEL_ID 값을 그대로 복사한다. prompt_version에는 `kr-midday-v5`를 쓴다. inputs에는 실제 사용한 마감 전 입력만 적는다. status가 ok가 아니면 forecast는 생략한다.
 
 regime: "up" | "down" | "sideways" | null
 
