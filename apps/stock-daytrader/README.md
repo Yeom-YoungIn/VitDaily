@@ -234,6 +234,16 @@ launchctl bootstrap gui/$UID ~/Library/LaunchAgents/kr.stock-daytrader.plist
 
 해제는 `launchctl bootout gui/$UID/kr.stock-daytrader`.
 
+## 횡보 예측 지표 그림자 기록 (2027-01 재검토)
+
+HAR, GARCH, GJR-GARCH, 로지스틱, LightGBM의 "오늘 횡보(KOSPI200 시가 대비 종가 ±0.5% 이내)" 확률을 평일 07:40에 계산해 기록만 한다. 판단 모델에게는 보여주지 않는다. 모델은 2010~2019 일봉으로 학습해 고정했다.
+
+- 코드: `research/shadow_sideways.py`. 의존성은 `research/requirements.txt`이고, 앱 데이터 폴더의 `research/venv`에 설치한다.
+- 출력: `research/shadow/predictions.jsonl` (하루 한 줄, 앱 데이터 폴더). 일봉 원본은 `research/daily/`.
+- 처음 한 번: `research/venv/bin/python research/shadow_sideways.py fit`
+- 정기 실행: `cp launchd/kr.stock-daytrader.shadow.plist ~/Library/LaunchAgents/ && launchctl bootstrap gui/$UID ~/Library/LaunchAgents/kr.stock-daytrader.shadow.plist`. 로그는 `~/Library/Logs/kr.stock-daytrader/shadow.log`.
+- 테스트: `cd research && <venv>/bin/python -m unittest test_shadow_sideways`
+
 ## 모의 5일 운영 체크리스트
 
 자격증명과 Orca가 필요해 사람이 직접 확인한다. 모드는 `Paper`, 예산은 소액으로 시작한다.
