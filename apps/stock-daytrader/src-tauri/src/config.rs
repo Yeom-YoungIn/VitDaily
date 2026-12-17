@@ -298,6 +298,8 @@ pub struct OvernightSettings {
     pub lookback_nights: usize,
     /// 이번 달 야간 손익이 −(예산 × 이 값 %) 이하면 그달은 사지 않는다.
     pub monthly_stop_pct: f64,
+    /// 금요일(금→월 밤)에는 사지 않는다.
+    pub skip_friday: bool,
 }
 
 impl Default for OvernightSettings {
@@ -311,6 +313,7 @@ impl Default for OvernightSettings {
             target_vol_pct: 0.5,
             lookback_nights: 20,
             monthly_stop_pct: 6.0,
+            skip_friday: true,
         }
     }
 }

@@ -1,6 +1,6 @@
 //! 국장 야간 보유(장 마감 동시호가 매수 → 다음 날 시가 매도)의 수량 계산.
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -15,6 +15,11 @@ pub struct Sizing {
     pub sigma_pct: f64,
     pub weight: f64,
     pub qty: u64,
+}
+
+/// 금→월 밤은 17년 평균 수익이 0 근처라 사지 않는다(Notion 주말 밤 분리 확인, 12/17).
+pub fn skips_tonight(skip_friday: bool, date: NaiveDate) -> bool {
+    skip_friday && date.weekday() == chrono::Weekday::Fri
 }
 
 /// `rows`는 날짜 오름차순, 마지막이 오늘이다. 밤 수익률 `open[i] / close[i-1] − 1`의 최근 `lookback`개 표본 표준편차로
@@ -50,6 +55,13 @@ pub(crate) mod tests {
                 close: 100.0,
             })
             .collect()
+    }
+
+    #[test]
+    fn skips_friday_night_only_when_set() {
+        let d = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        assert!(skips_tonight(true, d(18)), "금요일은 사지 않는다");
+        assert!(!skips_tonight(true, d(17)) && !skips_tonight(false, d(18)), "목요일이나 설정을 끄면 산다");
     }
 
     #[test]

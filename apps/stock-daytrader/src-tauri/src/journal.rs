@@ -208,6 +208,8 @@ pub fn load_day(dir: &Path, date: NaiveDate) -> anyhow::Result<Option<DayRecord>
 pub fn last_overnight(dir: &Path, date: NaiveDate) -> Option<OvernightBuy> {
     for d in (1..=10).filter_map(|n| date.checked_sub_days(chrono::Days::new(n))) {
         match load_day(dir, d) {
+            // 휴장일 일지는 거래가 없었으니 건너뛰고 직전 거래일 기록을 본다.
+            Ok(Some(r)) if r.plan.decision == Decision::Rest { reason: crate::vote::RestReason::NotTradingDay } => {}
             Ok(Some(r)) => return r.overnight,
             Ok(None) => {}
             Err(e) => {
@@ -357,6 +359,27 @@ pub(crate) mod tests {
             replan_actual_regime: None,
             manual_resumes: vec![],
         }
+    }
+
+    #[test]
+    fn last_overnight_skips_holiday_journals() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        let mut fri = record(d(18), None, vec![]);
+        fri.overnight = Some(OvernightBuy { code: "069500".into(), qty: 1, avg_price: 79_900.0 });
+        save_day(dir.path(), &fri).unwrap();
+        for day in [19, 20] {
+            let mut r = record(d(day), None, vec![]);
+            r.plan.decision = Decision::Rest { reason: crate::vote::RestReason::NotTradingDay };
+            save_day(dir.path(), &r).unwrap();
+        }
+        assert_eq!(last_overnight(dir.path(), d(21)), fri.overnight, "주말 휴장 일지를 건너뛰고 금요일 기록을 본다");
+        let mut thu = record(d(17), None, vec![]);
+        thu.overnight = Some(OvernightBuy { code: "069500".into(), qty: 2, avg_price: 80_000.0 });
+        save_day(dir.path(), &thu).unwrap();
+        assert_eq!(last_overnight(dir.path(), d(18)), thu.overnight);
+        save_day(dir.path(), &record(d(22), None, vec![])).unwrap();
+        assert_eq!(last_overnight(dir.path(), d(23)), None, "직전 거래일에 야간 기록이 없으면 더 거슬러 가지 않는다");
     }
 
     #[test]

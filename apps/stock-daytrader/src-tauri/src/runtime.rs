@@ -1574,6 +1574,9 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         if self.morning.decision == (Decision::Rest { reason: RestReason::NotTradingDay }) {
             return self.overnight_skip("휴장일".into());
         }
+        if crate::overnight::skips_tonight(o.skip_friday, self.date) {
+            return self.overnight_skip("금요일(주말 밤은 사지 않음)".into());
+        }
         if self.shutting_down {
             return self.overnight_skip("엔진 끄기 요청".into());
         }
