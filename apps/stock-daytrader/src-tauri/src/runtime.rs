@@ -547,10 +547,10 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
     let midday_outcome = restored.and_then(|r| r.midday_outcome.clone());
     let midday_judgments = restored.map(|r| r.midday_judgments.clone()).unwrap_or_default();
     let midday_index = restored.and_then(|r| r.midday_index);
-    let message = plan_message(market, &plan);
+    let message = plan_message(market, "오늘 계획", &plan);
     record_event(dir, Level::Info, "Strategy Engine", &message, None);
     if first < market.open() {
-        let slack_message = crate::slack::premarket_plan_text(&message, &plan.decision, &judgments);
+        let slack_message = crate::slack::plan_text(&message, &plan.decision, &judgments);
         plan_notify(&message, &slack_message);
     } else {
         notify(&message);
@@ -602,6 +602,7 @@ pub(crate) async fn run_day<B: Broker, N: Fn(&str) + Sync>(
         date,
         view,
         notify,
+        plan_notify,
         slack,
         may_write,
         times,
@@ -1043,18 +1044,30 @@ fn afternoon_label(o: &MiddayOutcome, plan: &DayPlan) -> String {
     }
 }
 
-fn plan_message(market: Market, p: &DayPlan) -> String {
+fn vote_text(regime: Regime, share: f64, voters: &[String]) -> String {
+    format!("{regime:?} (득표 {:.0}%, {})", share * 100.0, voters.join("·"))
+}
+
+fn plan_message(market: Market, title: &str, p: &DayPlan) -> String {
     match (&p.decision, &p.instrument) {
         (Decision::Trade { regime, share, voters }, Some(i)) => format!(
-            "오늘 계획: {regime:?} (득표 {:.0}%, {}) → {} {:?}, 투입금 {}",
-            share * 100.0,
-            voters.join("·"),
+            "{title}: {} → {} {:?}, 투입금 {}",
+            vote_text(*regime, *share, voters),
             i.code,
             i.strategy,
             crate::slack::money(market, p.budget_krw as f64, false)
         ),
         (Decision::Rest { reason }, _) => format!("오늘은 쉽니다: {}", rest_ko(reason)),
-        (d, None) => format!("오늘 계획: {d:?}"),
+        (d, None) => format!("{title}: {d:?}"),
+    }
+}
+
+/// 정오 재판단 알림. 계획이 바뀌면 오전 계획과 같은 형식, 아니면 결과 뒤에 정오 투표를 붙인다.
+fn midday_message(market: Market, outcome: &MiddayOutcome, label: &str, plan: &DayPlan, vote: Option<&Decision>) -> String {
+    match (outcome, vote) {
+        (MiddayOutcome::Applied { decision: Decision::Trade { .. }, .. }, _) => plan_message(market, "오후 계획", plan),
+        (_, Some(Decision::Trade { regime, share, voters })) => format!("오후 계획: {label} · 정오 투표 {}", vote_text(*regime, *share, voters)),
+        _ => format!("오후 계획: {label}"),
     }
 }
 
@@ -1078,6 +1091,8 @@ struct DayRun<'a, B, N> {
     date: NaiveDate,
     view: &'a Mutex<RuntimeView>,
     notify: &'a N,
+    /// 계획 알림(앱 본문, Slack 본문)
+    plan_notify: &'a (dyn Fn(&str, &str) + Sync),
     /// 실전 엔진이면 Slack으로만 보내는 알림(체결·매도 완료).
     slack: &'a (dyn Fn(&str) + Sync),
     /// 지금 이 엔진이 그 컨텍스트 파일의 작성자인지
@@ -2046,10 +2061,16 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         } else {
             self.replan_index
         };
-        let outcome = self.midday_decide(now).await;
+        let mut vote = None;
+        let outcome = self.midday_decide(now, &mut vote).await;
         let label = afternoon_label(&outcome, self.session.plan());
         record_event(self.dir, Level::Info, "Strategy Engine", "정오 재판단", Some(label.clone()));
-        (self.notify)(&format!("오후 계획: {label}"));
+        let message = midday_message(self.settings.market, &outcome, &label, self.session.plan(), vote.as_ref());
+        match &vote {
+            Some(v @ Decision::Trade { .. }) => (self.plan_notify)(&message, &crate::slack::plan_text(&message, v, &self.midday_judgments)),
+            // 채택된 장세가 없으면 대표 모델도 없다.
+            _ => (self.notify)(&message),
+        }
         self.view.lock().unwrap().afternoon = Some(label);
         let persist = matches!(&outcome, MiddayOutcome::Applied { .. } | MiddayOutcome::KeptMorning { vote: Some(_), .. });
         self.midday_outcome = Some(outcome);
@@ -2058,7 +2079,8 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         }
     }
 
-    async fn midday_decide(&mut self, now: NaiveTime) -> MiddayOutcome {
+    /// 투표까지 갔으면 결과와 무관하게 `voted`에 남긴다(알림용).
+    async fn midday_decide(&mut self, now: NaiveTime, voted: &mut Option<Decision>) -> MiddayOutcome {
         // 건너뛰는 날도 정오 채점 기록은 남긴다.
         self.midday_judgments = load_midday_judgments(self.shared_dir, self.date, self.midday_deadline);
         log::info!("정오 판단 수집: {}개 [{}]", self.midday_judgments.len(), self.midday_judgments.iter().map(|j| j.model_id.as_str()).collect::<Vec<_>>().join(", "));
@@ -2075,6 +2097,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
         };
         let scores = rolling_scores(&journal::to_scored_midday(&history), self.settings.vote.window_days);
         let vote = decide(&self.midday_judgments, &scores, &self.settings.vote, self.settings.rest_on_weak_evidence());
+        *voted = Some(vote.clone());
         if resting_today {
             let label = match &vote {
                 Decision::Trade { regime, .. } => regime_ko(*regime).to_string(),
@@ -2430,10 +2453,10 @@ mod tests {
         let decision = Decision::Trade { regime: Regime::Sideways, share: 1.0, voters: vec!["a".into()] };
         let instrument = Some(Instrument { code: "QQQ".into(), name: String::new(), strategy: StrategyKind::RangeRevert { band_pct: 0.3 } });
         let plan = |budget_krw| DayPlan { date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(), decision: decision.clone(), instrument: instrument.clone(), budget_krw, fractional: false };
-        assert!(plan_message(Market::Us, &plan(75)).ends_with("투입금 $75.00"));
-        assert!(plan_message(Market::Kr, &plan(500_000)).ends_with("투입금 500,000원"));
+        assert!(plan_message(Market::Us, "오늘 계획", &plan(75)).ends_with("투입금 $75.00"));
+        assert!(plan_message(Market::Kr, "오늘 계획", &plan(500_000)).ends_with("투입금 500,000원"));
         let weak = DayPlan { decision: Decision::Rest { reason: RestReason::WeakEvidence { weak: 2, total: 2 } }, instrument: None, ..plan(75) };
-        assert_eq!(plan_message(Market::Us, &weak), "오늘은 쉽니다: 근거 약함 2/2");
+        assert_eq!(plan_message(Market::Us, "오늘 계획", &weak), "오늘은 쉽니다: 근거 약함 2/2");
     }
 
     #[test]
@@ -3689,6 +3712,41 @@ mod tests {
         assert!(day.dir.path().join("context/midday.json").exists());
         let notes = day.notes.lock().unwrap();
         assert!(notes.iter().any(|n| n.starts_with("오후 계획:")), "{notes:?}");
+    }
+
+    /// 정오 판단 a·b에 근거를 붙여 하루를 돌리고 "오후 계획" (앱 알림, Slack) 본문을 돌려준다.
+    fn midday_messages(a: Regime, b: Regime) -> (String, String) {
+        let day = Day::new();
+        for (m, regime) in [("a", a), ("b", b)] {
+            let mut j = judgment(date(), m, regime);
+            j.reasons = vec![format!("주요 근거: {m} 외국인 매도")];
+            j.sources = vec!["https://example.org/midday".into()];
+            write_json_atomic(&day.dir.path().join(format!("judgments/{}/midday/{m}.json", date())), &j).unwrap();
+        }
+        day.run();
+        let find = |v: &Mutex<Vec<String>>| v.lock().unwrap().iter().find(|m| m.starts_with("오후 계획:")).cloned().unwrap_or_default();
+        (find(&day.notes), find(&day.slack))
+    }
+
+    #[test]
+    fn midday_plan_message_matches_morning_format() {
+        let (note, slack) = midday_messages(Regime::Down, Regime::Down);
+        assert_eq!(note, "오후 계획: Down (득표 100%, a·b) → 252670 OpenEntry, 투입금 1,000,000원");
+        assert_eq!(slack, format!("{note}\n판단 근거 · a\n주요 근거: a 외국인 매도\n반대 근거: 미기록\n이벤트: 미기록\n출처: https://example.org/midday"));
+    }
+
+    #[test]
+    fn kept_morning_message_shows_midday_vote() {
+        let (note, slack) = midday_messages(Regime::Up, Regime::Up);
+        assert_eq!(note, "오후 계획: 오전 계획 유지(오전과 같은 장 유형) · 정오 투표 Up (득표 100%, a·b)");
+        assert!(slack.starts_with(&note) && slack.contains("주요 근거: a 외국인 매도"), "{slack}");
+    }
+
+    #[test]
+    fn split_midday_vote_message_has_no_evidence() {
+        let (note, slack) = midday_messages(Regime::Down, Regime::Up);
+        assert_eq!(note, "오후 계획: 오전 계획 유지(득표 부족 50%)");
+        assert_eq!(slack, "", "채택된 장세가 없으면 근거를 붙이지 않고 일반 알림으로 보낸다");
     }
 
     #[test]
