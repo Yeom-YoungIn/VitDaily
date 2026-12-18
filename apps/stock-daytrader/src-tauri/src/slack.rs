@@ -82,7 +82,8 @@ pub(crate) fn market_message(market: Market, message: &str) -> String {
     format!("{title}\n{message}")
 }
 
-pub(crate) fn premarket_plan_text(message: &str, decision: &Decision, judgments: &[Judgment]) -> String {
+/// 계획 알림에 대표 모델의 근거를 붙인다. 오전·오후 계획이 같이 쓴다.
+pub(crate) fn plan_text(message: &str, decision: &Decision, judgments: &[Judgment]) -> String {
     let prediction = decision.prediction();
     let eligible = |j: &&Judgment| prediction.is_none_or(|regime| j.regime == Some(regime));
     let judgment = match decision {
