@@ -2,7 +2,7 @@ import datetime as dt
 import unittest
 from zoneinfo import ZoneInfo
 
-from us_dip import DEFAULTS, completed, notify, replay
+from us_dip import DEFAULTS, completed, merge, notify, replay
 
 CFG = {**DEFAULTS, "start": "2026-12-21"}
 
@@ -44,6 +44,14 @@ class CompletedTest(unittest.TestCase):
         self.assertEqual(len(completed(rows, at(17))), 2)
 
 
+class MergeTest(unittest.TestCase):
+    def test_split_rescales_bars_older_than_the_response(self):
+        old = [bar(21, 100.0, 100.0, 110.0, 90.0), bar(22, 100.0, 104.0, 110.0, 90.0)]
+        new = [bar(22, 50.0, 52.0, 55.0, 45.0), bar(23, 52.0, 53.0, 55.0, 45.0)]  # 2:1 분할 뒤 수정주가
+        self.assertEqual(merge(old, new), [bar(21, 50.0, 50.0, 55.0, 45.0)] + new)
+        self.assertEqual(merge([], new), new)
+
+
 class NotifyTest(unittest.TestCase):
     DAYS = [{"date": f"2026-12-{d}", "signal": s, "ibs": 0.1, "shares": 0, "equity": 1000.0, "close": 50.0, "entry": None}
             for d, s in ((21, "buy"), (22, None), (23, "buy"))]
@@ -55,6 +63,12 @@ class NotifyTest(unittest.TestCase):
         self.assertIn("2026-12-23", sent[0])
         self.assertEqual(notify(self.DAYS, state, sent.append), state)
         self.assertEqual(len(sent), 1)
+
+    def test_old_signal_is_told_as_already_filled(self):
+        sent = []
+        notify(self.DAYS, {}, sent.append)
+        self.assertIn("기록했습니다", sent[0])
+        self.assertIn("매수합니다", sent[1])
 
     def test_failed_send_is_retried_next_run(self):
         def fail(_):

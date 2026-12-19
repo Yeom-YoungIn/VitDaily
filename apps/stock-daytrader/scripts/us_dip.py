@@ -6,7 +6,7 @@ QQQ가 그날 고저폭 하단에서 마감하면 다음 거래일 시가에 TQQ
 
 사용: python3 scripts/us_dip.py
 """
-import datetime as dt, json, os, sys, urllib.request
+import datetime as dt, http.client, json, os, sys, urllib.request
 from zoneinfo import ZoneInfo
 
 from kis_history import DATA, KST, Kis, in_market_hours, keychain, paper_token, secrets, wjson
@@ -23,6 +23,15 @@ def completed(rows, now):
     n = now.astimezone(NY)
     last = n.date() if n.time() >= CLOSED_AFTER else n.date() - dt.timedelta(days=1)
     return [r for r in rows if r["date"] <= str(last)]
+
+
+def merge(old, new):
+    """새 응답으로 덮어쓴다. 분할로 수정주가가 바뀌면 응답보다 오래된 봉도 같은 비율로 맞춘다."""
+    before = {r["date"]: r["close"] for r in old}
+    ratio = next((r["close"] / before[r["date"]] for r in new if r["date"] in before), 1.0)
+    scaled = [{**r, **{k: r[k] * ratio for k in ("open", "high", "low", "close")}} for r in old]
+    rows = {r["date"]: r for r in scaled + new}
+    return [rows[d] for d in sorted(rows)]
 
 
 def replay(qqq, tqqq, cfg):
@@ -62,12 +71,14 @@ def same_exposure_hold(days, cash):
     return cash
 
 
-def message(d, cfg):
+def message(d, cfg, latest):
     head = f"🧪 *미장 저가 마감 반등 · 모의*\n{d['date']} 마감: "
     if d["signal"] == "buy":
-        return head + f"*매수 신호* (QQQ 하루 변동폭의 하위 {d['ibs'] * 100:.0f}% 위치)\n다음 거래일 시가에 TQQQ를 자산의 {cfg['weight'] * 100:.0f}% 가상 매수합니다. 현재 자산 ${d['equity']:,.2f}"
+        plan = "가상 매수합니다" if latest else "가상 매수한 것으로 기록했습니다(지난 신호)"
+        return head + f"*매수 신호* (QQQ 하루 변동폭의 하위 {d['ibs'] * 100:.0f}% 위치)\n다음 거래일 시가에 TQQQ를 자산의 {cfg['weight'] * 100:.0f}% {plan}. 그날 자산 ${d['equity']:,.2f}"
+    plan = "가상 매도합니다" if latest else "가상 매도한 것으로 기록했습니다(지난 신호)"
     change = (d["close"] / d["entry"]["price"] - 1) * 100
-    return head + (f"*매도 신호* (QQQ 하루 변동폭의 상위 {(1 - d['ibs']) * 100:.0f}% 위치)\n다음 거래일 시가에 TQQQ를 전량 가상 매도합니다. "
+    return head + (f"*매도 신호* (QQQ 하루 변동폭의 상위 {(1 - d['ibs']) * 100:.0f}% 위치)\n다음 거래일 시가에 TQQQ를 전량 {plan}. "
                    f"{d['entry']['date']} ${d['entry']['price']:,.2f} 매수 → 종가 ${d['close']:,.2f} ({change:+.2f}%, 수수료 전)")
 
 
@@ -79,8 +90,8 @@ def notify(days, state, send, cfg=DEFAULTS):
             continue
         if d["signal"]:
             try:
-                send(message(d, cfg))
-            except OSError as e:
+                send(message(d, cfg, d is days[-1]))
+            except (OSError, http.client.HTTPException) as e:
                 print(f"Slack 전송 실패({d['date']}): {type(e).__name__}", flush=True)  # URL이 비밀이라 종류만 남긴다
                 break
         done = d["date"]
@@ -90,7 +101,7 @@ def notify(days, state, send, cfg=DEFAULTS):
 def slack(text, timeout):
     url = keychain().get("slack_webhook")
     if not url:
-        return
+        raise OSError("Slack Webhook 미등록")
     req = urllib.request.Request(url, data=json.dumps({"text": text}).encode(), headers={"content-type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout):
         pass
@@ -108,7 +119,8 @@ def fetch(kis, symbol):
     v = kis.get("/uapi/overseas-price/v1/quotations/dailyprice", "HHDFS76240000",
                 f"?AUTH=&EXCD=NAS&SYMB={symbol}&GUBN=0&BYMD=&MODP=1")
     rows = [{"date": f"{r['xymd'][:4]}-{r['xymd'][4:6]}-{r['xymd'][6:]}", "open": float(r["open"]), "high": float(r["high"]),
-             "low": float(r["low"]), "close": float(r["clos"])} for r in v.get("output2") or [] if r.get("xymd")]
+             "low": float(r["low"]), "close": float(r["clos"])} for r in v.get("output2") or []
+            if r.get("xymd") and all(float(r.get(k) or 0) > 0 for k in ("open", "high", "low", "clos"))]
     if v.get("rt_cd") != "0" or not rows:
         sys.exit(f"{symbol} 일봉 조회 실패: {v.get('msg_cd')} {v.get('msg1')}")
     return rows
@@ -125,8 +137,7 @@ def main():
     kis = Kis(key, sec, paper_token(now, key, sec), settings)
     bars = read(f"{OUT}/daily.json", {})
     for symbol in ("QQQ", "TQQQ"):
-        rows = {r["date"]: r for r in bars.get(symbol, []) + completed(fetch(kis, symbol), now)}
-        bars[symbol] = [rows[d] for d in sorted(rows)]
+        bars[symbol] = merge(bars.get(symbol, []), completed(fetch(kis, symbol), now))
     wjson(f"{OUT}/daily.json", bars)
     result = replay(bars["QQQ"], bars["TQQQ"], cfg)
     days = result["days"]
