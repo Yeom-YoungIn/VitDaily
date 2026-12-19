@@ -250,6 +250,18 @@ HAR, GARCH, GJR-GARCH, 로지스틱, LightGBM의 "오늘 횡보(KOSPI200 시가 
 - 정기 실행: `cp launchd/kr.stock-daytrader.shadow.plist ~/Library/LaunchAgents/ && launchctl bootstrap gui/$UID ~/Library/LaunchAgents/kr.stock-daytrader.shadow.plist`. 로그는 `~/Library/Logs/kr.stock-daytrader/shadow.log`.
 - 테스트: `cd research && <venv>/bin/python -m unittest test_shadow_sideways`
 
+## 미장 저가 마감 반등 모의 기록기
+
+앱 엔진과 별개로 가상 손익만 기록한다. 주문을 내지 않고 미장 모의 장부도 건드리지 않는다.
+
+- 규칙: QQQ가 하루 고저폭의 하위 20%에서 마감하면 다음 거래일 시가에 TQQQ를 자산의 1/3만큼 사고, 상위 20%에서 마감하면 다음 거래일 시가에 전량 판다. 보유 중에는 더 사지 않고, 손절과 AI 판단은 쓰지 않는다.
+- 코드: `scripts/us_dip.py`(표준 라이브러리만). 일봉은 KIS 모의 키로 받는다. 매번 시작일부터 다시 계산하므로 실행을 며칠 걸러도 이어진다(일봉은 최근 100거래일까지 채운다).
+- 출력(앱 데이터 폴더 `research/us-dip/`): `result.json`(날짜별 신호·자산, 거래, 같은 평균 비중으로 QQQ를 보유한 자산), `daily.json`(일봉), `state.json`(알림을 보낸 마지막 날짜).
+- 설정: 같은 폴더의 `config.json`(선택)으로 `start`·`cash`·`fee`·`weight`·`buy_below`·`sell_above`를 바꾼다. 바꾸면 과거 기록도 새 값으로 다시 계산된다.
+- 알림: 매수·매도 신호가 나온 날 Slack으로 보낸다(앱에 저장한 Webhook). 전송에 실패하면 다음 실행에서 다시 보낸다.
+- 정기 실행(화~토 07:20 KST, 미국장 마감 뒤): `cp launchd/kr.stock-daytrader.us-dip.plist ~/Library/LaunchAgents/ && launchctl bootstrap gui/$UID ~/Library/LaunchAgents/kr.stock-daytrader.us-dip.plist`. 로그는 `~/Library/Logs/kr.stock-daytrader/us-dip.log`.
+- 테스트: `cd scripts && /usr/bin/python3 -m unittest test_us_dip`
+
 ## 모의 5일 운영 체크리스트
 
 자격증명과 Orca가 필요해 사람이 직접 확인한다. 모드는 `Paper`, 예산은 소액으로 시작한다.

@@ -60,10 +60,13 @@ def codes_union(settings):
     return codes
 
 
+def keychain():
+    # 앱이 키를 묶음 항목(계정 all)에 JSON으로 저장한다(kis.rs Keychain).
+    return json.loads(subprocess.check_output(["security", "find-generic-password", "-s", "stock-daytrader", "-a", "all", "-w"], text=True))
+
+
 def secrets():
-    # 앱이 키를 묶음 항목(계정 all) 안 "paper" 키에 JSON 문자열로 저장한다(kis.rs Keychain).
-    out = subprocess.check_output(["security", "find-generic-password", "-s", "stock-daytrader", "-a", "all", "-w"], text=True)
-    paper = json.loads(out).get("paper")
+    paper = keychain().get("paper")
     if not paper:
         sys.exit("키체인에 모의 키가 없다. 앱 설정에서 모의 키를 저장한 뒤 다시 실행한다.")
     v = json.loads(paper)
