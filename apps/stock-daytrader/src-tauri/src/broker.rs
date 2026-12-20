@@ -83,7 +83,8 @@ pub trait Broker: Send + Sync {
     fn comparison_index_bars(&self) -> impl Future<Output = Option<anyhow::Result<Vec<Bar>>>> + Send {
         async { None }
     }
-    fn kr_cash_qty(&self, _code: &str, _price: Option<u64>) -> impl Future<Output = anyhow::Result<Option<u64>>> + Send {
+    /// 미수 없이 살 수 있는 수량. `price`는 지정가(시장가면 None).
+    fn kr_cash_qty(&self, _code: &str, _price: Option<u64>, _fee_rate: f64) -> impl Future<Output = anyhow::Result<Option<u64>>> + Send {
         async { Ok(None) }
     }
     /// 즉시 체결을 노리는 주문(국장 시장가, 미장은 시장가가 없어 현재가에 여유를 둔 지정가). 주문번호를 돌려준다
@@ -153,8 +154,8 @@ impl<B: Broker> Broker for std::sync::Arc<B> {
     fn minute_bars_at(&self, code: &str, end: NaiveTime) -> impl Future<Output = anyhow::Result<MinuteBars>> + Send {
         (**self).minute_bars_at(code, end)
     }
-    fn kr_cash_qty(&self, code: &str, price: Option<u64>) -> impl Future<Output = anyhow::Result<Option<u64>>> + Send {
-        (**self).kr_cash_qty(code, price)
+    fn kr_cash_qty(&self, code: &str, price: Option<u64>, fee_rate: f64) -> impl Future<Output = anyhow::Result<Option<u64>>> + Send {
+        (**self).kr_cash_qty(code, price, fee_rate)
     }
     fn market_buy(&self, code: &str, qty: u64) -> impl Future<Output = anyhow::Result<String>> + Send {
         (**self).market_buy(code, qty)
@@ -329,7 +330,7 @@ pub(crate) mod fake {
     }
 
     impl Broker for FakeBroker {
-        async fn kr_cash_qty(&self, _: &str, _: Option<u64>) -> anyhow::Result<Option<u64>> {
+        async fn kr_cash_qty(&self, _: &str, _: Option<u64>, _: f64) -> anyhow::Result<Option<u64>> {
             anyhow::ensure!(!self.cap_error, "injected lookup failure");
             Ok(*self.buy_cap.lock().unwrap())
         }

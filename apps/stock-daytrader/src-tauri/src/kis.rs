@@ -468,9 +468,9 @@ impl KisClient {
 }
 
 impl Broker for KisClient {
-    async fn kr_cash_qty(&self, code: &str, price: Option<u64>) -> anyhow::Result<Option<u64>> {
+    async fn kr_cash_qty(&self, code: &str, price: Option<u64>, fee_rate: f64) -> anyhow::Result<Option<u64>> {
         let (cano, product) = self.account();
-        // KIS는 미수 없는 전량 매수 가능 수량을 시장가 구분으로 조회하도록 한다.
+        // KIS는 미수 없는 전량 매수 가능 금액·수량을 시장가 구분으로 조회하도록 한다.
         let query = [
             ("CANO", cano), ("ACNT_PRDT_CD", product), ("PDNO", code.to_owned()),
             ("ORD_UNPR", price.unwrap_or(0).to_string()), ("ORD_DVSN", "01".into()),
@@ -479,7 +479,7 @@ impl Broker for KisClient {
         let (v, _) = self.get(&self.events_dir, self.base(),
             "/uapi/domestic-stock/v1/trading/inquire-psbl-order",
             self.tr("TTTC8908R", "VTTC8908R"), &query, "").await?;
-        Ok(Some(qty(&v["output"], "nrcvb_buy_qty")?))
+        Ok(Some(parse_cash_qty(&v["output"], price, fee_rate)?))
     }
 
     /// 국내주식기간별시세(일봉). `FID_ORG_ADJ_PRC=0`이 수정주가다(12/17 실전 조회로 분배락 전 가격이 낮게 나옴을 확인).
@@ -701,6 +701,14 @@ fn qty(v: &Value, k: &str) -> anyhow::Result<u64> {
     s.parse::<u64>().with_context(|| format!("{k}={s:?}"))
 }
 
+/// 조회 수량(`nrcvb_buy_qty`)은 상한가 기준이라, 지정가 주문은 미수 없는 금액을 지정가와 수수료로 나눈다.
+fn parse_cash_qty(o: &Value, price: Option<u64>, fee_rate: f64) -> anyhow::Result<u64> {
+    match price {
+        Some(p) => Ok((num(o, "nrcvb_buy_amt")? / (p as f64 * (1.0 + fee_rate))).floor() as u64),
+        None => qty(o, "nrcvb_buy_qty"),
+    }
+}
+
 pub(crate) fn hms(v: &Value, k: &str) -> anyhow::Result<NaiveTime> {
     let s = str_field(v, k)?;
     NaiveTime::parse_from_str(s, "%H%M%S").with_context(|| format!("{k}={s:?}"))
@@ -858,6 +866,17 @@ pub(crate) fn parse_fills(v: &Value) -> anyhow::Result<Vec<Fill>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cash_qty_uses_limit_price_for_limit_orders() {
+        // 2026-12-18: 시장가 조회 수량은 상한가(1,667원) 기준 367주, 실제 지정가는 1,288원
+        let o = json!({"nrcvb_buy_amt": "613000", "nrcvb_buy_qty": "367"});
+        assert_eq!(parse_cash_qty(&o, Some(1_288), 0.00015).unwrap(), 475);
+        assert_eq!(parse_cash_qty(&o, None, 0.00015).unwrap(), 367, "시장가 주문은 증권사 수량을 그대로 쓴다");
+        // 10주 값에 딱 맞는 현금은 수수료 때문에 9주까지만 산다
+        assert_eq!(parse_cash_qty(&json!({"nrcvb_buy_amt": "12880"}), Some(1_288), 0.00015).unwrap(), 9);
+        assert!(parse_cash_qty(&json!({"nrcvb_buy_qty": "367"}), Some(1_288), 0.00015).is_err(), "금액이 없으면 매수하지 않는다");
+    }
 
     #[test]
     fn parse_daily_sorts_ascending() {
@@ -1024,5 +1043,21 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(crate::storage::read_json::<Token>(&p).unwrap(), Some(tok));
+    }
+
+    #[test]
+    #[ignore = "실제 KIS 실전 키로 매수가능조회만 부른다(주문 없음)"]
+    fn live_cash_qty_fields() {
+        let dir = crate::storage::engine_dir(crate::config::Market::Kr, TradingMode::Live);
+        let c = KisClient::from_keyring(TradingMode::Live, &dir, Duration::from_millis(1500), 0, Duration::from_millis(1500)).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (cano, product) = c.account();
+            for dvsn in ["01", "00"] {
+                let q = [("CANO", cano.clone()), ("ACNT_PRDT_CD", product.clone()), ("PDNO", "114800".to_owned()), ("ORD_UNPR", "1288".to_owned()),
+                    ("ORD_DVSN", dvsn.into()), ("CMA_EVLU_AMT_ICLD_YN", "N".into()), ("OVRS_ICLD_YN", "N".into())];
+                let (v, _) = c.get(&c.events_dir, c.base(), "/uapi/domestic-stock/v1/trading/inquire-psbl-order", "TTTC8908R", &q, "").await.unwrap();
+                println!("{dvsn}: {}", v["output"]);
+            }
+        });
     }
 }

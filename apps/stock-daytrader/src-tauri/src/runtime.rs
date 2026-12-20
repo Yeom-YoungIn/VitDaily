@@ -1518,7 +1518,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             if let Action::Buy { code, qty } = &a {
                 if self.settings.market == Market::Kr && !matches!(buy_limit, Some(Err(_))) {
                     let price = buy_limit.and_then(|p| p.as_ref().ok()).copied();
-                    match self.broker.kr_cash_qty(code, price).await {
+                    match self.broker.kr_cash_qty(code, price, self.settings.fee_rate).await {
                         Ok(Some(0)) => {
                             self.order_failed(&a, "insufficient-buying-power: 미수 없는 매수가능수량 0주");
                             continue;
@@ -1661,7 +1661,7 @@ impl<B: Broker, N: Fn(&str) + Sync> DayRun<'_, B, N> {
             Ok(s) => s,
             Err(e) => return self.overnight_skip(format!("수량 계산 실패: {e:#}")),
         };
-        let qty = match self.broker.kr_cash_qty(&o.code, Some(limit)).await {
+        let qty = match self.broker.kr_cash_qty(&o.code, Some(limit), self.settings.fee_rate).await {
             Ok(Some(cap)) => size.qty.min(cap),
             Ok(None) => size.qty,
             Err(e) => return self.overnight_skip(format!("매수가능수량 조회 실패: {e:#}")),

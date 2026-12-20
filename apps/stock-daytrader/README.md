@@ -320,7 +320,7 @@ cargo run --release --example backtest -- --matrix > matrix.csv
 
 국장 설정의 실전 탭에서 최대 보유 시간을 변경할 수 있다. 회고 전용 보유 시간과는 별개다. 오전 횡보 계획이 정오에도 그대로 유지된 경우와 모의·해외 엔진에는 적용하지 않는다.
 
-- KIS 모의·실전은 주문 직전에 [매수가능조회](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_psbl_order/inquire_psbl_order.py)의 미수 없는 수량(`nrcvb_buy_qty`)으로 예산 수량을 제한한다. 시장가 구분으로 조회하므로 지정가에서 보수적으로 줄어들 수 있다. 0주 또는 조회 실패면 매수를 건너뛴다. 실제 주문 방식은 설정을 따른다. 토스에는 이 조회를 적용하지 않는다.
+- KIS 모의·실전은 주문 직전에 [매수가능조회](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_psbl_order/inquire_psbl_order.py)의 값으로 예산 수량을 제한한다. 지정가 주문은 미수 없는 금액(`nrcvb_buy_amt`)을 지정가와 수수료로 나눈 수량, 시장가 주문은 상한가 기준으로 계산된 미수 없는 수량(`nrcvb_buy_qty`)이 한도다. 0주 또는 조회 실패면 매수를 건너뛴다. 실제 주문 방식은 설정을 따른다. 토스에는 이 조회를 적용하지 않는다.
 - 돌파 전략은 전량 미체결이 확실한 매수 거절 시 기존 돌파선을 유지하고 다음 진입 가능 분봉에서 다시 판단한다. 접수 여부가 불분명하면 당일 추가 매수를 차단한다. 주문 취소는 돌파 신호를 복구하지 않는다.
 - 일지의 `buy_failures`에는 신호 시각·주문·사유·결과 불명 여부를, `exit_reasons`에는 매도 체결 인덱스별 사유를 기록한다. 키가 있고 값이 null이면 전략 매도다. 과거 일지에 키가 없으면 거래 내역과 CSV에 사유를 추정하지 않는다.
 - 국내 오전 프롬프트는 kr-am-v6, 정오는 kr-midday-v5다. 정오 모델과 채점 모두 당일 최초 유효한 `context/midday.json`의 지수를 사용한다. 재계획 시점 지수는 `replan_index`에 따로 저장한다. 기준 지수가 없으면 정오 채점을 생략한다. 과거 일지는 원래 기준을 유지한다.
