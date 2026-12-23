@@ -72,8 +72,17 @@ export function Glyph({ name }: { name: "down" | "left" | "right" | "download" |
 export function RangeField({ range, onChange }: { range: DateRange; onChange: (range: DateRange) => void }) {
   const popup = useRef<HTMLDetailsElement>(null);
   const { market } = useMarket();
+  const today = marketDate(market);
   const [draft, setDraft] = useState(range);
-  const valid = draft.from && draft.to && draft.from <= draft.to;
+  const [month, setMonth] = useState(range.to.slice(0, 7));
+  const valid = draft.from && draft.to;
+  useEffect(() => {
+    const outside = (event: PointerEvent) => {
+      if (popup.current?.open && !popup.current.contains(event.target as Node)) popup.current.open = false;
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, []);
 
   function apply(next: DateRange) {
     onChange(next);
@@ -82,6 +91,11 @@ export function RangeField({ range, onChange }: { range: DateRange; onChange: (r
       popup.current.querySelector("summary")?.focus();
     }
   }
+  // 첫 클릭은 시작일, 두 번째 클릭은 종료일(시작일보다 앞이면 서로 바꾼다).
+  function pick(day: string) {
+    if (!draft.from || draft.to) setDraft({ from: day, to: "" });
+    else setDraft(day < draft.from ? { from: day, to: draft.from } : { from: draft.from, to: day });
+  }
   return (
     <details ref={popup} className="screen-range" onKeyDown={(event) => {
       if (event.key === "Escape" && popup.current?.open) {
@@ -89,18 +103,22 @@ export function RangeField({ range, onChange }: { range: DateRange; onChange: (r
         popup.current.querySelector("summary")?.focus();
       }
     }}>
-      <summary className="screen-field" onClick={() => setDraft(range)}>
+      <summary className="screen-field" onClick={() => { setDraft(range); setMonth(range.to.slice(0, 7)); }}>
         <span>{range.from.replace(/-/g, ".")} ~ {range.to.replace(/-/g, ".")}</span>
         <Glyph name="down" />
       </summary>
-      <div className="screen-range-popover">
+      <div className="screen-range-popover" role="dialog" aria-label="조회 기간">
         <div className="screen-presets">
-          <button type="button" onClick={() => apply(todayRange(market))}>오늘</button>
-          <button type="button" onClick={() => { const to = marketDate(market); apply({ from: shiftDate(to, -6), to }); }}>최근 7일</button>
-          <button type="button" onClick={() => { const to = marketDate(market); apply({ from: shiftDate(to, -29), to }); }}>최근 30일</button>
+          <button type="button" onClick={() => apply({ from: today, to: today })}>오늘</button>
+          <button type="button" onClick={() => apply({ from: shiftDate(today, -6), to: today })}>최근 7일</button>
+          <button type="button" onClick={() => apply({ from: shiftDate(today, -29), to: today })}>최근 30일</button>
         </div>
-        <label>시작일<input type="date" className="screen-field" value={draft.from} max={draft.to || undefined} onChange={(event) => setDraft({ ...draft, from: event.target.value })} /></label>
-        <label>종료일<input type="date" className="screen-field" value={draft.to} min={draft.from || undefined} onChange={(event) => setDraft({ ...draft, to: event.target.value })} /></label>
+        <Calendar month={month} onMonth={setMonth} max={today} onPick={pick}
+          selected={(day) => day === draft.from || day === draft.to}
+          between={(day) => !!draft.to && day > draft.from && day < draft.to} />
+        <p className="screen-range-draft" aria-live="polite">
+          {draft.from.replace(/-/g, ".")} ~ {draft.to ? draft.to.replace(/-/g, ".") : "종료일 선택"}
+        </p>
         <button type="button" className="screen-range-apply" disabled={!valid} onClick={() => apply(draft)}>기간 적용</button>
       </div>
     </details>
@@ -114,9 +132,9 @@ function weekday(date: string) {
 }
 
 /** 한 달 달력. max 이후 날짜는 고를 수 없다. */
-function Calendar({ month, onMonth, max, selected, onPick }: {
+function Calendar({ month, onMonth, max, selected, between, onPick }: {
   month: string; onMonth: (month: string) => void; max: string;
-  selected: (day: string) => boolean; onPick: (day: string) => void;
+  selected: (day: string) => boolean; between?: (day: string) => boolean; onPick: (day: string) => void;
 }) {
   const first = `${month}-01`;
   const lead = weekday(first);
@@ -138,6 +156,7 @@ function Calendar({ month, onMonth, max, selected, onPick }: {
         {days.map((day) => (
           <button key={day} type="button" className="screen-date-day" disabled={day > max}
             aria-pressed={selected(day)} aria-current={day === max ? "date" : undefined} aria-label={day}
+            data-between={between?.(day) || undefined}
             onClick={() => onPick(day)}>
             {Number(day.slice(8))}
           </button>

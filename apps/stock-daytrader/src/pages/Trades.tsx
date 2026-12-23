@@ -37,18 +37,12 @@ export default function Trades({ market, mode }: { market: Market; mode: Mode })
   const [page, setPage] = useState(1);
   const today = marketDate(market);
   const todayOnly = range.from === today && range.to === today;
-  const recent = useScreenData(`${market}/${mode}/${today}`, () => api.getTrades(market, mode, today, today), REFRESH_MS);
-  const history = useScreenData(`${market}/${mode}/${range.from}/${range.to}`, async () => {
-    if (todayOnly) return [];
-    return api.getTrades(market, mode, range.from, range.to);
-  }, todayOnly ? undefined : REFRESH_MS);
-  const { data, error } = todayOnly ? recent : history;
-  const current = recent.data;
-  const buys = current?.filter((row) => row.side === "Buy");
-  const sells = current?.filter((row) => row.side === "Sell");
-  const pnl = sells && sells.every((row) => row.realized_pnl !== null)
-    ? sells.reduce((sum, row) => sum + (row.realized_pnl ?? 0), 0)
-    : null;
+  const basis = todayOnly ? "오늘 체결 기준" : "선택 기간 체결 기준";
+  const { data, error } = useScreenData(`${market}/${mode}/${range.from}/${range.to}`, () => api.getTrades(market, mode, range.from, range.to), REFRESH_MS);
+  const buys = data?.filter((row) => row.side === "Buy");
+  const sells = data?.filter((row) => row.side === "Sell");
+  const pnl = sells ? sells.reduce((sum, row) => sum + (row.realized_pnl ?? 0), 0) : null;
+  const unknownCost = sells?.filter((row) => row.realized_pnl === null).length ?? 0;
   const query = text.trim().toLowerCase();
   const rows = (data ?? []).filter((row) =>
     (!side || row.side === side) && (!status || row.status === status) &&
@@ -68,10 +62,10 @@ export default function Trades({ market, mode }: { market: Market; mode: Mode })
   return (
     <div className="screen-data">
       <div className="stat-grid">
-        <StatCard label="오늘의 거래" value={current ? `${number(current.length)}건` : "—"} detail={current ? `매수 ${buys?.length}건 · 매도 ${sells?.length}건` : recent.error ?? "불러오는 중"} />
-        <StatCard label="총 매수 금액" value={buys ? won(buys.reduce((sum, row) => sum + row.amount, 0)) : "—"} detail="오늘 체결 기준" tone="gain" detailTone="gain" />
-        <StatCard label="총 매도 금액" value={sells ? won(sells.reduce((sum, row) => sum + row.amount, 0)) : "—"} detail="오늘 체결 기준" tone="loss" detailTone="loss" />
-        <StatCard label="실현 손익" value={pnl === null ? "—" : signedWon(pnl)} detail={current && pnl === null ? "매도 원가 확인 불가" : "수수료 반영(추정)"} tone={pnl === null ? "neutral" : tone(pnl)} detailTone={pnl === null ? "neutral" : tone(pnl)} />
+        <StatCard label={todayOnly ? "오늘의 거래" : "기간 거래"} value={data ? `${number(data.length)}건` : "—"} detail={data ? `매수 ${buys?.length}건 · 매도 ${sells?.length}건` : error ?? "불러오는 중"} />
+        <StatCard label="총 매수 금액" value={buys ? won(buys.reduce((sum, row) => sum + row.amount, 0)) : "—"} detail={basis} tone="gain" detailTone="gain" />
+        <StatCard label="총 매도 금액" value={sells ? won(sells.reduce((sum, row) => sum + row.amount, 0)) : "—"} detail={basis} tone="loss" detailTone="loss" />
+        <StatCard label="실현 손익" value={pnl === null ? "—" : signedWon(pnl)} detail={unknownCost ? `원가 확인 불가 매도 ${unknownCost}건 제외` : "수수료 반영(추정)"} tone={pnl === null ? "neutral" : tone(pnl)} detailTone={pnl === null ? "neutral" : tone(pnl)} />
       </div>
       <Card className="screen-panel">
         <div className="screen-panel-head">
