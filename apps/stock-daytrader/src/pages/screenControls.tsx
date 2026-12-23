@@ -113,10 +113,11 @@ function weekday(date: string) {
   return new Date(`${date}T00:00:00Z`).getUTCDay();
 }
 
-/** 하루를 고르는 달력 팝오버. max 이후 날짜는 고를 수 없다. */
-export function DateField({ value, max, onChange, label }: { value: string; max: string; onChange: (date: string) => void; label: string }) {
-  const popup = useRef<HTMLDetailsElement>(null);
-  const [month, setMonth] = useState(value.slice(0, 7));
+/** 한 달 달력. max 이후 날짜는 고를 수 없다. */
+function Calendar({ month, onMonth, max, selected, onPick }: {
+  month: string; onMonth: (month: string) => void; max: string;
+  selected: (day: string) => boolean; onPick: (day: string) => void;
+}) {
   const first = `${month}-01`;
   const lead = weekday(first);
   const prev = shiftDate(first, -1).slice(0, 7);
@@ -124,6 +125,32 @@ export function DateField({ value, max, onChange, label }: { value: string; max:
   const length = Number(shiftDate(`${next}-01`, -1).slice(8));
   const days = Array.from({ length }, (_, index) => shiftDate(first, index));
   const [year, monthNumber] = month.split("-").map(Number);
+  return (
+    <>
+      <div className="screen-date-head">
+        <strong aria-live="polite">{year}년 {monthNumber}월</strong>
+        <button type="button" aria-label="이전 달" onClick={() => onMonth(prev)}><Glyph name="left" /></button>
+        <button type="button" aria-label="다음 달" disabled={`${next}-01` > max} onClick={() => onMonth(next)}><Glyph name="right" /></button>
+      </div>
+      <div className="screen-date-grid">
+        {weekdays.map((day) => <span key={day} className="screen-date-weekday">{day}</span>)}
+        {lead > 0 && <span style={{ gridColumn: `span ${lead}` }} />}
+        {days.map((day) => (
+          <button key={day} type="button" className="screen-date-day" disabled={day > max}
+            aria-pressed={selected(day)} aria-current={day === max ? "date" : undefined} aria-label={day}
+            onClick={() => onPick(day)}>
+            {Number(day.slice(8))}
+          </button>
+        ))}
+      </div>
+    </>
+  );
+}
+
+/** 하루를 고르는 달력 팝오버. max 이후 날짜는 고를 수 없다. */
+export function DateField({ value, max, onChange, label }: { value: string; max: string; onChange: (date: string) => void; label: string }) {
+  const popup = useRef<HTMLDetailsElement>(null);
+  const [month, setMonth] = useState(value.slice(0, 7));
 
   function close() {
     if (!popup.current?.open) return;
@@ -149,22 +176,7 @@ export function DateField({ value, max, onChange, label }: { value: string; max:
         <Glyph name="down" />
       </summary>
       <div className="screen-date-popover" role="dialog" aria-label={label}>
-        <div className="screen-date-head">
-          <strong aria-live="polite">{year}년 {monthNumber}월</strong>
-          <button type="button" aria-label="이전 달" onClick={() => setMonth(prev)}><Glyph name="left" /></button>
-          <button type="button" aria-label="다음 달" disabled={`${next}-01` > max} onClick={() => setMonth(next)}><Glyph name="right" /></button>
-        </div>
-        <div className="screen-date-grid">
-          {weekdays.map((day) => <span key={day} className="screen-date-weekday">{day}</span>)}
-          {lead > 0 && <span style={{ gridColumn: `span ${lead}` }} />}
-          {days.map((day) => (
-            <button key={day} type="button" className="screen-date-day" disabled={day > max}
-              aria-pressed={day === value} aria-current={day === max ? "date" : undefined} aria-label={day}
-              onClick={() => pick(day)}>
-              {Number(day.slice(8))}
-            </button>
-          ))}
-        </div>
+        <Calendar month={month} onMonth={setMonth} max={max} selected={(day) => day === value} onPick={pick} />
         <button type="button" className="screen-date-today" disabled={value === max} onClick={() => pick(max)}>오늘로 이동</button>
       </div>
     </details>
