@@ -258,7 +258,8 @@ pub async fn get_holdings(market: Market, mode: TradingMode, engines: State<'_, 
     request_balance(&engines, (market, mode)).await
 }
 
-#[tauri::command]
+// 기간이 길면 일지 파일을 많이 읽으므로 화면 스레드를 막지 않게 비동기 실행기에서 돌린다.
+#[tauri::command(async)]
 pub fn get_trades(market: Market, mode: TradingMode, from: NaiveDate, to: NaiveDate, engines: State<Shared>) -> Result<Vec<journal::TradeRow>, String> {
     let settings = config::load_settings(&data_dir()).map_err(|e| format!("{e:#}"))?.for_engine(market, mode);
     let handle = engines.lock().unwrap().handle((market, mode));
