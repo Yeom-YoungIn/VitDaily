@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
-  CandlestickSeries, createChart, createSeriesMarkers, HistogramSeries, LineSeries, LineStyle,
-  type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type Time, type UTCTimestamp,
+  CandlestickSeries, createChart, HistogramSeries, LineSeries, LineStyle,
+  type IChartApi, type IPriceLine, type ISeriesApi, type Time, type UTCTimestamp,
 } from "lightweight-charts";
 import { shiftHm } from "../../clock";
 import type { ChartView, Market } from "../../types";
@@ -10,6 +10,7 @@ import { isUsZone } from "../../market";
 import { number, shares, signedPct, tone, won } from "../../pages/screenControls";
 import { Card } from "../common/Card";
 import { useThemeVersion } from "../../theme";
+import { createTradeLabels } from "./tradeLabels";
 
 type Kind = "candle" | "line";
 const kindStorageKey = "autotrade.minute-chart-kind";
@@ -137,7 +138,7 @@ function TradingChart({ chart, kind, axis, label, onHover }: {
   const box = useRef<HTMLDivElement>(null);
   const theme = useThemeVersion();
   const api = useRef<{ chart: IChartApi; volume: ISeriesApi<"Histogram">; fitted: boolean }>(null);
-  const price = useRef<{ series: ISeriesApi<"Candlestick" | "Line">; markers: ISeriesMarkersPluginApi<Time>; lines: IPriceLine[] }>(null);
+  const price = useRef<{ series: ISeriesApi<"Candlestick" | "Line">; setTrades: ReturnType<typeof createTradeLabels>; lines: IPriceLine[] }>(null);
 
   const tick = (time: Time) => {
     const s = time as number;
@@ -190,7 +191,7 @@ function TradingChart({ chart, kind, axis, label, onHover }: {
     const s = kind === "candle"
       ? c.addSeries(CandlestickSeries, { borderVisible: false })
       : c.addSeries(LineSeries, { lineWidth: 2 });
-    price.current = { series: s, markers: createSeriesMarkers(s, []), lines: [] };
+    price.current = { series: s, setTrades: createTradeLabels(s), lines: [] };
     return () => {
       if (api.current) c.removeSeries(s);
     };
@@ -221,9 +222,16 @@ function TradingChart({ chart, kind, axis, label, onHover }: {
       price: l.price, title: l.label, lineStyle: LineStyle.Dashed, lineWidth: 1, axisLabelVisible: true,
       color: l.label === "매수 기준" ? gain : l.label === "매도 기준" ? loss : muted,
     }));
-    p.markers.setMarkers(chart.fills.map((f) => f.side === "Buy"
-      ? { time: minuteOf(f.time), position: "belowBar", shape: "arrowUp", color: gain, text: `매수 ${shares(f.qty)}` }
-      : { time: minuteOf(f.time), position: "aboveBar", shape: "arrowDown", color: loss, text: `매도 ${shares(f.qty)}` }));
+    p.setTrades(chart.fills.map((f) => {
+      const buy = f.side === "Buy";
+      const time = minuteOf(f.time);
+      const bar = [...chart.bars].reverse().find((b) => minuteOf(b.time) <= time) ?? chart.bars[0];
+      return {
+        time, side: f.side, text: `${buy ? "매수" : "매도"} ${shares(f.qty)}`,
+        price: kind === "line" ? bar.close : buy ? bar.low : bar.high,
+        background: css(buy ? "--gain-text" : "--primary-text"), color: css("--surface"),
+      };
+    }));
   }, [chart, kind, session, theme]);
 
   return <div ref={box} className="minute-canvas" role="img" aria-label={label} />;
