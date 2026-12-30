@@ -614,6 +614,9 @@ fn validate_risk(settings: &Settings) -> Result<(), String> {
             return Err(format!("{market} {mode} 위험 한도는 0보다 커야 합니다. {market} 화면의 설정에서 ‘{mode}’ 탭을 확인하세요."));
         }
     }
+    if [kr, us, btc, btc_us].iter().any(|e| e.paper.monthly_target_pct < 0.0 || e.live.monthly_target_pct < 0.0) {
+        return Err("월 목표 수익률은 0 이상이어야 합니다".into());
+    }
     if settings.pending_ticks == 0 || settings.sell_fail_alert == 0 {
         return Err("위험 한도는 0보다 커야 합니다".into());
     }
@@ -993,6 +996,13 @@ mod tests {
         let mut s = Settings::default();
         s.engines.paper.risk.daily_loss_pct = 0.0;
         assert!(validate_risk(&s).is_err(), "국장 모의 엔진의 위험 한도도 검증한다");
+    }
+
+    #[test]
+    fn rejects_negative_monthly_target() {
+        let mut s = Settings::default();
+        s.btc.engines.paper.monthly_target_pct = -1.0;
+        assert!(validate_risk(&s).is_err());
     }
 
     #[test]

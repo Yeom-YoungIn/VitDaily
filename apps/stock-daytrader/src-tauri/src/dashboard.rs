@@ -31,6 +31,8 @@ pub struct Metrics {
     pub total_eval_delta: Option<f64>,
     pub month_return_pct: Option<f64>,
     pub month_pnl: Option<f64>,
+    /// 이 엔진의 월 목표 수익률(%). 목표가 0이면 None
+    pub month_target_pct: Option<f64>,
     pub today_realized: Option<f64>,
     pub today_realized_pct: Option<f64>,
     pub cash: Option<f64>,
@@ -171,11 +173,16 @@ pub fn build(input: DashboardInput<'_>) -> anyhow::Result<DashboardDetails> {
     });
     let month_return_pct =
         baseline.map(|baseline| month_pnl.unwrap_or(0.0) / baseline.value_krw * 100.0);
+    let target = match mode {
+        TradingMode::Paper => settings.engines.paper.monthly_target_pct,
+        TradingMode::Live => settings.engines.live.monthly_target_pct,
+    };
     let metrics = Metrics {
         total_eval,
         total_eval_delta: None,
         month_return_pct,
         month_pnl,
+        month_target_pct: Some(target).filter(|target| *target > 0.0),
         today_realized,
         today_realized_pct,
         cash,
@@ -735,6 +742,35 @@ mod tests {
         );
         assert_eq!(view.recent_trades.len(), 2);
         assert_eq!(view.plan_steps[2].state, PlanState::Running);
+    }
+
+    #[test]
+    fn month_target_follows_selected_engine() {
+        let mut settings = Settings::default();
+        settings.engines.live.monthly_target_pct = 2.0;
+        settings.engines.paper.monthly_target_pct = 0.0;
+        let dir = tempfile::tempdir().unwrap();
+        let target = |mode| {
+            build(DashboardInput {
+                settings: &settings.for_engine(Market::Kr, mode),
+                records: &[],
+                live_day: None,
+                balance: None,
+                chart: None,
+                engine: &EngineStatus::Running,
+                state: &RuntimeState::default(),
+                now: NaiveDate::from_ymd_opt(2026, 12, 2).unwrap().and_time(parse_hm("13:00").unwrap()).and_local_timezone(kst()).unwrap(),
+                mode,
+                broker_ok: None,
+                last_error: None,
+                shared_dir: dir.path(),
+            })
+            .unwrap()
+            .metrics
+            .month_target_pct
+        };
+        assert_eq!(target(TradingMode::Live), Some(2.0));
+        assert_eq!(target(TradingMode::Paper), None, "목표 0은 표시하지 않는다");
     }
 
     #[test]

@@ -3,6 +3,18 @@ import type { DashboardView } from "../../types";
 import { signedPct, tone } from "../../pages/screenControls";
 import { Money, useMarket } from "../../market";
 
+function MonthTarget({ target, value }: { target: number; value: number | null }) {
+  // 버림: 99.9%를 "100% 달성"으로 보이지 않는다
+  const text = value === null ? `목표 ${target}%`
+    : value < 0 ? `목표 ${target}%까지 ${(target - value).toFixed(2)}%p`
+    : `목표 ${target}% 중 ${Math.floor(value / target * 100)}% 달성`;
+  return <>
+    <p className="stat-detail tone-muted">{text}</p>
+    <progress className="plan-progress stat-progress" aria-label="월 목표 수익률 달성도" aria-valuetext={text}
+      max={target} value={Math.min(Math.max(value ?? 0, 0), target)} />
+  </>;
+}
+
 export function MetricCards({ metrics, running }: { metrics: DashboardView["metrics"]; running: boolean }) {
   const { signedMoney } = useMarket();
   const unavailable = running ? "—" : "엔진 꺼짐";
@@ -20,7 +32,9 @@ export function MetricCards({ metrics, running }: { metrics: DashboardView["metr
         detail={metrics.month_pnl === null ? "—" : signedMoney(metrics.month_pnl)}
         tone={tone(metrics.month_return_pct ?? 0)}
         detailTone={tone(metrics.month_pnl ?? 0)}
-      />
+      >
+        {metrics.month_target_pct !== null && <MonthTarget target={metrics.month_target_pct} value={metrics.month_return_pct} />}
+      </StatCard>
       <StatCard
         label="오늘의 실현 수익"
         value={metrics.today_realized === null ? "—" : <Money value={metrics.today_realized} signed />}
