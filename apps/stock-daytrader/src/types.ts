@@ -62,6 +62,8 @@ export interface DashboardView {
     total_eval_delta: number | null;
     month_return_pct: number | null;
     month_pnl: number | null;
+    /** 월 목표 수익률(%). 목표가 0이면 null */
+    month_target_pct: number | null;
     today_realized: number | null;
     today_realized_pct: number | null;
     cash: number | null;
@@ -178,7 +180,7 @@ export interface BtcSettings {
   monthly_base: number;
 }
 export interface Mapping { up: Instrument; down: Instrument; sideways: Instrument }
-export interface EngineSettings { enabled: boolean; rest_on_sideways?: boolean; rest_on_weak_evidence: boolean; daily_budget_krw: number; mapping: Mapping; risk: RiskSettings }
+export interface EngineSettings { enabled: boolean; rest_on_sideways?: boolean; rest_on_weak_evidence: boolean; daily_budget_krw: number; monthly_target_pct: number; mapping: Mapping; risk: RiskSettings }
 export interface Settings {
   engines: { paper: EngineSettings; live: EngineSettings };
   /** 미장 설정. 시각은 미국 동부, 투입금은 달러 */

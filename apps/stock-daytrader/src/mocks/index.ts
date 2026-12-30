@@ -27,14 +27,14 @@ const btcUsMapping = {
   sideways: { code: "BITX", name: "2x Bitcoin Strategy ETF", strategy: { kind: "OpenEntry" } },
 } as const;
 const btcEngine = (enabled: boolean, budget: number, mapping: Settings["engines"]["live"]["mapping"]) =>
-  ({ enabled, rest_on_weak_evidence: false, daily_budget_krw: budget, mapping: structuredClone(mapping), risk: { ...btcRisk } });
+  ({ enabled, rest_on_weak_evidence: false, daily_budget_krw: budget, monthly_target_pct: 0, mapping: structuredClone(mapping), risk: { ...btcRisk } });
 const btcVolume = { lookback_days: 20, window_min: 60, min_ratio: 0.7 };
 let settings: Settings = {
   mode: "Paper",
   daily_budget_krw: 0,
   engines: {
-    paper: { enabled: true, rest_on_sideways: false, rest_on_weak_evidence: false, daily_budget_krw: 1_000_000, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
-    live: { enabled: true, rest_on_weak_evidence: false, daily_budget_krw: 800_000, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
+    paper: { enabled: true, rest_on_sideways: false, rest_on_weak_evidence: false, daily_budget_krw: 1_000_000, monthly_target_pct: 0, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
+    live: { enabled: true, rest_on_weak_evidence: false, daily_budget_krw: 800_000, monthly_target_pct: 1.5, mapping: structuredClone(krMapping), risk: { ...defaultRisk } },
   },
   times: {
     judge_deadline: "08:45", plan: "08:50", entry_start: "09:05", invalidation_until: "10:00",
@@ -51,8 +51,8 @@ let settings: Settings = {
   kr_limit_offset_leverage_pct: 0.5,
   us: {
     engines: {
-      paper: { enabled: false, rest_on_weak_evidence: true, daily_budget_krw: 0, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
-      live: { enabled: true, rest_on_weak_evidence: true, daily_budget_krw: 500, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
+      paper: { enabled: false, rest_on_weak_evidence: true, daily_budget_krw: 0, monthly_target_pct: 0, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
+      live: { enabled: true, rest_on_weak_evidence: true, daily_budget_krw: 500, monthly_target_pct: 0, mapping: structuredClone(usMapping), risk: { ...defaultRisk } },
     },
     times: {
       judge_deadline: "09:05", plan: "09:10", entry_start: "09:35", invalidation_until: "10:30",
@@ -173,7 +173,7 @@ async function usDashboard(mode: Mode): Promise<DashboardView> {
       reasons: ["간밤 반도체 강세가 이어질 가능성이 커요."],
     },
     metrics: {
-      total_eval: enabled ? total_eval_krw : null, total_eval_delta: enabled ? month_pnl : null, month_return_pct: month_pnl / total_eval_krw * 100, month_pnl,
+      total_eval: enabled ? total_eval_krw : null, total_eval_delta: enabled ? month_pnl : null, month_return_pct: month_pnl / total_eval_krw * 100, month_pnl, month_target_pct: getConfig(mode, "Us").monthly_target_pct || null,
       today_realized, today_realized_pct: today_realized / getConfig(mode, "Us").daily_budget_krw * 100,
       cash: enabled ? cash_krw : null, cash_ratio: enabled ? cash_krw / total_eval_krw * 100 : null,
     },
@@ -442,7 +442,7 @@ export const mockApi = {
         reasons: ["차익 실현에 따라 시가 근처에서 등락할 수 있어요."],
       },
       metrics: {
-        total_eval: enabled ? total_eval_krw : null, total_eval_delta: enabled ? month_pnl : null, month_return_pct, month_pnl,
+        total_eval: enabled ? total_eval_krw : null, total_eval_delta: enabled ? month_pnl : null, month_return_pct, month_pnl, month_target_pct: getConfig(mode).monthly_target_pct || null,
         today_realized, today_realized_pct: today_realized / getConfig(mode).daily_budget_krw * 100,
         cash: enabled ? cash_krw : null, cash_ratio: enabled ? cash_krw / total_eval_krw * 100 : null,
       },

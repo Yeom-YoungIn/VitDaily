@@ -91,6 +91,7 @@
   overflow: hidden;
   margin-block: 15px 18px;
 }
+.plan-progress.stat-progress { margin-block: 8px 0; }
 .plan-progress::-webkit-progress-bar { background: var(--background); }
 .plan-progress::-webkit-progress-value { background: var(--primary); border-radius: 8px; }
 .plan-progress::-moz-progress-bar { background: var(--primary); border-radius: 8px; }

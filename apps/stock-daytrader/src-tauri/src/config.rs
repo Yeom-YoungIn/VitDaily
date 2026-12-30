@@ -230,7 +230,7 @@ impl BtcSettings {
 
 fn btc_engines(mapping: Mapping) -> Engines {
     let risk = RiskSettings { invalidation_move_pct: 1.0, invalidation_confirm_bars: 3, invalidation_rebase: true, ..default_risk() };
-    let off = EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: false, daily_budget_krw: 0, mapping, risk, overnight: None };
+    let off = EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: false, daily_budget_krw: 0, mapping, risk, overnight: None, monthly_target_pct: 0.0 };
     Engines { paper: off.clone(), live: off }
 }
 
@@ -282,6 +282,9 @@ pub struct EngineSettings {
     /// 장 마감 동시호가 야간 매수. 국장 KIS 실전에만 쓴다(SDT-DEC-45).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overnight: Option<OvernightSettings>,
+    /// 대시보드에만 쓰는 월 목표 수익률(%). 0 = 표시 안 함. 키가 없으면 국장 실전만 1.5
+    #[serde(default)]
+    pub monthly_target_pct: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -333,11 +336,14 @@ impl Engines {
     }
 }
 
+/// 국장 실전 월 목표 수익률 기본값(%). QQQ 10년 평균 총수익률의 월 환산이며 설정에서 바꾼다.
+const KR_LIVE_MONTHLY_TARGET_PCT: f64 = 1.5;
+
 impl Default for Engines {
     fn default() -> Self {
         Self {
-            paper: EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: true, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk(), overnight: None },
-            live: EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: false, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk(), overnight: None },
+            paper: EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: true, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk(), overnight: None, monthly_target_pct: 0.0 },
+            live: EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: false, enabled: false, daily_budget_krw: 0, mapping: kr_mapping(), risk: default_risk(), overnight: None, monthly_target_pct: KR_LIVE_MONTHLY_TARGET_PCT },
         }
     }
 }
@@ -459,7 +465,7 @@ pub struct UsSettings {
 impl Default for UsSettings {
     fn default() -> Self {
         let s = |v: &str| v.to_string();
-        let off = EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: true, enabled: false, daily_budget_krw: 0, mapping: us_mapping(), risk: default_risk(), overnight: None };
+        let off = EngineSettings { rest_on_sideways: false, rest_on_weak_evidence: true, enabled: false, daily_budget_krw: 0, mapping: us_mapping(), risk: default_risk(), overnight: None, monthly_target_pct: 0.0 };
         Self {
             engines: Engines { paper: off.clone(), live: off },
             // 진입 시작·무효화 종료는 국장의 개장 대비 간격(+5분, +60분)을 09:30 개장에 옮긴 값이다.
@@ -805,6 +811,9 @@ pub fn load_settings(dir: &Path) -> anyhow::Result<Settings> {
         let risk = o.get("risk").cloned();
         let kr = o.get("mapping").cloned();
         fill_engines(o.get_mut("engines"), kr, risk.clone());
+        if let Some(live) = o.get_mut("engines").and_then(|e| e.get_mut("live")).and_then(|e| e.as_object_mut()) {
+            live.entry("monthly_target_pct").or_insert(json!(KR_LIVE_MONTHLY_TARGET_PCT));
+        }
         if let Some(us) = o.entry("us").or_insert_with(|| json!({})).as_object_mut() {
             if let Some(times) = us.get_mut("times").and_then(|t| t.as_object_mut()) {
                 times.entry("fractional_close").or_insert_with(|| json!(UsSettings::default().times.fractional_close));
@@ -934,6 +943,23 @@ mod tests {
         v["us"]["engines"]["live"]["rest_on_weak_evidence"] = false.into();
         std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
         assert!(!load_settings(dir.path()).unwrap().us.engines.live.rest_on_weak_evidence, "미장에서 끈 값은 기본값으로 덮지 않는다");
+    }
+
+    #[test]
+    fn monthly_target_defaults_to_kr_live_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        for e in ["paper", "live"] {
+            v["engines"][e].as_object_mut().unwrap().remove("monthly_target_pct");
+        }
+        std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
+        let s = load_settings(dir.path()).unwrap();
+        assert_eq!((s.engines.live.monthly_target_pct, s.engines.paper.monthly_target_pct, s.us.engines.live.monthly_target_pct), (1.5, 0.0, 0.0));
+        assert_eq!(Settings::default().engines.live.monthly_target_pct, 1.5);
+
+        v["engines"]["live"]["monthly_target_pct"] = 0.0.into();
+        std::fs::write(dir.path().join("settings.json"), v.to_string()).unwrap();
+        assert_eq!(load_settings(dir.path()).unwrap().engines.live.monthly_target_pct, 0.0, "끈 값은 기본값으로 덮지 않는다");
     }
 
     #[test]

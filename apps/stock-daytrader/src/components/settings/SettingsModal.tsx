@@ -415,6 +415,15 @@ export function SettingsModal({ mode, market, engines, onClose, onChanged }: {
                     <small>{budgetText(targetMarket, current[key].daily_budget_krw)}</small>
                   </label>;
                 }))}
+                <label>{marketLabel[market]} {modeLabel[editMode]} 월 목표 수익률 (%)
+                  <input className="field" type="number" min="0" step="any" required value={engineSettings(settings, market)[editEngineKey].monthly_target_pct}
+                    onChange={(event) => {
+                      const current = engineSettings(settings, market);
+                      const next = { ...current, [editEngineKey]: { ...current[editEngineKey], monthly_target_pct: Number(event.target.value) } };
+                      setSettings(withEngines(settings, market, next));
+                    }} />
+                  <small>대시보드에 달성도만 표시하며 매매에는 영향이 없습니다. 0이면 표시하지 않습니다.</small>
+                </label>
                 {market === "Kr" && editMode === "Live" && (
                   <label>실전 · 오후 횡보 최대 보유 시간 (분)
                     <input className="field" type="number" min="1" step="1" required value={settings.kr_afternoon_hold_minutes}
